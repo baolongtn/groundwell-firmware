@@ -1,5 +1,6 @@
 /*
-  GROUNDWELL sensor node v0.13.5  (capacitive soil probe + air temperature/humidity + light + UV, one board)
+  GROUNDWELL sensor node v0.14.0  (capacitive soil probe + air temperature/humidity + light + UV, one board;
+                                   on the EVT1 board, soil EC and soil temperature too, no UV)
   Board:  Seeed XIAO nRF52840 (plain or Sense)
           Arduino IDE: Boards Manager URL
             https://files.seeedstudio.com/arduino/package_seeeduino_boards_index.json
@@ -40,6 +41,44 @@
   default, and only applies a shorter stop time after it, so every "6 s" burst lasted 30 s (5x the radio time,
   and the hub took each one for a link window and checked the node every 10 minutes). The fast phase is set
   to the burst length. On the ESP32 test node, the DHT11 is read with a bounded timing loop (see readDHT).
+
+  v0.14.0: builds for the GROUNDWELL EVT1 circuit board (rev 0.4): set GW_BOARD to BOARD_EVT1. It adds soil
+  conductivity (EC) and soil temperature, which the cloud turns into a "feed level", and the commands that
+  bring a new board up: SELFTEST, READ and the CAL commands below. Nothing changes on the breadboard build.
+
+  EVT1 board (GW_BOARD = BOARD_EVT1, board rev 0.4)
+    One PCB: XIAO nRF52840 Plus, CR2032, SHT40 (0x44) and VEML6030 light sensor (0x10) on I2C (D4/D5, 10k
+    pull-ups on the board), and a stake with three sensors. No UV sensor, no DHT11 and no photoresistor:
+      moisture electrode  D3 drives a 2 MHz square wave through 10k; a peak detector on A2 reads it
+                          (same 0..4095 scale and CAL AIR / CAL WATER as the v2.0 probe; LOWER = wetter)
+      EC pads             two gold pads, driven alternately from D7 and D6 through a 10k reference and
+                          two 1k resistors, read on A0. Equal time each way, so the pads never plate or drift.
+      soil NTC            10k B3380 at the tip, powered from D8 through 10k, read on A1
+      button SW1          D9 to GND: hold it for half a second for FAST readings for 5 minutes (the blue LED blinks).
+                          Polled four times a second, not an interrupt: the core's attachInterrupt() runs the
+                          GPIOTE in event mode, which costs about 11 uA all the time; polling costs under 1 uA.
+      OSC_EN              D10, held low: the 24 MHz oscillator option (solder jumper JP2) is not used yet
+    Every reading carries soil EC (BTHome 0x56, uS/cm, bulk soil at the soil's own temperature) and soil
+    temperature (0x58, 0.35 C steps). The cloud corrects EC to 25 C and for moisture; the node sends what it measures.
+    The light sensor is a Vishay VEML6030 behind a light pipe. Its registers match the VEML7700, and the Adafruit
+    VEML7700 library does not check the chip ID, so it reads it as it is. The current datasheet gives both parts
+    0.0042 lux per count (old VEML6030 documents say 0.0036, which would read 14% off). Below 2.55 V supply the
+    chip is out of spec, so the node leaves light out of the packet then.
+    Bring-up and calibration, over USB serial (tools/factory_cal.py --board evt1 drives all of it):
+      SELFTEST             first power-up check: every part answers, readings are plausible, nothing shorted
+      READ [n]             n readings (default 5), 1 s apart, averaged: raw and calibrated values on one line
+      CAL AIR / CAL WATER  moisture electrode, as on the breadboard build (limits are wider for the EVT1 electrode)
+      CAL EC <uS/cm>       stake in a conductivity standard up to the soil line (1413 uS/cm KCl is the usual
+                           one): measures the pads' cell constant and saves it to flash
+      CAL LUX <lux>        one point, through the light pipe, against a reference meter: saves a lux scale
+      CAL AIRT <C>         air temperature offset against a reference thermometer, after a thermal soak
+      CAL SOILT <C>        soil NTC offset against a reference thermometer, stake in a water bath
+      CAL SHOW             every calibration value on one line
+      CAL CLEAR ALL        erase every calibration of this board (CAL EC CLEAR, CAL LUX CLEAR, ... erase one)
+    There is no per-unit humidity command on purpose: the SHT40 is factory calibrated, so a humidity error means a
+    bad part or board (flux residue, damage), and the fixture script fails the unit instead of hiding it.
+    EVT1 builds report their version as "0.14.0-evt1", and the hub never updates a node built for another
+    board with its own bundled firmware: flash EVT1 boards over USB or from nRF Connect.
   Diagnostics (v0.11): a read-only characteristic reports uptime, why it last restarted, readings sent,
   air-sensor read failures, sensors, calibration, link, update window, radio power, interval, connections
   and failed link-key attempts. The hub reads it at each check and shows it on http://plants.local/diag.
@@ -133,13 +172,25 @@
       I2C sensors  (LIGHT_I2C) SDA -> A4, SCL -> A5
 */
 
-static const char *FW_VERSION = "0.13.5";
+static const char *FW_VERSION = "0.14.0";      // EVT1 builds report "0.14.0-evt1" (see fwText)
+
+// ---------------- board choice (v0.13) ----------------
+#define BOARD_PROTO    1                         // XIAO with a v2.0 capacitive probe and breakout sensors (wiring above)
+#define BOARD_EVT1     2                         // GROUNDWELL EVT1 circuit board (see "EVT1 board" in the header)
+#ifndef GW_BOARD
+#define GW_BOARD       BOARD_PROTO               // <-- change to BOARD_EVT1 for the EVT1 board (CI: -DGW_BOARD=BOARD_EVT1)
+#endif
+#define GW_EVT1 (GW_BOARD == BOARD_EVT1)
 
 // ---------------- light sensor choice ----------------
 #define LIGHT_LDR      1                         // GL5539 photoresistor + DHT11, no I2C (the parts in hand)
 #define LIGHT_I2C      2                         // I2C sensors on D4/D5: SHT4x / AHT20 / VEML7700 / LTR390
 #define LIGHT_VEML7700 LIGHT_I2C                 // older name for the same wiring
 #define LIGHT_SENSOR   LIGHT_LDR                 // <-- change to LIGHT_I2C when you fit I2C sensors
+#if GW_EVT1
+#undef LIGHT_SENSOR
+#define LIGHT_SENSOR   LIGHT_I2C                 // EVT1 always has the SHT40 and VEML6030 on D4/D5
+#endif
 
 // ---------------- board ----------------
 #if defined(ARDUINO_ARCH_NRF52)
@@ -153,6 +204,9 @@ static const char *FW_VERSION = "0.13.5";
 #endif
 #else
 #error "GroundwellNode builds for the Seeed XIAO nRF52840, or as a test node for the Arduino Nano ESP32"
+#endif
+#if GW_EVT1 && !GW_NRF52
+#error "The EVT1 board carries a XIAO nRF52840: build it for that board"
 #endif
 
 #if GW_NRF52
@@ -205,16 +259,69 @@ static const uint16_t LDR_SETTLE_MS   = 5;
 
 // Factory calibration limits for the capacitive probe (raw counts, 12-bit, ratiometric to VDD).
 // A unit outside these fails calibration: wrong timer chip, damaged coating, probe not in water, and so on.
+#if GW_EVT1
+// EVT1 electrode: wider limits until EVT1 boards give real numbers (the peak detector is new; tune and tighten).
+static const uint16_t CAL_AIR_MIN   = 1800, CAL_AIR_MAX   = 4000;
+static const uint16_t CAL_WATER_MIN = 200,  CAL_WATER_MAX = 3200;
+static const uint16_t CAL_SPAN_MIN  = 400;   // air minus water
+#else
 static const uint16_t CAL_AIR_MIN   = 2400, CAL_AIR_MAX   = 3900;
 static const uint16_t CAL_WATER_MIN = 300,  CAL_WATER_MAX = 2600;
 static const uint16_t CAL_SPAN_MIN  = 700;   // air minus water
+#endif
 static const float    CAL_SD_MAX    = 15.0f; // counts; a probe still moving or settling fails
 static const uint8_t  CAL_SAMPLES   = 20;    // 20 readings ...
 static const uint16_t CAL_GAP_MS    = 500;   // ... 0.5 s apart = 10 s
 static const char    *CAL_FILE      = "/gwcal.bin";
 
+#if GW_EVT1
+// EVT1 soil sensing (v0.13). Values from the EVT1 schematic; see "EVT1 board" in the header.
+static const uint8_t  MOIST_PWM_TOP   = 8;       // 16 MHz / 8 = 2 MHz square wave into the moisture electrode
+static const uint16_t MOIST_SETTLE_MS = 5;       // the peak detector (1 nF, 1 MOhm bleed) settles in about 1 ms
+static const float    EC_R_REF        = 10000.0f;// R6, from EC_DRV_A to the sense node
+static const float    EC_R_SERIES     = 2000.0f; // R7 + R8, 1 kOhm in series with each pad
+static const uint8_t  EC_FLIPS        = 32;      // polarity flips per reading (equal time each way: no net DC)
+static const uint16_t EC_SETTLE_US    = 20;      // after each flip, before the sample
+static const float    EC_K_DEFAULT    = 1.0f;    // cell constant, 1/cm, until CAL EC measures this board's pads
+static const float    EC_K_MIN = 0.05f, EC_K_MAX = 20.0f;
+static const float    EC_ALPHA        = 0.02f;   // conductivity rises about 2% per C (KCl standards and soil water)
+static const char    *EC_FILE         = "/gwec.bin";
+static const float    NTC_R_TOP       = 10000.0f;// R5, from NTC_PWR to the sense node
+static const float    NTC_R25         = 10000.0f;// NCP15XH103F03RC: 10 kOhm at 25 C ...
+static const float    NTC_BETA        = 3380.0f; // ... B(25/50) = 3380 K
+static const uint16_t NTC_SETTLE_MS   = 10;      // 10k into the 100 nF filter: 1 ms time constant
+static const uint16_t BUTTON_POLL_MS  = 250;     // SW1 is polled, not an interrupt (see the header): a press must last about this long
+static const uint32_t BUTTON_QUIET_MS = 3000;    // after a press, ignore the button this long
+static const float    LIGHT_MIN_VDD   = 2.55f;   // VEML6030 operating voltage is 2.5 V minimum: below this, no light reading
+static const float    MOIST_VDD_REF   = 3.0f;    // the electrode count is normalised to this supply ...
+static const float    MOIST_VDD_SLOPE = 0.0f;    // ... by this many counts per volt (0 until the EVT1 supply sweep gives it; see the bring-up plan)
+// Calibration extras (CAL LUX, CAL AIRT, CAL SOILT), one record in flash.
+static const char    *CAL2_FILE       = "/gwcal2.bin";
+static const float    LUX_SCALE_MIN = 0.2f, LUX_SCALE_MAX = 8.0f;   // a light pipe can pass 15% to 70%; outside this the unit is wrong
+static const float    LUX_CAL_MIN = 50.0f, LUX_CAL_MAX = 100000.0f; // reference level for CAL LUX
+static const float    T_OFF_MAX = 1.5f;                              // largest air temperature offset CAL AIRT will store, C
+static const float    SOILT_OFF_MAX = 2.0f;                          // and for the soil NTC, C
+#endif
+
 // ---------------- pins ----------------
-#if GW_NRF52
+#if GW_EVT1
+// EVT1 pin map: D0 EC_SENSE, D1 NTC_SENSE, D2 MOIST_ADC, D3 MOIST_DRV, D4 SDA, D5 SCL,
+//               D6 EC_DRV_B, D7 EC_DRV_A, D8 NTC_PWR, D9 BTN, D10 OSC_EN (held low; JP2 oscillator option).
+static const int PIN_EC_SENSE  = A0;   // D0
+static const int PIN_NTC_SENSE = A1;   // D1
+static const int PIN_MOIST_ADC = A2;   // D2
+static const int PIN_MOIST_DRV = D3;
+static const int PIN_EC_DRV_B  = D6;
+static const int PIN_EC_DRV_A  = D7;
+static const int PIN_NTC_POWER = D8;
+static const int PIN_BUTTON    = D9;
+static const int PIN_CAP_AOUT  = A2;   // the shared capacitive code reads through readElectrode() on EVT1
+static const int PIN_CAP_POWER = D3;
+static const int PIN_OSC_EN    = D10;  // OSC_EN: held low. Never a DHT pin: the DHT code is compiled out on EVT1
+static const int PIN_DHT       = D10;  // placeholder for the DHT object only; dht.begin() is never called on EVT1
+__attribute__((unused)) static const char *I2C_PINS = "D4/D5";
+#define OUTPUT_STRONG OUTPUT_H0H1
+#elif GW_NRF52
 static const int PIN_CAP_AOUT  = A0;   // D0
 static const int PIN_CAP_POWER = D1;
 static const int PIN_DHT       = D6;
@@ -277,8 +384,23 @@ static bool fastKick = false;                         // FAST just arrived: brin
 static uint32_t dhtOnAt = 0;                          // when the DHT11's power pin went high this cycle
 static bool dht1Ok = false;                           // the first DHT11 read after power-up, for the serial line
 static float dht1T = 0, dht1H = 0;
+static char fwText[24];                               // FW_VERSION plus the board ("0.13.0-evt1"), as the hub sees it
 // Declared here, before any function: the Arduino IDE puts a prototype of every function above the first one.
 struct AirFilter { bool have, pend; float t, h, pt, ph; };
+#if GW_EVT1
+struct EcCal { uint32_t magic; float k; uint32_t check; };   // EC cell constant from CAL EC, in flash
+static const uint32_t EC_MAGIC = 0x31434547;         // "GEC1"
+static float ecK = EC_K_DEFAULT;
+static bool ecCalOk = false;
+struct Cal2 { uint32_t magic, mask; float luxScale, airTOff, soilTOff; uint32_t check; };   // CAL LUX / AIRT / SOILT, in flash
+static const uint32_t CAL2_MAGIC = 0x32434547;       // "GEC2"
+static const uint32_t CM_MOIST = 1, CM_EC = 2, CM_LUX = 4, CM_AIRT = 8, CM_SOILT = 16;   // calibration mask bits (CAL SHOW, diag "cm")
+static uint32_t cal2Mask = 0;                         // CM_LUX / CM_AIRT / CM_SOILT: which extras are stored
+static float luxScale = 1.0f, airTOff = 0.0f, soilTOff = 0.0f;
+static uint16_t lastEcUs = 0;                         // last soil reading, for INFO and the serial log
+static float lastSoilC = 0;
+static bool lastEcOk = false, lastSoilOk = false;
+#endif
 
 // ---------------- measurements ----------------
 // One ADC sample as 0..4095 of the supply rail, the scale every reading below is written for.
@@ -293,6 +415,10 @@ static uint16_t adcRead(int pin) {
 #endif
 }
 
+#if GW_EVT1
+static uint16_t readElectrode();                     // EVT1 moisture electrode, defined with the soil readings below
+static uint16_t probeScaleX100(uint16_t raw);        // defined with the factory calibration, used by READ
+#endif
 static uint16_t avgRead(int pin, uint8_t n) {
   adcRead(pin);                                      // discard the first sample after switching
   uint32_t acc = 0;
@@ -301,12 +427,17 @@ static uint16_t avgRead(int pin, uint8_t n) {
 }
 
 // Capacitive probe: power it, let the 555 + filter settle, read, power off.
+// EVT1 board: its moisture electrode instead, on the same scale (LOWER = wetter), so calibration is unchanged.
 static uint16_t readCapacitive() {
+#if GW_EVT1
+  return readElectrode();
+#else
   digitalWrite(PIN_CAP_POWER, HIGH);
   delay(CAP_SETTLE_MS);
   uint16_t v = avgRead(PIN_CAP_AOUT, OVERSAMPLE);
   digitalWrite(PIN_CAP_POWER, LOW);
   return v;                                          // 0..4095 of VDD (ratiometric)
+#endif
 }
 
 // Supply voltage through the SAADC's internal VDD channel (no divider, no leakage).
@@ -407,6 +538,43 @@ static bool airFilter(AirFilter &f, float t, float h) {
   return false;
 }
 // ---- end sensor math ----
+
+#if GW_EVT1
+// ---- soil math (host-tested: tools/soil_math_test.cpp) ----
+// EC divider: EC_DRV_A (D7) -> R6 10k -> EC_SENSE (A0) -> R8 1k -> pad A ~ soil ~ pad B -> R7 1k -> EC_DRV_B (D6).
+// With D7 high and D6 low the sense node reads Rx / (Rref + Rx); flipped, it reads Rref / (Rref + Rx),
+// where Rx is the soil plus the two 1k resistors. a and b are the mean counts (0..4095 of VDD) in each direction.
+// Returns the soil's resistance in ohms, or a negative number for an open circuit (dry soil, stake out of the pot).
+static float ecSoilOhms(float a, float b) {
+  float sum = 0; int n = 0;
+  if (a < 4090.0f && a > 0.5f) { sum += EC_R_REF * a / (4095.0f - a); n++; }
+  if (b > 5.0f && b < 4094.5f) { sum += EC_R_REF * (4095.0f - b) / b; n++; }
+  if (!n) return -1.0f;
+  float r = sum / n - EC_R_SERIES;
+  return r < 1.0f ? 1.0f : r;
+}
+// Bulk soil conductivity at the soil's own temperature, uS/cm: cell constant (1/cm) over the resistance.
+static uint16_t ecMicroSiemens(float ohms, float k) {
+  if (ohms <= 0) return 0;                           // open circuit: nothing conducts
+  float us = k * 1.0e6f / ohms;
+  return (uint16_t)(us > 65535.0f ? 65535 : lroundf(us));
+}
+// Soil NTC: NTC_PWR (D8) -> R5 10k -> NTC_SENSE (A1) -> NTC -> GND. Beta equation, 25 C reference.
+// Returns false for a reading off either end (NTC open or shorted).
+static bool ntcCelsius(float counts, float &tC) {
+  if (counts < 40.0f || counts > 4055.0f) return false;
+  float r = NTC_R_TOP * counts / (4095.0f - counts);
+  tC = 1.0f / (1.0f / 298.15f + logf(r / NTC_R25) / NTC_BETA) - 273.15f;
+  return tC > -40.0f && tC < 85.0f;
+}
+// CAL EC: the cell constant that makes this resistance read a standard solution's conductivity.
+// refUs25 is the standard's value at 25 C (1413 uS/cm for 0.01 M KCl); it reads higher when warmer.
+static float ecCellConstant(float ohms, float refUs25, float tC) {
+  float refT = refUs25 * (1.0f + EC_ALPHA * (tC - 25.0f));
+  return refT * ohms / 1.0e6f;
+}
+// ---- end soil math ----
+#endif
 
 #if LIGHT_SENSOR == LIGHT_I2C
 // ---------------- I2C sensors ----------------
@@ -587,7 +755,11 @@ static bool readAir(float &tempC, float &rh) {
   if (shtOk) return sht4xRead(tempC, rh);
   if (ahtOk) return aht20Read(tempC, rh);
 #endif
+#if GW_EVT1
+  return false;                                      // no DHT11 fallback on EVT1 (D10 is OSC_EN)
+#else
   return readDHT(tempC, rh);
+#endif
 }
 
 // ---------------- battery helpers (v0.13) ----------------
@@ -599,7 +771,9 @@ static void sleepUntil(uint32_t t) {
 
 // True when the air reading comes from the DHT11 (no SHT4x or AHT20 found on I2C).
 static bool dhtInUse() {
-#if LIGHT_SENSOR == LIGHT_I2C
+#if GW_EVT1
+  return false;                                      // no DHT11 on EVT1, and D10 is OSC_EN: never drive it as a DHT pin
+#elif LIGHT_SENSOR == LIGHT_I2C
   return !shtOk && !ahtOk;
 #else
   return true;
@@ -609,12 +783,16 @@ static bool dhtInUse() {
 // DHT11 power from PIN_DHT_POWER. If its VCC is still on 3V3 this does nothing harmful: the pin just has
 // nothing on it, and the sensor stays powered as before.
 static void dhtPowerOn() {
+#if !GW_EVT1
   digitalWrite(PIN_DHT_POWER, HIGH);
+#endif
   dhtOnAt = millis();
 }
 static void dhtPowerOff() {
+#if !GW_EVT1
   digitalWrite(PIN_DHT_POWER, LOW);
   pinMode(PIN_DHT, INPUT);    // the DHT library leaves its internal pull-up on, which would feed an unpowered sensor
+#endif
 }
 
 // This cycle's air reading. With the DHT11: wait out its power-up time (the soil and light readings already ran
@@ -755,6 +933,253 @@ static bool storeWrite(const char *path, const void *buf, size_t n) { return pre
 static void storeRemove(const char *path) { if (prefs.isKey(prefKey(path))) prefs.remove(prefKey(path)); }
 #endif
 
+#if GW_EVT1
+// ---------------- EVT1 soil readings ----------------
+// Moisture electrode: a 2 MHz square wave from D3 through R1 (10k) into the electrode, with a 1N4148 / 1 nF / 1M
+// peak detector on A2 (after b-parasite). Wetter soil adds capacitance and shrinks the wave, so the count falls
+// as the soil gets wetter, like the v2.0 probe. The PWM peripheral runs only for the few ms of the reading.
+static uint16_t readElectrode() {
+  HardwarePWM &pwm = HwPWM3;                         // PWM0..2 are left for analogWrite() and tone()
+  pwm.setClockDiv(PWM_PRESCALER_PRESCALER_DIV_1);    // 16 MHz
+  pwm.setMaxValue(MOIST_PWM_TOP);
+  pwm.addPin(PIN_MOIST_DRV);
+  pwm.writePin(PIN_MOIST_DRV, MOIST_PWM_TOP / 2);    // 50% duty
+  delay(MOIST_SETTLE_MS);
+  uint16_t v = avgRead(PIN_MOIST_ADC, OVERSAMPLE);
+  if (MOIST_VDD_SLOPE != 0.0f) {                     // the peak detector's diode drop is not ratiometric: normalise to MOIST_VDD_REF
+    float adj = (float)v + MOIST_VDD_SLOPE * (MOIST_VDD_REF - readVDD());
+    v = (uint16_t)(adj < 0.0f ? 0.0f : adj > 4095.0f ? 4095.0f : adj + 0.5f);
+  }
+  pwm.removePin(PIN_MOIST_DRV);
+  pwm.stop();
+  pinMode(PIN_MOIST_DRV, OUTPUT);
+  digitalWrite(PIN_MOIST_DRV, LOW);
+  return v;                                          // 0..4095 of VDD
+}
+
+// EC pads: drive one way, sample, flip, sample, EC_FLIPS times, so the pads see no net DC (no plating, no drift).
+// Both drive pins end low: no current flows between readings.
+static float readSoilOhms() {
+  uint32_t sa = 0, sb = 0;
+  adcRead(PIN_EC_SENSE);                             // connect the ADC to the sense pin first
+  for (uint8_t i = 0; i < EC_FLIPS; i++) {
+    digitalWrite(PIN_EC_DRV_B, LOW);  digitalWrite(PIN_EC_DRV_A, HIGH);
+    delayMicroseconds(EC_SETTLE_US);
+    sa += adcRead(PIN_EC_SENSE);
+    digitalWrite(PIN_EC_DRV_A, LOW);  digitalWrite(PIN_EC_DRV_B, HIGH);
+    delayMicroseconds(EC_SETTLE_US);
+    sb += adcRead(PIN_EC_SENSE);
+  }
+  digitalWrite(PIN_EC_DRV_B, LOW);
+  return ecSoilOhms((float)sa / EC_FLIPS, (float)sb / EC_FLIPS);
+}
+
+static bool readSoilTemp(float &tC) {
+  digitalWrite(PIN_NTC_POWER, HIGH);
+  delay(NTC_SETTLE_MS);
+  uint16_t c = avgRead(PIN_NTC_SENSE, OVERSAMPLE);
+  digitalWrite(PIN_NTC_POWER, LOW);
+  return ntcCelsius(c, tC);
+}
+
+static uint32_t ecCheck(const EcCal &c) { uint32_t u; memcpy(&u, &c.k, 4); return u ^ 0x5A5AA5A5u; }
+static void loadEcCal() {
+  EcCal c;
+  ecCalOk = storeRead(EC_FILE, &c, sizeof c) && c.magic == EC_MAGIC && c.check == ecCheck(c) && c.k >= EC_K_MIN && c.k <= EC_K_MAX;
+  ecK = ecCalOk ? c.k : EC_K_DEFAULT;
+}
+// CAL EC <uS/cm>: stake in a conductivity standard up to the soil line (1413 uS/cm at 25 C is the usual one).
+static void calEc(unsigned refUs) {
+  if (refUs < 100 || refUs > 20000) { Serial.println("CAL EC FAIL reason=standard_out_of_range (100 to 20000 uS/cm)"); return; }
+  float ohms = 0, tSum = 0;
+  uint8_t tN = 0;
+  for (uint8_t i = 0; i < 8; i++) {                  // 8 readings over about 2 s
+    float r = readSoilOhms(), t;
+    if (r <= 0) { Serial.println("CAL EC FAIL reason=open_circuit (are the pads in the solution?)"); return; }
+    ohms += r / 8;
+    if (readSoilTemp(t)) { tSum += t; tN++; }
+    delay(250);
+  }
+  bool tOk = tN > 0;
+  float tC = tOk ? tSum / tN : 25.0f;
+  if (!tOk) Serial.println("CAL EC note: soil temperature failed, assuming 25 C");
+  float k = ecCellConstant(ohms, (float)refUs, tC);
+  if (k < EC_K_MIN || k > EC_K_MAX) { Serial.printf("CAL EC FAIL reason=cell_constant_out_of_range k=%.3f ohms=%.0f\n", k, ohms); return; }
+  EcCal c = {EC_MAGIC, k, 0};
+  c.check = ecCheck(c);
+  if (!storeWrite(EC_FILE, &c, sizeof c)) { Serial.println("CAL EC FAIL reason=flash_write"); return; }
+  loadEcCal();
+  Serial.printf("CAL EC PASS k=%.4f ohms=%.0f temp=%.1f standard=%u saved\n", ecK, ohms, tC, refUs);
+}
+
+// Button SW1 (D9 to GND) is polled from the wait loop in loop(), four times a second (see the header).
+
+// ---- cal math (host-tested: tools/cal_math_test.cpp) ----
+// Mean and spread (largest minus smallest) of n samples.
+static void calStats(const float *v, uint8_t n, float &mean, float &spread) {
+  float sum = 0, lo = v[0], hi = v[0];
+  for (uint8_t i = 0; i < n; i++) { sum += v[i]; if (v[i] < lo) lo = v[i]; if (v[i] > hi) hi = v[i]; }
+  mean = sum / n;
+  spread = hi - lo;
+}
+// CAL LUX: the scale that makes the measured light read the reference. Returns nullptr if it is fine, else why not.
+static const char *calLuxCheck(float ref, float measured, float spread, float &scale) {
+  scale = 1.0f;
+  if (!(ref >= LUX_CAL_MIN && ref <= LUX_CAL_MAX)) return "reference_out_of_range";
+  if (!(measured > 1.0f)) return "no_light_measured";
+  if (spread > 0.05f * measured) return "light_unsteady";
+  scale = ref / measured;
+  if (!(scale >= LUX_SCALE_MIN && scale <= LUX_SCALE_MAX)) return "scale_out_of_range";
+  return nullptr;
+}
+// CAL AIRT / CAL SOILT: offset = reference - measured, no larger than maxOff, and the readings steady to 0.3 C.
+static const char *calOffsetCheck(float ref, float measured, float spread, float maxOff, float &off) {
+  off = 0.0f;
+  if (!(ref > -20.0f && ref < 60.0f)) return "reference_out_of_range";
+  if (!(spread <= 0.3f)) return "temperature_unsteady";
+  off = ref - measured;
+  if (!(fabsf(off) <= maxOff)) return "offset_too_large";
+  return nullptr;
+}
+// ---- end cal math ----
+
+// ---------------- EVT1 calibration extras (v0.14.0) ----------------
+// One small record, CAL2_FILE: the light scale and the two temperature offsets, each present only if its command ran.
+static uint32_t cal2Sum(const Cal2 &c) {
+  uint32_t a, b, d;
+  memcpy(&a, &c.luxScale, 4); memcpy(&b, &c.airTOff, 4); memcpy(&d, &c.soilTOff, 4);
+  return (a ^ (b * 2654435761u) ^ (d * 40503u) ^ (c.mask * 2246822519u)) ^ 0x5A5AA5A5u;
+}
+static void loadCal2() {
+  Cal2 c;
+  bool ok = storeRead(CAL2_FILE, &c, sizeof c) && c.magic == CAL2_MAGIC && c.check == cal2Sum(c);
+  cal2Mask = 0; luxScale = 1.0f; airTOff = 0.0f; soilTOff = 0.0f;
+  if (!ok) return;
+  if ((c.mask & CM_LUX)   && c.luxScale >= LUX_SCALE_MIN && c.luxScale <= LUX_SCALE_MAX)    { cal2Mask |= CM_LUX;   luxScale = c.luxScale; }
+  if ((c.mask & CM_AIRT)  && fabsf(c.airTOff) <= T_OFF_MAX)                                 { cal2Mask |= CM_AIRT;  airTOff = c.airTOff; }
+  if ((c.mask & CM_SOILT) && fabsf(c.soilTOff) <= SOILT_OFF_MAX)                            { cal2Mask |= CM_SOILT; soilTOff = c.soilTOff; }
+}
+static bool saveCal2() {
+  if (!cal2Mask) { storeRemove(CAL2_FILE); return true; }
+  Cal2 c = {CAL2_MAGIC, cal2Mask, luxScale, airTOff, soilTOff, 0};
+  c.check = cal2Sum(c);
+  return storeWrite(CAL2_FILE, &c, sizeof c);
+}
+static uint32_t calMask() { return (calOk ? CM_MOIST : 0) | (ecCalOk ? CM_EC : 0) | cal2Mask; }
+
+// n samples of one channel, 1 s apart (the soil NTC and the air sensor are slow to settle, light is steady or it isn't).
+// which: 0 light (raw lux), 1 air temperature, 2 soil temperature. Returns how many samples were good.
+static uint8_t calSample(uint8_t which, float *out, uint8_t n) {
+  uint8_t got = 0;
+  for (uint8_t i = 0; i < n; i++) {
+    float v = 0, h = 0;
+    bool ok = which == 0 ? readLight(v) : which == 1 ? readAir(v, h) : readSoilTemp(v);
+    if (ok) out[got++] = v;
+    if (i + 1 < n) delay(1000);
+  }
+  return got;
+}
+static void calLux(float ref) {
+  float v[5], mean = 0, spread = 0, scale = 1.0f;
+  uint8_t n = calSample(0, v, 5);
+  if (n < 4) { Serial.println("CAL LUX FAIL reason=light_sensor_not_answering"); return; }
+  calStats(v, n, mean, spread);
+  const char *why = calLuxCheck(ref, mean, spread, scale);
+  if (why) { Serial.printf("CAL LUX FAIL reason=%s ref=%.1f measured=%.1f spread=%.1f scale=%.3f\n", why, ref, mean, spread, scale); return; }
+  luxScale = scale; cal2Mask |= CM_LUX;
+  if (!saveCal2()) { Serial.println("CAL LUX FAIL reason=flash_write"); return; }
+  Serial.printf("CAL LUX PASS scale=%.4f measured=%.1f ref=%.1f saved\n", luxScale, mean, ref);
+}
+static void calTemp(bool soil, float ref) {
+  const char *name = soil ? "SOILT" : "AIRT";
+  float v[5], mean = 0, spread = 0, off = 0;
+  uint8_t n = calSample(soil ? 2 : 1, v, 5);
+  if (n < 4) { Serial.printf("CAL %s FAIL reason=sensor_not_answering\n", name); return; }
+  calStats(v, n, mean, spread);
+  const char *why = calOffsetCheck(ref, mean, spread, soil ? SOILT_OFF_MAX : T_OFF_MAX, off);
+  if (why) { Serial.printf("CAL %s FAIL reason=%s ref=%.2f measured=%.2f spread=%.2f offset=%+.2f\n", name, why, ref, mean, spread, off); return; }
+  if (soil) { soilTOff = off; cal2Mask |= CM_SOILT; } else { airTOff = off; cal2Mask |= CM_AIRT; }
+  if (!saveCal2()) { Serial.printf("CAL %s FAIL reason=flash_write\n", name); return; }
+  Serial.printf("CAL %s PASS offset=%+.2f measured=%.2f ref=%.2f saved\n", name, off, mean, ref);
+}
+static void calClearExtra(uint32_t bit, const char *name) {
+  cal2Mask &= ~bit;
+  if (bit == CM_LUX) luxScale = 1.0f; else if (bit == CM_AIRT) airTOff = 0.0f; else soilTOff = 0.0f;
+  Serial.printf("CAL %s CLEARED %s\n", name, saveCal2() ? "OK" : "FAIL reason=flash_write");
+}
+static void calShow() {
+  Serial.printf("CAL SHOW moist=%s air=%u water=%u ec=%s k=%.4f lux=%s luxscale=%.4f airt=%s airt_off=%+.2f soilt=%s soilt_off=%+.2f mask=%02lx OK\n",
+                calOk ? "yes" : "no", calOk ? cal.air : 0, calOk ? cal.water : 0, ecCalOk ? "yes" : "no", ecK,
+                (cal2Mask & CM_LUX) ? "yes" : "no", luxScale, (cal2Mask & CM_AIRT) ? "yes" : "no", airTOff,
+                (cal2Mask & CM_SOILT) ? "yes" : "no", soilTOff, (unsigned long)calMask());
+}
+
+// READ [n]: n readings of every channel, 1 s apart, averaged. Raw and calibrated values on one line, for the
+// fixture script (verification against references, the EC-vs-moisture bench study, supply sweeps). "na" = no reading.
+static void readCommand(unsigned n) {
+  if (n < 1) n = 5;
+  if (n > 30) n = 30;
+  double sVdd = 0, sCap = 0, sLux = 0, sAir = 0, sRh = 0, sOhm = 0, sSoil = 0;
+  unsigned nVdd = 0, nCap = 0, nLux = 0, nAir = 0, nOhm = 0, nSoil = 0;
+  for (unsigned i = 0; i < n; i++) {
+    float v = readVDD();                         sVdd += v; nVdd++;
+    sCap += readCapacitive();                    nCap++;
+    float lx;     if (v >= LIGHT_MIN_VDD && readLight(lx)) { sLux += lx; nLux++; }
+    float t, h;   if (readAir(t, h)) { sAir += t; sRh += h; nAir++; }
+    float o = readSoilOhms();                    if (o > 0) { sOhm += o; nOhm++; }
+    float st;     if (readSoilTemp(st)) { sSoil += st; nSoil++; }
+    if (i + 1 < n) delay(1000);
+  }
+  char f[24];
+  Serial.printf("READ n=%u", n);
+  if (nVdd)  Serial.printf(" vdd=%.3f", sVdd / nVdd);
+  if (nCap)  { float c = (float)(sCap / nCap); Serial.printf(" cap=%.1f", c); if (calOk) Serial.printf(" cap_pct=%.2f", probeScaleX100((uint16_t)(c + 0.5f)) / 100.0f); }
+  if (nAir)  Serial.printf(" air_c_raw=%.2f air_c=%.2f rh=%.2f", sAir / nAir, sAir / nAir + airTOff, sRh / nAir);
+  if (nLux)  Serial.printf(" lux_raw=%.1f lux=%.1f", sLux / nLux, sLux / nLux * luxScale);
+  if (nOhm)  { float o = (float)(sOhm / nOhm); snprintf(f, sizeof f, "%.0f", o); Serial.printf(" ec_ohms=%s ec_us=%u", f, ecMicroSiemens(o, ecK)); }
+  else       Serial.print(" ec_ohms=open ec_us=0");
+  if (nSoil) Serial.printf(" soil_c_raw=%.2f soil_c=%.2f", sSoil / nSoil, sSoil / nSoil + soilTOff);
+  Serial.printf(" nlux=%u nair=%u nsoil=%u OK\n", nLux, nAir, nSoil);
+}
+
+// SELFTEST: the first thing to run on a new board, in air, nothing connected to the stake. One line per check,
+// then "SELFTEST RESULT PASS|FAIL". A WARN does not fail the board: it says what to look at.
+static bool stLine(const char *name, bool ok, const char *detail, bool warn) {
+  Serial.printf("SELFTEST %-9s %s %s\n", name, ok ? (warn ? "WARN" : "PASS") : "FAIL", detail);
+  return ok;
+}
+static void selfTest() {
+  char d[120];
+  int bad = 0;
+  float vdd = readVDD();
+  snprintf(d, sizeof d, "vdd=%.3f V (USB 3.0 to 3.4, coin cell 2.0 to 3.2)", vdd);
+  bad += !stLine("supply", vdd > 1.9f && vdd < 3.7f, d, false);
+  bad += !stLine("sht40", shtOk, shtOk ? "answers at 0x44" : "no answer at 0x44: U2, the 10k pull-ups R3/R4, or the 3.3 V rail", false);
+  float t = 0, h = 0;
+  bool ar = shtOk && sht4xRead(t, h);
+  snprintf(d, sizeof d, "%.2f C %.1f %%RH", t, h);
+  bad += !stLine("air", ar && t > -10.0f && t < 60.0f && h > 1.0f && h < 99.0f, ar ? d : "read failed or out of range", false);
+  bad += !stLine("veml6030", vemlOk, vemlOk ? "answers at 0x10" : "no answer at 0x10: U3, ADDR to ground, or the 3.3 V rail", false);
+  float lx = 0;
+  bool lr = vemlOk && vdd >= LIGHT_MIN_VDD && readLight(lx);
+  snprintf(d, sizeof d, "%.1f lux", lx);
+  bad += !stLine("light", lr && lx < 200000.0f, lr ? d : "no reading (supply below 2.55 V, or the part is not answering)", false);
+  uint16_t e = readElectrode();
+  snprintf(d, sizeof d, "count %u in air (expected %u to %u)", e, CAL_AIR_MIN, CAL_AIR_MAX);
+  bad += !stLine("electrode", e >= CAL_AIR_MIN && e <= CAL_AIR_MAX, d, false);
+  float ohms = readSoilOhms();
+  if (ohms < 0)        stLine("ec pads", true, "open in air: no leakage", false);
+  else if (ohms < 200) { snprintf(d, sizeof d, "%.0f ohm in air: pads shorted or the sense node is", ohms); bad += !stLine("ec pads", false, d, false); }
+  else                 { snprintf(d, sizeof d, "%.0f ohm in air: stake wet or dirty? dry and repeat", ohms); stLine("ec pads", true, d, true); }
+  float st = 0;
+  bool so = readSoilTemp(st);
+  snprintf(d, sizeof d, "%.1f C", st);
+  bad += !stLine("soil ntc", so && st > -10.0f && st < 50.0f, so ? d : "open or shorted (NTC, R5, the D8 power pin)", false);
+  bad += !stLine("button", digitalRead(PIN_BUTTON) == HIGH, digitalRead(PIN_BUTTON) == HIGH ? "reads high (not pressed)" : "reads low: pressed, stuck or shorted", false);
+  Serial.printf("SELFTEST RESULT %s fails=%d fw=%s mask=%02lx\n", bad ? "FAIL" : "PASS", bad, fwText, (unsigned long)calMask());
+}
+#endif
+
 // ---------------- factory calibration ----------------
 static uint16_t calCheck(const CalData &c) { return (uint16_t)(c.air ^ c.water ^ c.version ^ 0xA5A5u); }
 
@@ -814,7 +1239,11 @@ static void finishCal(uint16_t air, uint16_t water) {
 
 static const char *lightName() {
 #if LIGHT_SENSOR == LIGHT_I2C
+#if GW_EVT1
+  return vemlOk ? "veml6030" : "none";
+#else
   return vemlOk ? "veml7700" : ltrOk ? "ltr390" : "none";
+#endif
 #else
   return "ldr";
 #endif
@@ -834,7 +1263,12 @@ static void addrText(char *out) {
 static void printInfo() {
   char mac[18];
   addrText(mac);
-  Serial.printf("INFO fw=%s mac=%s interval_ms=%lu light=%s ", FW_VERSION, mac, (unsigned long)REPORT_MS, lightName());
+  Serial.printf("INFO fw=%s mac=%s interval_ms=%lu light=%s ", fwText, mac, (unsigned long)REPORT_MS, lightName());
+#if GW_EVT1
+  Serial.printf("board=evt1 eccal=%s k=%.4f mask=%02lx ", ecCalOk ? "yes" : "no", ecK, (unsigned long)calMask());
+  if (lastEcOk) Serial.printf("ec_us=%u ", lastEcUs);
+  if (lastSoilOk) Serial.printf("soil_c=%.1f ", lastSoilC);
+#endif
 #if LIGHT_SENSOR == LIGHT_I2C
   Serial.printf("air=%s uv=%s ", airSrc, ltrOk ? "ltr390" : "none");
 #else
@@ -848,11 +1282,33 @@ static void printInfo() {
 static void handleCommand(char *line) {
   for (char *c = line; *c; c++) if (*c >= 'a' && *c <= 'z') *c -= 32;   // case-insensitive
   unsigned a = 0, w = 0;
+#if GW_EVT1
+  float fv = 0;
+#endif
   if (!strcmp(line, "INFO")) printInfo();
   else if (!strcmp(line, "CAL AIR"))   { if (measurePoint("AIR", pendAir))     { if (pendWater) finishCal(pendAir, pendWater); } else pendAir = 0; }
   else if (!strcmp(line, "CAL WATER")) { if (measurePoint("WATER", pendWater)) { if (pendAir) finishCal(pendAir, pendWater); } else pendWater = 0; }
   else if (sscanf(line, "CAL SET %u %u", &a, &w) == 2) finishCal((uint16_t)a, (uint16_t)w);
   else if (!strcmp(line, "CAL CLEAR")) { storeRemove(CAL_FILE); calOk = false; pendAir = pendWater = 0; Serial.println("CAL CLEARED OK"); }
+#if GW_EVT1
+  else if (!strcmp(line, "CAL EC CLEAR")) { storeRemove(EC_FILE); loadEcCal(); Serial.printf("CAL EC CLEARED k=%.4f OK\n", ecK); }
+  else if (sscanf(line, "CAL EC %u", &a) == 1) calEc(a);
+  else if (!strcmp(line, "CAL LUX CLEAR"))   calClearExtra(CM_LUX, "LUX");
+  else if (!strcmp(line, "CAL AIRT CLEAR"))  calClearExtra(CM_AIRT, "AIRT");
+  else if (!strcmp(line, "CAL SOILT CLEAR")) calClearExtra(CM_SOILT, "SOILT");
+  else if (!strcmp(line, "CAL CLEAR ALL")) {
+    storeRemove(CAL_FILE); calOk = false; pendAir = pendWater = 0;
+    storeRemove(EC_FILE); loadEcCal();
+    cal2Mask = 0; luxScale = 1.0f; airTOff = 0.0f; soilTOff = 0.0f; storeRemove(CAL2_FILE);
+    Serial.println("CAL CLEARED ALL OK");
+  }
+  else if (!strcmp(line, "CAL SHOW")) calShow();
+  else if (sscanf(line, "CAL LUX %f", &fv) == 1)   calLux(fv);
+  else if (sscanf(line, "CAL AIRT %f", &fv) == 1)  calTemp(false, fv);
+  else if (sscanf(line, "CAL SOILT %f", &fv) == 1) calTemp(true, fv);
+  else if (!strcmp(line, "SELFTEST")) selfTest();
+  else if (!strcmp(line, "READ") || sscanf(line, "READ %u", &a) == 1) { if (!strcmp(line, "READ")) a = 5; readCommand(a); }
+#endif
 #if GW_NRF52
   else if (!strcmp(line, "UNLINK"))    { storeRemove(KEY_FILE); keyOk = false; updateInfo(); Serial.println("UNLINKED OK"); }
 #else
@@ -913,6 +1369,18 @@ static uint8_t buildBTHome(uint8_t *b, uint8_t pid, bool airOk, float tempC, flo
     b[n++] = 0x46; b[n++] = (uint8_t)(u <= 0 ? 0 : u >= 255.0f ? 255 : lroundf(u));
   }
   return n;                                          // 23 bytes with air + light + UV (the legacy advert allows 26), 11 with none
+}
+// EVT1 soil block (v0.13), added after buildBTHome's objects so the IDs still ascend:
+//         | [56 conductivity uS/cm (u16)] | [58 soil temperature (s8, 0.35 C steps)]
+// The conductivity is the bulk soil reading at the soil's own temperature: the cloud corrects it to 25 C and for
+// moisture. It goes out on alternate readings in place of the UV index, so a full packet is still 26 bytes.
+__attribute__((unused)) static uint8_t appendSoil(uint8_t *b, uint8_t n, bool ecOk, uint16_t ecUs, bool soilOk, float soilC) {
+  if (ecOk) { b[n++] = 0x56; b[n++] = (uint8_t)(ecUs & 0xFF); b[n++] = (uint8_t)(ecUs >> 8); }
+  if (soilOk) {
+    long t = lroundf(soilC / 0.35f);
+    b[n++] = 0x58; b[n++] = (uint8_t)(int8_t)(t < -128 ? -128 : t > 127 ? 127 : t);
+  }
+  return n;
 }
 // ---- end BTHome packet (host-tested: tools/bthome_roundtrip_test.cpp) ----
 
@@ -988,12 +1456,15 @@ static void updateDiag() {
            calOk ? 1 : 0, keyOk ? 1 : 0, (unsigned long)winLeft, (int)TX_POWER_DBM,
            (unsigned long)((fast ? FAST_REPORT_MS : REPORT_MS) / 1000), (unsigned long)connects, (unsigned long)authFails,
            (unsigned long)replyErrs);
+#if GW_EVT1
+  { size_t used = strlen(b); snprintf(b + used, sizeof b - used, ";brd=evt1;ecc=%d;cm=%lx", ecCalOk ? 1 : 0, (unsigned long)calMask()); }
+#endif
   gwDiag.write(b);
 }
 
 static void updateInfo() {
   char b[40];
-  snprintf(b, sizeof b, "%s;l=%d;w=%d;v=%.2f", FW_VERSION, keyOk ? 1 : 0, dfuWindowOpen() ? 1 : 0, lastVdd);
+  snprintf(b, sizeof b, "%s;l=%d;w=%d;v=%.2f", fwText, keyOk ? 1 : 0, dfuWindowOpen() ? 1 : 0, lastVdd);
   gwInfo.write(b);
 }
 
@@ -1211,6 +1682,7 @@ static void serviceBurst() {
 
 void setup() {
   Serial.begin(115200);
+  snprintf(fwText, sizeof fwText, "%s%s", FW_VERSION, GW_EVT1 ? "-evt1" : "");
 
   pinMode(LED_RED, OUTPUT);   digitalWrite(LED_RED, HIGH);    // LEDs are active-low: off
   pinMode(LED_GREEN, OUTPUT); digitalWrite(LED_GREEN, HIGH);
@@ -1219,21 +1691,38 @@ void setup() {
 #if GW_NRF52
   flashSleep();                                      // the unused QSPI flash chip: about 20 uA saved (v0.13)
 #endif
-  pinMode(PIN_CAP_POWER, OUTPUT_STRONG);             // the probe pulls a few mA
+  pinMode(PIN_CAP_POWER, OUTPUT_STRONG);             // the probe pulls a few mA (EVT1: the electrode drive, D3)
   digitalWrite(PIN_CAP_POWER, LOW);
+#if GW_EVT1
+  pinMode(PIN_EC_DRV_A, OUTPUT);  digitalWrite(PIN_EC_DRV_A, LOW);   // both low: no current through the pads
+  pinMode(PIN_EC_DRV_B, OUTPUT);  digitalWrite(PIN_EC_DRV_B, LOW);
+  pinMode(PIN_NTC_POWER, OUTPUT); digitalWrite(PIN_NTC_POWER, LOW);
+  pinMode(PIN_OSC_EN, OUTPUT);    digitalWrite(PIN_OSC_EN, LOW);     // the oscillator option stays off
+  pinMode(PIN_BUTTON, INPUT_PULLUP);
+#else
   pinMode(PIN_DHT_POWER, OUTPUT_STRONG);             // DHT11 VCC on D3 (v0.13): up to 2.5 mA while measuring
   dht.begin();
   dhtPowerOff();                                     // off until the first reading
+#endif
   storeBegin();
   loadCal();
+#if GW_EVT1
+  loadEcCal();
+  loadCal2();
+#endif
 #if LIGHT_SENSOR == LIGHT_I2C
   Wire.begin();
   shtOk  = sht4xBegin();
   ahtOk  = !shtOk && aht20Begin();
   vemlOk = veml.begin();
   if (vemlOk) veml.enable(false);                    // shut down until the first reading
+#if GW_EVT1
+  ltrOk  = false;                                    // no UV sensor on EVT1: leave 0x53 alone
+  airSrc = shtOk ? "sht4x" : ahtOk ? "aht20" : "none";
+#else
   ltrOk  = ltr390Begin();
   airSrc = shtOk ? "sht4x" : ahtOk ? "aht20" : "dht11";
+#endif
   Serial.printf("I2C sensors on %s: air %s, light %s, UV %s\n", I2C_PINS, airSrc, lightName(), ltrOk ? "ltr390" : "none");
 #else
   pinMode(PIN_LDR_POWER, OUTPUT_STRONG);
@@ -1254,7 +1743,7 @@ void setup() {
   beginLinkServices();
   bledis.setManufacturer("GROUNDWELL");
   bledis.setModel("Sensor node");
-  bledis.setSoftwareRev(FW_VERSION);                 // firmware revision stays the bootloader's (update apps read it)
+  bledis.setSoftwareRev(fwText);                 // firmware revision stays the bootloader's (update apps read it)
   bledis.begin();
 #else
   analogReadResolution(12);
@@ -1265,7 +1754,7 @@ void setup() {
 
   char mac[18];
   addrText(mac);
-  Serial.printf("GROUNDWELL node fw %s  address %s\n", FW_VERSION, mac);
+  Serial.printf("GROUNDWELL node fw %s  address %s\n", fwText, mac);
 #if GW_NRF52
   Serial.printf("Hub link: %s\n", keyOk ? "linked" : "not linked yet (a hub links it within 10 minutes of a reset)");
   if (DFU_WINDOW_MS) Serial.printf("Bluetooth updates open for %lu min: nRF Connect > \"GW\" > DFU\n", (unsigned long)(DFU_WINDOW_MS / 60000));
@@ -1274,10 +1763,18 @@ void setup() {
 #endif
   if (calOk) Serial.printf("Factory calibration: air %u, water %u (sending moisture %%)\n", cal.air, cal.water);
   else       Serial.println("No factory calibration yet (sending the raw capacitive count). Send CAL AIR, then CAL WATER.");
+#if GW_EVT1
+  if (ecCalOk) Serial.printf("EVT1 board: EC cell constant %.4f /cm (from CAL EC)\n", ecK);
+  else         Serial.printf("EVT1 board: EC not calibrated, using %.2f /cm. Stake in 1413 uS/cm standard, then CAL EC 1413.\n", ecK);
+  Serial.printf("EVT1 board: calibration mask %02lx (1 moisture, 2 EC, 4 light, 8 air T, 10 soil T). First power-up: send SELFTEST.\n", (unsigned long)calMask());
+#endif
 }
 
 void loop() {
   static uint32_t nextAt = 0;
+#if GW_EVT1
+  static uint32_t buttonQuietUntil = 0;
+#endif
   if (nextAt == 0) nextAt = millis();
 
   // v0.13: the DHT11 powers up first; soil, supply, light and UV are read during its 1.2 s warm-up.
@@ -1287,11 +1784,20 @@ void loop() {
   float vdd     = readVDD();
   lastVdd       = vdd;
   float lux = 0;
+#if GW_EVT1
+  bool luxOk    = vdd >= LIGHT_MIN_VDD && readLight(lux);   // below 2.5 V the VEML6030 is out of spec: send no light
+  if (luxOk) lux *= luxScale;                                // CAL LUX: the scale through the light pipe
+#else
   bool luxOk    = readLight(lux);
+#endif
+  uint8_t pid   = ++packetId;
   float uvi = 0;
   bool uvOk     = readUV(uvi);
   float tempC = 0, rh = 0;
   bool airRead  = readAirCycle(tempC, rh);
+#if GW_EVT1
+  if (airRead) tempC += airTOff;                     // CAL AIRT
+#endif
   readings++;
   if (!airRead) airFails++;
   static AirFilter airF = {false, false, 0, 0, 0, 0};
@@ -1299,7 +1805,19 @@ void loop() {
   int32_t capPct = calOk ? (int32_t)probeScaleX100(cap) : -1;
 
   uint8_t svc[31];
-  uint8_t len = buildBTHome(svc, ++packetId, airOk, tempC, rh, luxOk, lux, vdd, capPct, cap, uvOk, uvi);
+  uint8_t len = buildBTHome(svc, pid, airOk, tempC, rh, luxOk, lux, vdd, capPct, cap, uvOk, uvi);
+#if GW_EVT1
+  {                                                  // soil EC and temperature ride on every reading (no UV block to share with)
+    float ohms = readSoilOhms(), soilC = 0;
+    bool soilOk = readSoilTemp(soilC);
+    if (soilOk) soilC += soilTOff;                   // CAL SOILT
+    lastEcUs = ecMicroSiemens(ohms, ecK);
+    lastEcOk = true;                                 // an open circuit reads 0 uS/cm: dry soil, or the stake is out
+    lastSoilOk = soilOk;
+    if (soilOk) lastSoilC = soilC;
+    len = appendSoil(svc, len, true, lastEcUs, soilOk, soilC);
+  }
+#endif
   advertise(svc, len);
   uint32_t now = millis(), dt = lastSentAt ? now - lastSentAt : 0;
   lastSentAt = now;
@@ -1321,7 +1839,13 @@ void loop() {
 #endif
   if (capPct >= 0) snprintf(capTxt, sizeof capTxt, "capacitive %4u = %5.1f%%", cap, capPct / 100.0f);
   else             snprintf(capTxt, sizeof capTxt, "capacitive %4u (uncal)", cap);
-  Serial.printf("#%u dt=%lums  %s  %s%s  %s  VDD %.2f V\n", packetId, (unsigned long)dt, capTxt, airTxt, dht1Txt, luxTxt, vdd);
+#if GW_EVT1
+  char soilTxt[48] = "";
+  snprintf(soilTxt, sizeof soilTxt, lastSoilOk ? "  soil %u uS/cm %.1f C" : "  soil %u uS/cm", lastEcUs, lastSoilC);
+  Serial.printf("#%u dt=%lums  %s  %s  %s  VDD %.2f V%s\n", packetId, (unsigned long)dt, capTxt, airTxt, luxTxt, vdd, soilTxt);
+#else
+  Serial.printf("#%u dt=%lums  %s  %s  %s  VDD %.2f V\n", packetId, (unsigned long)dt, capTxt, airTxt, luxTxt, vdd);
+#endif
 
   // Absolute schedule: the next reading is due REPORT_MS after the last one was due, however long this
   // one took. The wait is a loop on the clock, so it can't end early, and it answers serial commands.
@@ -1335,6 +1859,16 @@ void loop() {
       uint32_t soon = millis() + FAST_REPORT_MS;
       if ((int32_t)(nextAt - soon) > 0) nextAt = soon;
     }
+#if GW_EVT1
+    if (digitalRead(PIN_BUTTON) == LOW && (int32_t)(millis() - buttonQuietUntil) >= 0) {   // SW1 held about half a second
+      buttonQuietUntil = millis() + BUTTON_QUIET_MS;
+      fastUntil = millis() + FAST_FOR_MS;
+      Serial.println("Button: FAST readings for 5 minutes");
+      digitalWrite(LED_BLUE, LOW); delay(100); digitalWrite(LED_BLUE, HIGH);   // one blue blink: it heard you
+      nextAt = millis();                             // read now, then every 5 s
+      break;
+    }
+#endif
 #if GW_NRF52
     serviceLink();
 #else
@@ -1342,7 +1876,10 @@ void loop() {
 #endif
     uint32_t left = nextAt - millis();
     if ((int32_t)left <= 0) break;
-#if GW_NRF52
+#if GW_EVT1
+    uint32_t pollMs = Serial ? 50 : BUTTON_POLL_MS;   // the button is polled, so the CPU wakes four times a second at most
+    uint32_t wait = left > pollMs ? pollMs : left;
+#elif GW_NRF52
     uint32_t wait = Serial ? (left > 50 ? 50 : left) : left;
 #else
     uint32_t wait = left > 50 ? 50 : left;           // also ends the 6 s burst on time
