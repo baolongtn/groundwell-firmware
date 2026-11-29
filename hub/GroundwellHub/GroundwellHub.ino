@@ -1,5 +1,5 @@
 /*
-  GROUNDWELL hub v0.13.5
+  GROUNDWELL hub v0.14.0
   Board: Seeed XIAO ESP32-C6, Arduino core "esp32 by Espressif Systems" 3.x (NOT 4.x: it replaced the BLE API),
          board "XIAO_ESP32C6", Tools > Partition Scheme: "Huge APP (3MB No OTA/1MB SPIFFS)".
          The menu only sets the IDE's size check: partitions.csv in this folder replaces the layout with two
@@ -12,10 +12,14 @@
       a cloud upload accepted, 10 minutes running), the hub goes back to the previous firmware on its own.
     - v0.11.1 fixes the /update file check, which refused every real upload up to v0.11.0. A hub on 0.11.0 or
       older takes this update from the Arduino IDE's network port or espota.py (docs/SETUP.md section 6).
-  Node updates (v0.10)
-    - The hub carries the node firmware inside its own (node_fw.h, made from the node build; the GitHub build
-      does this). After a hub update it checks every node, links new ones and updates old ones over Bluetooth,
-      one at a time, only on a healthy battery. Status per node: dashboard (Admin) and /update.
+  Updates from anywhere (v0.14.0)
+    - On the cloud dashboard, Updates > Install asks this hub for a release. The hub learns it in its next upload
+      reply, downloads it from the Worker, and installs only what the GROUNDWELL release key signed (fw_sign.h;
+      the GitHub build signs each release and builds the key's public half in). A hub update runs on trial as above.
+  Node updates (v0.10; v0.14.0: the node firmware comes from the cloud)
+    - The node firmware is a signed bundle (node-fw.bin) the hub keeps in its spare update slot, fetched from the
+      cloud with a release or uploaded on /update. After it arrives the hub checks every node, links new ones and
+      updates old ones over Bluetooth, one at a time, only on a healthy battery. Status per node: /diag and /update.
     - Linking: a node learns this hub's link key in the 10 minutes after its power-up or reset. After that
       only this hub (proving the key) can update it. A node linked elsewhere: press its reset button once.
   Diagnostics (v0.11)
@@ -140,8 +144,19 @@
 #include "ota_check.h"                // web update check: is the file a hub app image (host-tested)
 #include "local_sensors.h"            // sensors wired to the hub (v0.12): the node's own measurement code
 #if __has_include("node_fw.h")
-  #include "node_fw.h"                 // the node firmware to hand out (tools/make_node_fw_h.py; the GitHub build makes it)
+  #include "node_fw.h"                 // node firmware built in (tools/make_node_fw_h.py): local builds only since v0.14.0
 #endif
+#include <esp_partition.h>
+#include "fw_sign.h"                  // signed firmware: the release key's check (v0.14.0, host-tested)
+#if __has_include("fw_pubkey.h")
+  #include "fw_pubkey.h"               // the release key's public half (tools/fw_sign.py pubkey; the GitHub build makes it)
+#endif
+#ifndef GW_FW_KEY
+  #define GW_FW_KEY 0                  // built without the release key: refuses updates from the cloud
+  static const char FW_KEY_ID[] = "";
+  static const uint8_t FW_PUBKEY[1] = {0};
+#endif
+static const size_t FW_PUBKEY_LEN = GW_FW_KEY ? sizeof FW_PUBKEY : 0;
 #ifndef NODE_FW_BUNDLED
   #define NODE_FW_BUNDLED 0
   static const char NODE_FW_VERSION[] = "";
@@ -162,9 +177,9 @@
   #define GW_CRASH_TEST 0      // 1 = rollback test build: crashes 20 s after every boot (the GitHub build makes one)
 #endif
 #if GW_CRASH_TEST
-  #define GW_FW_VERSION "0.13.7-crashtest"
+  #define GW_FW_VERSION "0.14.0-crashtest"
 #else
-  #define GW_FW_VERSION "0.13.7"
+  #define GW_FW_VERSION "0.14.0"
 #endif
 static const char *FW_VERSION = GW_FW_VERSION;
 // Optional secrets.h (git-ignored): WIFI_SSID, WIFI_PASS, CLOUD_URL, INGEST_KEY and optionally OTA_PASS.
@@ -641,6 +656,8 @@ static void rotateHealthSlot() {
 
 // ---------------- cloud upload ----------------
 static void applyCloudCfg(const String &resp);
+static void cloudFwParse(const String &r);          // v0.14.0: updates from the cloud
+static void fwReport(String &b);
 
 static void uploadBatch() {
   if (otaBusy || jobBusy || cfg.url.length() == 0 || WiFi.status() != WL_CONNECTED) return;
@@ -659,7 +676,9 @@ static void uploadBatch() {
   int nSens = 0;
   for (int i = 0; i < MAX_SENSORS; i++) if (sensors[i].used) nSens++;
   body.reserve(200 + nSens * 220 + n * 44 + nc * 48 + nl * 40);
-  body += "{\"hub\":\"" HUB_ID "\",\"sensors\":[";
+  body += "{\"hub\":\"" HUB_ID "\"";
+  fwReport(body);                                   // v0.14.0: versions and update state for the cloud dashboard
+  body += ",\"sensors\":[";
   bool first = true;
   for (int i = 0; i < MAX_SENSORS; i++) {
     Sensor &s = sensors[i];
@@ -779,6 +798,7 @@ static void uploadBatch() {
   if (code == -100) Serial.println("  skipped: too little free memory for a secure connection");
   else if (code < 0) Serial.printf("  %s%s\n", HTTPClient::errorToString(code).c_str(), tlsErr[0] ? (String(" / TLS: ") + tlsErr).c_str() : "");
   if (reply.length()) applyCloudCfg(reply);
+  if (code == 200) cloudFwParse(reply);            // the release asked for on the dashboard, if any (v0.14.0)
 }
 
 // ---------------- web ----------------
@@ -1130,6 +1150,129 @@ static void trialMaybeConfirm() {   // proven: 10 minutes up, on Wi-Fi, a node h
   evr(M_HUB, S_ACT_HI, "TRIAL_PASSED", "Firmware %s passed its trial", FW_VERSION);
 }
 
+// ---------------- the node firmware this hub hands out (v0.14.0) ----------------
+// A signed node bundle (tools/fw_sign.py) kept in the hub's spare update slot, from the cloud or /update; else one
+// built into this hub (node_fw.h, local builds). The spare slot is free except while a new hub firmware is on
+// trial (it then holds the old one, to go back to), so the bundle is only written outside a trial, and dropped
+// before a hub update writes the slot. Payload from 4 KB, header in sector 0, written last: a bundle cut short
+// never looks complete. Mapped into memory, so the Bluetooth transfer reads it like the built-in one.
+struct NodeFw { bool ok; char ver[16]; const uint8_t *bin, *dat; uint32_t binLen; uint16_t datLen; const char *from; };
+static NodeFw nfw = {false, "", nullptr, nullptr, 0, 0, "none"};
+static esp_partition_mmap_handle_t nfwMap;
+static bool nfwMapped = false;
+
+static void nfwBuiltIn() {
+  nfw = {NODE_FW_BUNDLED != 0, "", NODE_FW_BIN, NODE_FW_DAT, NODE_FW_LEN, NODE_FW_DAT_LEN, NODE_FW_BUNDLED ? "built in" : "none"};
+  strlcpy(nfw.ver, NODE_FW_VERSION, sizeof nfw.ver);
+}
+static void nfwDrop() {                            // before anything writes the spare slot (no node job may be running)
+  if (nfwMapped) { esp_partition_munmap(nfwMap); nfwMapped = false; }
+  nfwBuiltIn();
+}
+
+// The kept bundle, if there is a good one: its hash and the release key's signature are checked again.
+static bool nfwLoad(char *why, size_t n) {
+  nfwDrop();
+  const esp_partition_t *p = esp_ota_get_next_update_partition(NULL);
+  uint8_t hb[NFW_HDR_LEN];
+  NodeFwHdr h;
+  if (!p || esp_partition_read(p, 0, hb, sizeof hb) || !nfwParseHdr(hb, h)) { snprintf(why, n, "none kept"); return false; }
+  uint32_t len = h.datLen + h.binLen;
+  const void *ptr = nullptr;
+  if (NFW_PAYLOAD_AT + len > p->size || esp_partition_mmap(p, NFW_PAYLOAD_AT, len, ESP_PARTITION_MMAP_DATA, &ptr, &nfwMap)) {
+    snprintf(why, n, "kept %s, but it can't be read", h.ver);
+    return false;
+  }
+  nfwMapped = true;
+  const uint8_t *b = (const uint8_t *)ptr;
+  uint8_t sha[32];
+  char msg[128];
+  FwSha sh;
+  sh.begin(); sh.add(b, len);
+  fwNodeMsg(msg, sizeof msg, h);
+  if (!sh.end(sha) || memcmp(sha, h.sha, 32) || !fwSigOk(FW_PUBKEY, FW_PUBKEY_LEN, msg, h.sig, h.sigLen)) {
+    nfwDrop();
+    snprintf(why, n, "kept %s, but it failed its check", h.ver);
+    return false;
+  }
+  if (NODE_FW_BUNDLED && dfuVersionCompare(NODE_FW_VERSION, h.ver) > 0) { nfwDrop(); snprintf(why, n, "the built-in one is newer"); return true; }
+  nfw = {true, "", b + h.datLen, b, h.binLen, (uint16_t)h.datLen, "kept"};
+  strlcpy(nfw.ver, h.ver, sizeof nfw.ver);
+  snprintf(why, n, "kept, signature checked");
+  return true;
+}
+
+// A node bundle coming in (cloud download or /update upload), written to the spare slot as it arrives.
+struct NfwWriter {
+  const esp_partition_t *p = nullptr;
+  uint8_t hb[NFW_HDR_LEN];
+  NodeFwHdr h;
+  uint32_t got = 0;
+  FwSha sha;
+  char err[96] = "";
+  bool begin() {
+    if (sha.ok) { uint8_t x[32]; sha.end(x); }     // a last upload that stopped halfway
+    got = 0; err[0] = 0;
+    if (trialActive) { strlcpy(err, "this hub's own new firmware is on trial; its spare slot holds the old one until it passes", sizeof err); return false; }
+    p = esp_ota_get_next_update_partition(NULL);
+    if (!p) { strlcpy(err, "this hub has a single app slot", sizeof err); return false; }
+    return true;
+  }
+  bool feed(const uint8_t *d, size_t n) {
+    if (got < NFW_HDR_LEN) {                       // the header first, then the payload
+      size_t k = n < NFW_HDR_LEN - got ? n : NFW_HDR_LEN - got;
+      memcpy(hb + got, d, k);
+      got += k; d += k; n -= k;
+      if (got == NFW_HDR_LEN && !headerIn()) return false;
+    }
+    if (!n) return true;
+    uint32_t off = got - NFW_HDR_LEN;
+    if (off + n > h.datLen + h.binLen) { strlcpy(err, "longer than its header says", sizeof err); return false; }
+    if (esp_partition_write(p, NFW_PAYLOAD_AT + off, d, n)) { strlcpy(err, "flash write failed", sizeof err); return false; }
+    sha.add(d, n);
+    got += n;
+    return true;
+  }
+  bool headerIn() {                                // the header is in: check its shape, clear the slot
+    if (!nfwParseHdr(hb, h)) { strlcpy(err, "not a GROUNDWELL node bundle (node-fw.bin)", sizeof err); return false; }
+    uint32_t end = (NFW_PAYLOAD_AT + h.datLen + h.binLen + 4095) & ~4095u;
+    if (end > p->size) { strlcpy(err, "too big for the spare slot", sizeof err); return false; }
+    nfwDrop();
+    esp_task_wdt_reset();
+    if (esp_partition_erase_range(p, 0, end)) { strlcpy(err, "flash erase failed", sizeof err); return false; }
+    esp_task_wdt_reset();
+    sha.begin();
+    return true;
+  }
+  bool complete() {                                // all of it arrived, and its hash matches the header
+    uint8_t s[32];
+    bool all = sha.ok && got == NFW_HDR_LEN + h.datLen + h.binLen;
+    bool hashed = sha.ok && sha.end(s);
+    if (!all) { snprintf(err, sizeof err, "cut short: %lu of %lu bytes", (unsigned long)got, (unsigned long)(NFW_HDR_LEN + h.datLen + h.binLen)); return false; }
+    if (!hashed || memcmp(s, h.sha, 32)) { strlcpy(err, "its contents don't match its hash", sizeof err); return false; }
+    return true;
+  }
+  bool signedOk() {
+    char msg[128];
+    fwNodeMsg(msg, sizeof msg, h);
+    if (fwSigOk(FW_PUBKEY, FW_PUBKEY_LEN, msg, h.sig, h.sigLen)) return true;
+    strlcpy(err, GW_FW_KEY ? "not signed by the GROUNDWELL release key" : "this hub was built without the release key", sizeof err);
+    return false;
+  }
+  bool keep() {                                    // header last: only now does the bundle count
+    if (esp_partition_write(p, 0, hb, NFW_HDR_LEN)) { strlcpy(err, "flash write failed", sizeof err); return false; }
+    char why[48];
+    if (!nfwLoad(why, sizeof why)) { snprintf(err, sizeof err, "written, but %s", why); return false; }
+    return true;
+  }
+};
+
+static void nodesDueNow() {                        // new node firmware: check every node at its next broadcast
+  xSemaphoreTake(lock, portMAX_DELAY);
+  for (int i = 0; i < MAX_NODES; i++) if (nodes[i].used && !nodes[i].local) { nodes[i].nextCheckAt = 0; nodes[i].fails = 0; }
+  xSemaphoreGive(lock);
+}
+
 static void startWatchdog() {   // a hang counts as a crash: the loop must come round within WATCHDOG_MS
   esp_task_wdt_config_t c = {.timeout_ms = WATCHDOG_MS, .idle_core_mask = 0, .trigger_panic = true};
   if (esp_task_wdt_reconfigure(&c) != ESP_OK) esp_task_wdt_init(&c);
@@ -1260,12 +1403,21 @@ static void handleUpdatePage() {
     b += "<p class=note>The new firmware runs on trial. If it crashes 3 times before it proves itself, the hub goes back to this one.</p>";
   }
   b += "<h1>Nodes</h1><p class=note>";
-  if (NODE_FW_BUNDLED) {                          // v0.13.7: hub and node numbers move separately; say so
-    b += "This hub carries node firmware <b>"; b += NODE_FW_VERSION;
-    b += "</b>, the newest, and updates its nodes to it over Bluetooth. Hub and node firmware are numbered separately: a hub-only release leaves the nodes as they are.";
+  if (nfw.ok) {                                   // v0.13.7: hub and node numbers move separately; say so
+    b += "Node firmware <b>"; b += nfw.ver; b += "</b> ("; b += nfw.from;
+    b += "): the hub updates its nodes to it over Bluetooth. Hub and node firmware are numbered separately: a hub-only release leaves the nodes as they are.";
+  } else b += "No node firmware yet, so the hub checks its nodes but doesn't update them. Install a release from the cloud dashboard, or upload node-fw.bin below.";
+  b += "</p>";
+  if (next) {                                     // v0.14.0: a signed node bundle, from a GitHub release
+    b += "<label>Node firmware: node-fw.bin</label><input type=file id=nf accept=.bin>";
+    b += "<button onclick=goN()>Upload</button><p id=ns class=note></p>";
+    b += "<script>function goN(){const f=document.getElementById('nf').files[0],s=document.getElementById('ns');if(!f)return;"
+         "const x=new XMLHttpRequest();x.open('POST','/update/node');"
+         "x.upload.onprogress=e=>{if(e.lengthComputable)s.textContent='Uploading '+Math.round(e.loaded*100/e.total)+'%'};"
+         "x.onload=()=>{s.textContent=x.responseText};x.onerror=()=>{s.textContent='Upload failed: the connection dropped.'};"
+         "const d=new FormData();d.append('nodefw',f);x.send(d)}</script>";
   }
-  else b += "This hub build carries no node firmware, so it checks its nodes but doesn't update them.";
-  b += "</p><table>";
+  b += "<table>";
   xSemaphoreTake(lock, portMAX_DELAY);
   int shown = 0;
   for (int i = 0; i < MAX_NODES; i++) if (nodes[i].used) {
@@ -1284,6 +1436,7 @@ static void handleUpdatePage() {
 }
 
 static bool upAuthed = false;
+static bool upOwnsOta = false;                   // this upload set otaBusy, so it clears it (not a cloud download's)
 static String upErr;
 static GwImgCheck upChk;                            // decides from the file's first 36 bytes, however they arrive
 #ifdef CONFIG_IDF_FIRMWARE_CHIP_ID
@@ -1304,7 +1457,9 @@ static void handleUpdateUpload() {
     if (!esp_ota_get_next_update_partition(NULL)) { upErr = "This hub has a single app slot: flash it over USB once."; return; }
     if (run && ESP.getSketchSize() > run->size) { upErr = "The running firmware is bigger than its slot: flash over USB."; return; }
     if (jobBusy) { upErr = "The hub is updating a node right now. Try again in a few minutes."; return; }
-    otaBusy = true;
+    if (otaBusy) { upErr = "The hub is installing an update right now. Try again in a few minutes."; return; }
+    nfwDrop();                                      // the upload writes the spare slot, where the node firmware is kept
+    otaBusy = upOwnsOta = true;
     evr(M_OPS, S_CMD, "HUB_UPD_START", "Web update started: receiving %s", up.filename.c_str());
     scan->stop();                                   // give Wi-Fi the radio while the file comes in
     if (!Update.begin(UPDATE_SIZE_UNKNOWN, U_FLASH)) upErr = String("Couldn't start: ") + Update.errorString();
@@ -1321,7 +1476,8 @@ static void handleUpdateUpload() {
   } else if (up.status == UPLOAD_FILE_ABORTED) {      // the browser went away: the done handler won't run
     if (Update.isRunning()) Update.abort();
     upErr = "Upload interrupted. Nothing was changed.";
-    if (otaBusy) { otaBusy = false; scan->start(0, nullptr, false); }
+    if (upOwnsOta) { upOwnsOta = false; otaBusy = false; scan->start(0, nullptr, false); }
+    char why[48]; nfwLoad(why, sizeof why);         // whatever is still intact in the spare slot
     evr(M_OPS, S_WARN_LO, "HUB_UPD_ABORTED", "Web update interrupted: nothing changed");
   }
 }
@@ -1331,9 +1487,10 @@ static void handleUpdateDone() {
   if (upErr.length() || !Update.isFinished()) {
     if (!upErr.length()) upErr = "The upload was incomplete. Nothing was changed.";
     if (Update.isRunning()) Update.abort();
-    if (otaBusy) { otaBusy = false; scan->start(0, nullptr, false); }
+    if (upOwnsOta) { upOwnsOta = false; otaBusy = false; scan->start(0, nullptr, false); }
     server.send(400, "text/plain", upErr + " The hub keeps running " + FW_VERSION + ".");
     evr(M_OPS, S_WARN_HI, "HUB_UPD_FAILED", "Web update failed: %s", upErr.c_str());
+    char why[48]; nfwLoad(why, sizeof why);
     return;
   }
   trialStart();
@@ -1343,12 +1500,292 @@ static void handleUpdateDone() {
   ESP.restart();
 }
 
+// A node bundle uploaded on /update (v0.14.0): kept only if the release key signed it.
+static NfwWriter upNode;
+static void handleNodeFwUpload() {
+  HTTPUpload &up = server.upload();
+  if (up.status == UPLOAD_FILE_START) {
+    upErr = "";
+    upAuthed = cfg.otapw.length() && server.authenticate("admin", cfg.otapw.c_str());
+    if (!upAuthed) { upErr = "Update password needed."; return; }
+    if (jobBusy) { upErr = "The hub is updating a node right now. Try again in a few minutes."; return; }
+    if (otaBusy) { upErr = "The hub is installing an update right now. Try again in a few minutes."; return; }
+    if (!upNode.begin()) { upErr = upNode.err; return; }
+    otaBusy = upOwnsOta = true;
+    scan->stop();
+  } else if (up.status == UPLOAD_FILE_WRITE) {
+    esp_task_wdt_reset();
+    if (upAuthed && !upErr.length() && !upNode.feed(up.buf, up.currentSize)) upErr = upNode.err;
+  } else if (up.status == UPLOAD_FILE_END) {
+    if (upAuthed && !upErr.length() && !(upNode.complete() && upNode.signedOk() && upNode.keep())) upErr = upNode.err;
+  } else if (up.status == UPLOAD_FILE_ABORTED) {
+    upErr = "Upload interrupted.";
+  }
+}
+
+static void handleNodeFwDone() {
+  if (!upAuthed) { server.requestAuthentication(BASIC_AUTH, "groundwell hub", "Update password needed (user admin)"); return; }
+  if (upOwnsOta) { upOwnsOta = false; otaBusy = false; scan->start(0, nullptr, false); }
+  if (upErr.length()) {
+    char why[48];
+    if (!nfw.ok) nfwLoad(why, sizeof why);
+    server.send(400, "text/plain", "Not kept: " + upErr + ".");
+    evr(M_OPS, S_WARN_HI, "NODE_FW_REFUSED", "Node firmware upload on /update not kept: %s", upErr.c_str());
+    return;
+  }
+  nodesDueNow();
+  server.send(200, "text/plain", String("Node firmware ") + nfw.ver + " kept: the release key's signature checks out. Each node updates at its next check.");
+  evr(M_OPS, S_CMD, "NODE_FW_UPLOADED", "Node firmware %s uploaded on /update, signature checked: nodes update at their next check", nfw.ver);
+}
+
+// ---------------- updates from the cloud (v0.14.0) ----------------
+// Install on the cloud dashboard sets the release this hub should run. Each upload reply then carries it (fwTag,
+// fwHub, fwHubSize, fwHubSha, fwHubSig, fwNode, fwNodeSize), and the hub fetches what is newer than it has from
+// the Worker (/api/fw/file), which serves the GitHub release. The connection isn't what's trusted: the release
+// key's signature is. A hub image goes into the spare slot and runs on trial; node firmware waits for the trial
+// to pass (the spare slot holds the old hub until then), then is kept there and the nodes update from it.
+struct CloudFw { bool set; char tag[40], hub[16], hubSha[65], hubSig[161], node[16]; uint32_t hubSize, nodeSize; };
+static CloudFw cfw;
+static char cfwSt[72] = "no release asked for", cfwErr[96] = "", cfwFailTag[40] = "";
+static uint8_t cfwFails = 0;
+static uint32_t cfwRetryAt = 0;
+
+static bool replyStr(const String &r, const char *key, char *out, size_t n) {
+  String k = String("\"") + key + "\":\"";
+  int a = r.indexOf(k);
+  if (a < 0) return false;
+  a += k.length();
+  int b = r.indexOf('"', a);
+  if (b < 0 || (size_t)(b - a) >= n) return false;
+  strlcpy(out, r.c_str() + a, b - a + 1);
+  return true;
+}
+static uint32_t replyNum(const String &r, const char *key) {
+  String k = String("\"") + key + "\":";
+  int a = r.indexOf(k);
+  return a < 0 ? 0 : (uint32_t)strtoul(r.c_str() + a + k.length(), nullptr, 10);
+}
+static bool hexOk(const char *h, size_t minLen, size_t maxLen) {
+  size_t n = strlen(h);
+  if (n < minLen || n > maxLen || n % 2) return false;
+  for (size_t k = 0; k < n; k++) if (!isxdigit((unsigned char)h[k])) return false;
+  return true;
+}
+
+// The release asked for, from an upload reply. No fwTag: nothing asked for (or Install cancelled).
+static void cloudFwParse(const String &r) {
+  CloudFw c = {};
+  bool tagged = replyStr(r, "fwTag", c.tag, sizeof c.tag);
+  if (!tagged) { if (cfw.set) strlcpy(cfwSt, "no release asked for", sizeof cfwSt); cfw.set = false; return; }
+  for (const char *t = c.tag; *t; t++) if (!isalnum((unsigned char)*t) && *t != '.' && *t != '-') { cfw.set = false; return; }
+  if (replyStr(r, "fwHub", c.hub, sizeof c.hub) && fwVerOk(c.hub)) {
+    c.hubSize = replyNum(r, "fwHubSize");
+    if (!replyStr(r, "fwHubSha", c.hubSha, sizeof c.hubSha) || !hexOk(c.hubSha, 64, 64) ||
+        !replyStr(r, "fwHubSig", c.hubSig, sizeof c.hubSig) || !hexOk(c.hubSig, 16, 160) || c.hubSize < 65536) c.hub[0] = 0;
+  } else c.hub[0] = 0;
+  if (replyStr(r, "fwNode", c.node, sizeof c.node) && fwVerOk(c.node)) c.nodeSize = replyNum(r, "fwNodeSize");
+  else c.node[0] = 0;
+  if (c.nodeSize < NFW_HDR_LEN + 1024 || c.nodeSize > NFW_HDR_LEN + 801u * 1024) c.node[0] = 0;
+  c.set = true;
+  cfw = c;
+}
+
+// One release file from the Worker into sink. False, with err set, on any problem.
+typedef bool (*FwSink)(const uint8_t *d, size_t n, void *ctx);
+static bool cloudFetch(const char *f, uint32_t size, FwSink sink, void *ctx, char *err, size_t en) {
+  int at = cfg.url.indexOf("/api/ingest");
+  if (at < 0) { snprintf(err, en, "the cloud URL doesn't end in /api/ingest"); return false; }
+  String url = cfg.url.substring(0, at) + "/api/fw/file?tag=" + cfw.tag + "&f=" + f;
+  WiFiClientSecure tls;
+  tls.setInsecure();                               // the release key's signature is what's trusted, not the connection
+  tls.setHandshakeTimeout(15);
+  HTTPClient http;
+  http.setTimeout(15000);
+  http.setConnectTimeout(10000);
+  http.setReuse(false);
+  if (!http.begin(tls, url)) { snprintf(err, en, "couldn't start the download"); return false; }
+  http.addHeader("Authorization", String("Bearer ") + cfg.key);
+  int code = http.GET();
+  if (code != 200) {
+    if (code < 0) snprintf(err, en, "download failed: %s", HTTPClient::errorToString(code).c_str());
+    else snprintf(err, en, "the cloud answered HTTP %d", code);
+    http.end();
+    return false;
+  }
+  int len = http.getSize();
+  if (len != (int)size) { snprintf(err, en, "the cloud sent %d bytes; the release says %lu", len, (unsigned long)size); http.end(); return false; }
+  auto *s = http.getStreamPtr();
+  static uint8_t buf[2048];
+  uint32_t got = 0, last = millis(), served = millis();
+  while (got < size) {
+    if (millis() - served > 250) { served = millis(); server.handleClient(); }   // /diag stays live: watch it download
+    size_t av = s->available();
+    if (!av) {
+      if (!http.connected() || millis() - last > 20000) break;
+      delay(2);
+      continue;
+    }
+    int r = s->read(buf, av < sizeof buf ? av : sizeof buf);
+    if (r <= 0) continue;
+    last = millis();
+    if (!sink(buf, r, ctx)) { http.end(); return false; }
+    got += r;
+    opProgress(got, size);
+    esp_task_wdt_reset();
+  }
+  http.end();
+  if (got != size) { snprintf(err, en, "the download stopped at %lu of %lu bytes", (unsigned long)got, (unsigned long)size); return false; }
+  return true;
+}
+
+struct HubSink { FwSha sha; char *err; size_t en; };
+static bool hubSink(const uint8_t *d, size_t n, void *ctx) {
+  HubSink &h = *(HubSink *)ctx;
+  if (gwImgFeed(upChk, d, n, HUB_CHIP_ID) == GW_IMG_BAD) { snprintf(h.err, h.en, "not a hub firmware for this board"); return false; }
+  if (Update.write((uint8_t *)d, n) != n) { snprintf(h.err, h.en, "writing it failed: %s", Update.errorString()); return false; }
+  h.sha.add(d, n);
+  return true;
+}
+static bool nodeSink(const uint8_t *d, size_t n, void *ctx) {
+  NfwWriter &w = *(NfwWriter *)ctx;
+  return w.feed(d, n);
+}
+
+static void cloudFwFailed() {                      // after the running step failed: retry in 30 min, 3 tries per release
+  if (strcmp(cfwFailTag, cfw.tag)) { strlcpy(cfwFailTag, cfw.tag, sizeof cfwFailTag); cfwFails = 0; }
+  cfwFails++;
+  cfwRetryAt = (millis() + 30UL * 60 * 1000) | 1;
+  snprintf(cfwSt, sizeof cfwSt, cfwFails >= 3 ? "failed 3 times; gave up on %s" : "failed on %s; trying again in 30 min", cfw.tag);
+  opEnd(false, S_WARN_HI, "%s (%s)", cfwErr, cfwFails >= 3 ? "gave up on this release after 3 tries" : "trying again in 30 min");
+  if (otaBusy) { otaBusy = false; scan->start(0, nullptr, false); }
+}
+
+static void cloudHubUpdate() {
+  char what[40];
+  snprintf(what, sizeof what, "Hub update to %s", cfw.hub);
+  opBegin("hub", what, false, true);
+  snprintf(cfwSt, sizeof cfwSt, "downloading hub %s", cfw.hub);
+  cfwErr[0] = 0;
+  opStep("Download it from the cloud");
+  uint8_t want[32], sig[80], got[32];
+  size_t wn = 0, sn = 0;
+  fwUnhex(cfw.hubSha, want, sizeof want, wn);
+  fwUnhex(cfw.hubSig, sig, sizeof sig, sn);
+  nfwDrop();                                       // the spare slot is about to be written
+  otaBusy = true;
+  scan->stop();
+  gwImgReset(upChk);
+  HubSink hs;
+  hs.err = cfwErr; hs.en = sizeof cfwErr;
+  hs.sha.begin();
+  uint32_t t0 = millis();
+  bool ok = Update.begin(cfw.hubSize, U_FLASH);
+  if (!ok) snprintf(cfwErr, sizeof cfwErr, "couldn't start: %s", Update.errorString());
+  ok = ok && cloudFetch("hub", cfw.hubSize, hubSink, &hs, cfwErr, sizeof cfwErr);
+  bool hashed = hs.sha.end(got);
+  if (ok && (!hashed || memcmp(got, want, 32))) { ok = false; strlcpy(cfwErr, "what arrived doesn't match the release's hash", sizeof cfwErr); }
+  if (!ok) { Update.abort(); opFail(S_WARN_HI, "%s", cfwErr); cloudFwFailed(); char why[48]; nfwLoad(why, sizeof why); return; }
+  opDone("%lu bytes in %.1f s; hash matches the release", (unsigned long)cfw.hubSize, (millis() - t0) / 1000.0f);
+  opStep("Check its signature");
+  char msg[160];
+  fwHubMsg(msg, sizeof msg, cfw.hub, cfw.hubSize, got);
+  if (!fwSigOk(FW_PUBKEY, FW_PUBKEY_LEN, msg, sig, sn)) {
+    strlcpy(cfwErr, GW_FW_KEY ? "not signed by the GROUNDWELL release key" : "this hub was built without the release key", sizeof cfwErr);
+    Update.abort(); opFail(S_WARN_HI, "%s", cfwErr); cloudFwFailed(); return;
+  }
+  opDone("signed by release key %s", FW_KEY_ID);
+  opStep("Install it in the spare slot");
+  if (!gwImgAccepted(upChk) || !Update.end(true)) {
+    snprintf(cfwErr, sizeof cfwErr, "the image didn't check out: %s", Update.errorString());
+    Update.abort(); opFail(S_WARN_HI, "%s", cfwErr); cloudFwFailed(); return;
+  }
+  opDone("the image checks out");
+  opStep("Restart into it");
+  trialStart();
+  otaPrefs.putString("note", String("Firmware ") + cfw.hub + " installed from the cloud (release " + cfw.tag + "), on trial.");
+  snprintf(cfwSt, sizeof cfwSt, "hub %s installed; restarting onto it", cfw.hub);
+  opDone("on trial after the restart: 3 crashes and it goes back to %s", FW_VERSION);
+  opEnd(true, S_ACT_HI, "%s from release %s installed; restarting onto it", cfw.hub, cfw.tag);
+  delay(500);
+  ESP.restart();
+}
+
+static void cloudNodeFetch() {
+  char what[40];
+  snprintf(what, sizeof what, "Node firmware %s from the cloud", cfw.node);
+  opBegin("hub", what, false, true);
+  snprintf(cfwSt, sizeof cfwSt, "downloading node firmware %s", cfw.node);
+  cfwErr[0] = 0;
+  opStep("Download it from the cloud");
+  static NfwWriter w;
+  otaBusy = true;
+  scan->stop();
+  uint32_t t0 = millis();
+  bool ok = w.begin() && cloudFetch("node", cfw.nodeSize, nodeSink, &w, cfwErr, sizeof cfwErr) && w.complete();
+  if (!ok) {
+    if (!cfwErr[0] || w.err[0]) strlcpy(cfwErr, w.err[0] ? w.err : "download failed", sizeof cfwErr);
+    opFail(S_WARN_HI, "%s", cfwErr); cloudFwFailed(); char why[48]; nfwLoad(why, sizeof why); return;
+  }
+  opDone("%lu bytes in %.1f s; hash matches its header", (unsigned long)cfw.nodeSize, (millis() - t0) / 1000.0f);
+  opStep("Check its signature");
+  if (!w.signedOk()) { strlcpy(cfwErr, w.err, sizeof cfwErr); opFail(S_WARN_HI, "%s", cfwErr); cloudFwFailed(); return; }
+  opDone("signed by release key %s", FW_KEY_ID);
+  opStep("Keep it for the node updates");
+  if (!w.keep()) { strlcpy(cfwErr, w.err, sizeof cfwErr); opFail(S_WARN_HI, "%s", cfwErr); cloudFwFailed(); return; }
+  opDone("%s kept in the spare slot (%lu KB)", nfw.ver, (unsigned long)(nfw.binLen / 1024));
+  otaBusy = false;
+  scan->start(0, nullptr, false);
+  nodesDueNow();
+  snprintf(cfwSt, sizeof cfwSt, "node firmware %s ready; nodes update at their next check", nfw.ver);
+  opEnd(true, S_ACT_HI, "node firmware %s kept; each node updates at its next check", nfw.ver);
+}
+
+// From loop(): fetch what the release asked for is newer than what this hub has. One thing at a time.
+static void cloudFwLoop() {
+  if (!cfw.set || otaBusy || jobBusy || WiFi.status() != WL_CONNECTED || millis() < 90000) return;
+  if (cfwRetryAt && (int32_t)(millis() - cfwRetryAt) < 0) return;
+  if (cfwFails >= 3 && !strcmp(cfwFailTag, cfw.tag)) return;
+  bool hubNew = cfw.hub[0] && dfuVersionCompare(cfw.hub, FW_VERSION) > 0;
+  bool nodeNew = cfw.node[0] && (!nfw.ok || dfuVersionCompare(cfw.node, nfw.ver) > 0);
+  if (!hubNew && !nodeNew) { snprintf(cfwSt, sizeof cfwSt, "up to date with %s", cfw.tag); return; }
+  if (trialActive) { strlcpy(cfwSt, "waiting: this hub's own new firmware is on trial", sizeof cfwSt); return; }
+  if (ESP.getFreeHeap() < 50000 || ESP.getMaxAllocHeap() < 20000) { strlcpy(cfwSt, "waiting: too little free memory for a download", sizeof cfwSt); return; }
+  if (hubNew) cloudHubUpdate();
+  else cloudNodeFetch();
+}
+
+// What the cloud dashboard shows about updates: in each upload.
+static void fwReport(String &b) {
+  b += ",\"fw\":{\"hub\":\""; b += FW_VERSION;
+  b += "\",\"node\":\""; b += nfw.ok ? nfw.ver : "";
+  b += "\",\"nodeFrom\":\""; b += nfw.from;
+  b += "\",\"key\":\""; b += FW_KEY_ID;
+  b += "\",\"trial\":"; b += trialActive ? "true" : "false";
+  b += ",\"tag\":\""; b += cfw.set ? cfw.tag : "";
+  b += "\",\"st\":\""; for (const char *c = cfwSt; *c; c++) if (*c != '"' && *c != '\\') b += *c;
+  b += "\",\"err\":\""; for (const char *c = cfwErr; *c; c++) if (*c != '"' && *c != '\\') b += *c;
+  b += "\",\"nodes\":\"";                         // "MAC=version;..." for the nodes the hub can update
+  bool first = true;
+  for (int i = 0; i < MAX_NODES; i++) {
+    const Node &n = nodes[i];
+    if (!n.used || n.local || !n.connectable) continue;
+    if (!first) b += ';';
+    first = false;
+    b += n.mac; b += '='; b += n.fw[0] ? n.fw : "?";
+  }
+  b += "\"}";
+}
+
 static void startArduinoOta() {   // Arduino IDE network uploads, with the same password
   if (arduinoOtaUp || cfg.otapw.length() < 8) return;
   ArduinoOTA.setHostname(HOSTNAME);
   ArduinoOTA.setPassword(cfg.otapw.c_str());
   ArduinoOTA.setMdnsEnabled(false);                 // the hub runs mDNS itself (see loop)
-  ArduinoOTA.onStart([]() { otaBusy = true; scan->stop(); evr(M_OPS, S_CMD, "IDE_UPLOAD_START", "Arduino IDE upload started"); });
+  ArduinoOTA.onStart([]() {
+    otaBusy = true; scan->stop();
+    if (!jobBusy) nfwDrop(); else nfw.ok = false;  // it writes the spare slot; a node job still running stops on its checksum
+    evr(M_OPS, S_CMD, "IDE_UPLOAD_START", "Arduino IDE upload started");
+  });
   ArduinoOTA.onProgress([](unsigned int, unsigned int) { esp_task_wdt_reset(); });
   ArduinoOTA.onEnd([]() { trialStart(); evr(M_OPS, S_ACT_HI, "IDE_UPLOAD_DONE", "Arduino IDE upload done: restarting into the new firmware"); });
   ArduinoOTA.onError([](ota_error_t e) { otaBusy = false; if (!jobBusy) scan->start(0, nullptr, false); evr(M_OPS, S_WARN_HI, "IDE_UPLOAD_FAILED", "Arduino IDE upload failed (error %u)", (unsigned)e); });
@@ -1545,7 +1982,7 @@ static uint32_t nodeTransfer(int i, const char *mac, uint8_t type, bool small) {
   uint16_t pkt = 20;
   uint32_t t0 = millis();
   char err[96];
-  const char *e = dfuTransfer(link, NODE_FW_BIN, NODE_FW_LEN, NODE_FW_DAT, NODE_FW_DAT_LEN, pkt, 8, err, sizeof err);
+  const char *e = dfuTransfer(link, nfw.bin, nfw.binLen, nfw.dat, nfw.datLen, pkt, 8, err, sizeof err);
   if (e) {
     opFail(S_WARN_HI, "%s", link.why ? link.why : e);   // the step that was running when it stopped
     uint8_t r = DFU_OP_RESET;                     // with response (v0.13.3): the control point drops writes without one
@@ -1565,10 +2002,10 @@ static uint32_t nodeTransfer(int i, const char *mac, uint8_t type, bool small) {
   if (kick == KICK_FW) opDone("its new firmware answered");
   else if (kick == KICK_BL) opWarn("its bootloader stayed in update mode: restarted it");
   else opDone("no answer yet: normal, it starts between broadcasts");
-  if (kick == KICK_BL) nodeStatus(i, "updated to %s in %lu s; restarted its bootloader to start it", NODE_FW_VERSION, took);
-  else nodeStatus(i, "updated to %s in %lu s", NODE_FW_VERSION, took);
-  opEnd(true, S_ACT_HI, "%s sent and installed in %lu s; its next check confirms it", NODE_FW_VERSION, took);
-  opAwait(NODE_FW_VERSION);
+  if (kick == KICK_BL) nodeStatus(i, "updated to %s in %lu s; restarted its bootloader to start it", nfw.ver, took);
+  else nodeStatus(i, "updated to %s in %lu s", nfw.ver, took);
+  opEnd(true, S_ACT_HI, "%s sent and installed in %lu s; its next check confirms it", nfw.ver, took);
+  opAwait(nfw.ver);
   return 45000;                                    // check its new version (and link it) on a later burst
 }
 
@@ -1666,7 +2103,7 @@ static uint32_t nodeCheck(int i, const char *mac, uint8_t type, float volt, bool
     // In its window the node accepts an update without a proof, as from a phone. So a node whose firmware can't
     // finish a link (before 0.13.2 its key and proof arrived cut short) is still brought up to date, and links
     // on a later check, after it restarts on the new firmware (v0.13.2).
-    bool windowUpdate = !proven && window && NODE_FW_BUNDLED && dfuVersionCompare(NODE_FW_VERSION, ver.c_str()) > 0;
+    bool windowUpdate = !proven && window && nfw.ok && dfuVersionCompare(nfw.ver, ver.c_str()) > 0;
     if (!proven && (linked || wrote)) {
       if (windowUpdate) opWarn("its proof %s; it can still update in its link window", authWhy);
       else opFail(wrote ? S_WARN_HI : S_WARN_LO, "its proof %s", authWhy);
@@ -1694,7 +2131,7 @@ static uint32_t nodeCheck(int i, const char *mac, uint8_t type, float volt, bool
       return 40000;
     }
   }
-  if (!NODE_FW_BUNDLED || dfuVersionCompare(NODE_FW_VERSION, ver.c_str()) <= 0) {
+  if (!nfw.ok || dfuVersionCompare(nfw.ver, ver.c_str()) <= 0) {
     nodeDisconnect();
     nodes[i].fails = 0;
     nodeStatus(i, "up to date (%s)", ver.length() ? ver.c_str() : "?");
@@ -1702,12 +2139,12 @@ static uint32_t nodeCheck(int i, const char *mac, uint8_t type, float volt, bool
     return CHECK_EVERY_MS;
   }
   char what[40];
-  snprintf(what, sizeof what, "Update %s to %s", ver.length() ? ver.c_str() : "?", NODE_FW_VERSION);
+  snprintf(what, sizeof what, "Update %s to %s", ver.length() ? ver.c_str() : "?", nfw.ver);
   opBecome(what);
   opStep("Check its battery");
   if (v > 0.5f && v < UPDATE_MIN_V) {
     nodeDisconnect();
-    nodeStatus(i, "battery %.2f V: update to %s waits", v, NODE_FW_VERSION);
+    nodeStatus(i, "battery %.2f V: update to %s waits", v, nfw.ver);
     opFail(S_WARN_LO, "%.2f V, below %.1f V: a coin cell may sag mid-update", v, UPDATE_MIN_V);
     opEnd(false, S_WARN_LO, "waits for a fresh battery; it tries again in 6 h");
     return 6UL * 3600 * 1000;
@@ -1727,7 +2164,7 @@ static uint32_t nodeCheck(int i, const char *mac, uint8_t type, float volt, bool
   ctrl->registerForNotify(onDfuNotify);            // the node only hands over with notifications on
   nodes[i].updating = true;
   nodes[i].pct = 0;
-  nodeStatus(i, "updating %s to %s", ver.c_str(), NODE_FW_VERSION);
+  nodeStatus(i, "updating %s to %s", ver.c_str(), nfw.ver);
   uint8_t go[2] = {DFU_OP_START, DFU_IMAGE_APP};
   bool ok = ctrl->writeValue(go, 2, true);
   if (!ok && nodeClient->isConnected()) {          // refused (an old node outside its window): it's still running
@@ -1905,8 +2342,8 @@ static void handleDiagApi() {
   jsonKV(j, "uploadS", (long)(UPLOAD_MS / 1000));
   jsonKV(j, "staleS", (long)(STALE_MS / 1000));
   jsonKV(j, "minMv", (long)lroundf(UPDATE_MIN_V * 1000));
-  jsonKV(j, "nodeFw", NODE_FW_VERSION);
-  jsonKB(j, "bundled", NODE_FW_BUNDLED);
+  jsonKV(j, "nodeFw", nfw.ok ? nfw.ver : "");
+  jsonKB(j, "bundled", nfw.ok);
   jsonKV(j, "checkS", (long)(CHECK_EVERY_MS / 1000));
   jsonKV(j, "hourS", (long)((hSlots - 1) * (H_SLOT_MS / 1000) + (now - hSlotAt) / 1000));   // how much of the last hour the counts cover
   jsonKV(j, "copies", (long)(ADV_BURST_COPIES));
@@ -1921,8 +2358,14 @@ static void handleDiagApi() {
   jsonKV(j, "heapBlock", (long)ESP.getMaxAllocHeap());
   jsonKV(j, "sketch", (long)ESP.getSketchSize());
   jsonKV(j, "slotSize", run ? (long)run->size : 0L);
-  jsonKV(j, "nodeFw", NODE_FW_VERSION);
-  jsonKV(j, "nodeFwLen", (long)NODE_FW_LEN);
+  jsonKV(j, "nodeFw", nfw.ok ? nfw.ver : "");
+  jsonKV(j, "nodeFwLen", (long)nfw.binLen);
+  jsonKV(j, "nodeFwFrom", nfw.from);                // v0.14.0: kept (cloud or /update), built in, or none
+  jsonKV(j, "fwKey", FW_KEY_ID);                    // the release key built in ("" = none: no cloud updates)
+  j += "\"cfw\":{";                                 // the release asked for on the cloud dashboard
+  jsonKB(j, "set", cfw.set); jsonKV(j, "tag", cfw.set ? cfw.tag : ""); jsonKV(j, "hub", cfw.set ? cfw.hub : ""); jsonKV(j, "node", cfw.set ? cfw.node : "");
+  jsonKV(j, "st", cfwSt); jsonKV(j, "err", cfwErr); jsonKV(j, "fails", (long)cfwFails);
+  jsonEnd(j, '}'); j += ',';
   jsonKV(j, "note", otaPrefs.getString("note", "").c_str());
   jsonKV(j, "crash", crashText.c_str());           // v0.12.1: the crash dump in flash, summarised
   jsonKB(j, "crashMine", crashIsMine);
@@ -2301,6 +2744,7 @@ void setup() {
   server.on("/api/diag/check", HTTP_POST, handleDiagCheck);
   server.on("/update", HTTP_GET, handleUpdatePage);
   server.on("/update", HTTP_POST, handleUpdateDone, handleUpdateUpload);
+  server.on("/update/node", HTTP_POST, handleNodeFwDone, handleNodeFwUpload);   // a signed node bundle (v0.14.0)
   server.onNotFound([]() {
     if (fromHotspot()) {                           // phones probing for a captive portal land on the setup page
       server.sendHeader("Location", String("http://") + WiFi.softAPIP().toString() + "/setup");
@@ -2311,9 +2755,13 @@ void setup() {
   });
   server.begin();
   lastDayPush = lastUpload = hSlotAt = millis();
-  Serial.printf(NODE_FW_BUNDLED ? "Node firmware %s bundled (%lu bytes): nodes are checked and updated from here\n"
-                                : "No node firmware bundled%s: nodes are checked, not updated\n",
-                NODE_FW_VERSION, (unsigned long)NODE_FW_LEN);
+  {                                                // the node firmware to hand out (v0.14.0): kept in the spare slot, or built in
+    char why[48];
+    bool kept = nfwLoad(why, sizeof why);
+    if (nfw.ok) evr(M_UPDATE, S_ACT_LO, "NODE_FW_READY", "Node firmware %s ready (%s, %s)", nfw.ver, nfw.from, why);
+    else evr(M_UPDATE, kept ? S_ACT_LO : S_DIAG, "NODE_FW_NONE", "No node firmware (%s): install a release on the cloud dashboard, or upload node-fw.bin on /update", why);
+    if (!GW_FW_KEY) evr(M_HUB, S_WARN_LO, "NO_RELEASE_KEY", "Built without the release key: this hub refuses updates from the cloud");
+  }
   if (trialActive) Serial.printf("Firmware %s is on trial (%u crashes allowed)\n", FW_VERSION, TRIAL_CRASHES - 1);
   if (!esp_ota_get_next_update_partition(NULL)) Serial.println("WARNING: no second app slot, so over-the-air updates are off. Flash once over USB.");
   startWatchdog();
@@ -2359,6 +2807,7 @@ void loop() {
   }
   trialMaybeConfirm();
   nodeUpdaterLoop();
+  cloudFwLoop();                                   // a release asked for on the cloud dashboard (v0.14.0)
 
   // A health record every 6 h (v0.13.6): the state of each module, so the records show how the hub held up.
   static uint32_t lastHealth = 0;

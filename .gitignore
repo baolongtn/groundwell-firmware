@@ -27,3 +27,7 @@ Thumbs.db
 hub/GroundwellHub/node_fw.h
 # Generated: the hub's pages, gzipped (tools/make_pages_gz.py)
 hub/GroundwellHub/pages_gz.h
+# Generated: the release key's public half (tools/fw_sign.py pubkey). Public, but built from the secret each time.
+hub/GroundwellHub/fw_pubkey.h
+# The release key itself, if you made it here: it belongs only in the GitHub secret FW_SIGNING_KEY
+*.pem

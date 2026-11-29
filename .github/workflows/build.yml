@@ -1,8 +1,10 @@
 name: build
 
-# Compiles the node and hub firmware against the real board packages on every push, with the node
-# firmware bundled into the hub (the hub updates its nodes to it). Runs the host tests first.
+# Compiles the node and hub firmware against the real board packages on every push. Runs the host tests first.
 # Output: downloadable firmware files (Actions > this run > Artifacts) and a size report.
+# v0.14.0: signed releases. With the secret FW_SIGNING_KEY set (tools/fw_sign.py keygen), every build also signs
+# the hub image and the node bundle (node-fw.bin), and builds the key's public half into the hub. A push to main
+# then publishes them as a GitHub release, once per hub and node version pair; the cloud dashboard installs it.
 
 on:
   push:
@@ -16,8 +18,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Host tests (link key HMAC, node update protocol, hub web update check, event records, packets, hub packet handling)
+      - name: Host tests (link key HMAC, node update protocol, hub web update check, event records, signed releases, packets, hub packet handling)
         run: |
+          sudo apt-get install -y -qq libmbedtls-dev > /dev/null   # the hub's signature check, built against mbedtls
           cmp node/GroundwellNode/gw_hmac.h hub/GroundwellHub/gw_hmac.h || { echo "gw_hmac.h differs between node and hub"; exit 1; }
           # The hub reads its own sensors with the node's code (local_sensors.h): fail if the copies drift apart.
           python3 tools/check_shared_code.py
@@ -25,6 +28,7 @@ jobs:
           g++ -O2 -Wall -Wextra -o /tmp/node_dfu_test tools/node_dfu_test.cpp && /tmp/node_dfu_test
           g++ -O2 -Wall -Wextra -o /tmp/ota_check_test tools/ota_check_test.cpp && /tmp/ota_check_test
           g++ -std=c++17 -O2 -Wall -Wextra -Itools/host -o /tmp/evr_test tools/evr_test.cpp && /tmp/evr_test
+          g++ -std=c++17 -O2 -Wall -Wextra -o /tmp/fw_sign_test tools/fw_sign_test.cpp -lmbedcrypto && python3 tools/fw_sign_test.py /tmp/fw_sign_test
           cd tools
           python3 -c "s=open('../node/GroundwellNode/GroundwellNode.ino').read(); a=s.index('static uint8_t buildBTHome('); b=s.index('// ---- end BTHome packet'); open('node_build.inc','w').write(s[a:b])"
           g++ -std=c++17 -Wall -o /tmp/roundtrip bthome_roundtrip_test.cpp && /tmp/roundtrip
@@ -79,14 +83,21 @@ jobs:
             cp build/node-nano-esp32/GroundwellNode.ino.merged.bin build/node-nano-esp32/GroundwellNode-nano-esp32.merged.bin
           fi
 
-      - name: Bundle the node firmware into the hub (and gzip the hub's pages)
-        run: python3 tools/make_node_fw_h.py build/node/GroundwellNode.ino.zip
+      # v0.14.0: the node firmware no longer goes inside the hub (about 137 KB freed); the hub gets it as a
+      # signed node-fw.bin from the cloud or /update. The release key's public half goes in instead.
+      - name: Gzip the hub's pages, and build in the release key
+        env:
+          FW_SIGNING_KEY: ${{ secrets.FW_SIGNING_KEY }}
+        run: |
+          python3 tools/make_pages_gz.py
+          python3 tools/fw_sign.py pubkey
+          if [ -z "$FW_SIGNING_KEY" ]; then echo "::warning::No FW_SIGNING_KEY secret: this hub refuses updates from the cloud, and nothing is released. Make one with tools/fw_sign.py keygen."; fi
 
       - name: Build hub (XIAO ESP32-C6)
         run: |
           # No secrets.h in CI: the hub opens its setup hotspot on first boot.
           # partitions.csv in the sketch folder gives two 1,966,080-byte app slots; fail the build if the hub outgrows one.
-          # If the hub, node firmware inside, outgrows one slot, build it without the hub's own I2C sensors
+          # If the hub outgrows one slot, build it without the hub's own I2C sensors
           # (HUB_I2C_SENSORS=0, about 30 KB smaller) rather than fail: a warning and the size report say so.
           build_hub() {
             arduino-cli compile --warnings default --fqbn esp32:esp32:XIAO_ESP32C6:PartitionScheme=huge_app --build-property upload.maximum_size=1966080 \
@@ -94,13 +105,12 @@ jobs:
           }
           if ! build_hub ""; then
             grep -qi "too big" build/hub.log || exit 1
-            echo "::warning::The hub with the node firmware inside is too big for one update slot: built without the hub's I2C sensors (HUB_I2C_SENSORS=0)"
+            echo "::warning::The hub is too big for one update slot: built without the hub's I2C sensors (HUB_I2C_SENSORS=0)"
             echo "HUB_FLAGS=-DHUB_I2C_SENSORS=0" >> "$GITHUB_ENV"
             build_hub "-DHUB_I2C_SENSORS=0"
           fi
           test -f build/hub/GroundwellHub.ino.bin
           grep -qa app1 build/hub/GroundwellHub.ino.partitions.bin   # the two-slot table made it into the build
-          grep -q "Node firmware %s bundled" hub/GroundwellHub/GroundwellHub.ino
           test -f hub/GroundwellHub/pages_gz.h      # the gzipped pages made it in (about 30 KB less flash)
 
       - name: Build hub rollback test (crashes 20 s after boot)
@@ -132,12 +142,35 @@ jobs:
             echo "## Firmware size"
             echo "| | Bytes | Note |"
             echo "|---|---|---|"
-            echo "| Hub app (with the node firmware inside) | $HUB | OTA slot holds $OTA_SLOT: $(( HUB * 100 / OTA_SLOT ))% of it, $(( OTA_SLOT - HUB )) bytes free |"
-            echo "| Node app | $NODE | bundled into the hub |"
+            echo "| Hub app | $HUB | OTA slot holds $OTA_SLOT: $(( HUB * 100 / OTA_SLOT ))% of it, $(( OTA_SLOT - HUB )) bytes free |"
+            echo "| Node app | $NODE | sent by the hub (node-fw.bin) |"
             echo "| Node app, Arduino Nano ESP32 test node | $NANO | flashed over USB |"
             if [ -n "${HUB_FLAGS:-}" ]; then echo; echo "**Hub built with ${HUB_FLAGS}:** it didn't fit one update slot with its I2C sensors, so this build leaves them out (the capacitive probe, DHT11 and photoresistor still work)."; fi
           } >> "$GITHUB_STEP_SUMMARY"
           echo "HUB_BYTES=$HUB  NODE_BYTES=$NODE  NANO_NODE_BYTES=$NANO  HUB_PCT_OF_OTA_SLOT=$(( HUB * 100 / OTA_SLOT ))"
+
+      - name: Sign the release (hub image, node bundle, release.json)
+        env:
+          FW_SIGNING_KEY: ${{ secrets.FW_SIGNING_KEY }}
+        run: |
+          if [ -z "$FW_SIGNING_KEY" ]; then echo "No FW_SIGNING_KEY: no signed release"; exit 0; fi
+          python3 tools/fw_sign.py release build/hub/GroundwellHub.ino.bin build/node/GroundwellNode.ino.zip build/release
+          # The hub just built checks what was just signed, with the same code (fw_sign.h) and key
+          (umask 077; printf '%s\n' "$FW_SIGNING_KEY" > /tmp/k.pem); openssl pkey -in /tmp/k.pem -pubout -outform DER > /tmp/key.der; rm -f /tmp/k.pem
+          openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 2>/dev/null | openssl pkey -pubout -outform DER > /tmp/other.der
+          python3 - <<'PY'
+          import json, subprocess, sys
+          r = json.load(open("build/release/release.json"))
+          sys.exit(subprocess.run(["/tmp/fw_sign_test", "/tmp/key.der", "/tmp/other.der", "build/release/GroundwellHub.ino.bin",
+                                   r["hub"]["ver"], r["hub"]["sig"], "build/release/node-fw.bin", r["node"]["ver"]]).returncode)
+          PY
+          echo "## Signed release $(python3 -c "import json;print(json.load(open('build/release/release.json'))['tag'])")" >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: groundwell-release-${{ github.sha }}
+          path: build/release/
+          if-no-files-found: ignore
 
       - uses: actions/upload-artifact@v4
         with:
@@ -152,3 +185,32 @@ jobs:
             build/node-nano-esp32/GroundwellNode-nano-esp32.bin
             build/node-nano-esp32/GroundwellNode-nano-esp32.merged.bin
           if-no-files-found: warn
+
+  # A push to main: publish the signed release on GitHub, once per hub and node version pair. The cloud Worker
+  # serves it to hubs (Install on the cloud dashboard). Bump GW_FW_VERSION or the node's FW_VERSION to release again.
+  release:
+    needs: build
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        continue-on-error: true                      # no artifact: no FW_SIGNING_KEY, nothing to release
+        with:
+          name: groundwell-release-${{ github.sha }}
+          path: release
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ ! -f release/release.json ]; then echo "::notice::No signed release (the FW_SIGNING_KEY secret isn't set): nothing published"; exit 0; fi
+          TAG=$(python3 -c "import json;print(json.load(open('release/release.json'))['tag'])")
+          if gh release view "$TAG" -R "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            echo "::notice::Release $TAG already exists: bump the hub or node version to publish a new one"; exit 0
+          fi
+          HUB=$(python3 -c "import json;print(json.load(open('release/release.json'))['hub']['ver'])")
+          NODE=$(python3 -c "import json;print(json.load(open('release/release.json'))['node']['ver'])")
+          printf 'Hub %s, node %s. Signed with the GROUNDWELL release key.\n\nInstall it from the cloud dashboard (Updates > Install). Without the cloud: upload GroundwellHub.ino.bin on the hub'"'"'s /update page, then node-fw.bin there too.\n' "$HUB" "$NODE" > notes.md
+          gh release create "$TAG" -R "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "GROUNDWELL hub $HUB, node $NODE" \
+            --notes-file notes.md --latest release/release.json release/GroundwellHub.ino.bin release/node-fw.bin

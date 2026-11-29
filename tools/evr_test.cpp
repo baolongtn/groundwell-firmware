@@ -115,6 +115,15 @@ int main() {
   check(opUpd.s[2].st == ST_FAIL && !opUpd.ok && !strcmp(rec(0).name, "UPD_NOT_RUNNING") && rec(0).sev == S_WARN_HI,
         "the old version at the next check: the update is marked failed");
 
+  // the hub's own update (v0.14.0): named "Hub", not a node
+  opBegin("hub", "Hub update to 0.14.0", false, true);
+  opStep("Download it from the cloud");
+  check(strstr(rec(0).t, "Hub, step 1: Download it from the cloud") == rec(0).t, "the hub's own update: its records say Hub");
+  for (uint32_t b = 0; b <= 1000; b += 250) opProgress(b, 1000);
+  check(strstr(rec(0).t, "Hub: 75% downloaded") == rec(0).t, "the hub's own download: progress says downloaded");
+  opDone("ok"); opEnd(true, S_ACT_HI, "installed");
+  check(strstr(rec(0).t, "Hub, Hub update to 0.14.0: installed") == rec(0).t && !strcmp(opUpd.mac, "hub"), "and its result, kept as the last update");
+
   // long text is cut, never overrun
   std::string big(300, 'x');
   opBegin("AA:BB:CC:DD:EE:FF", "Recover an interrupted update", false, true);
