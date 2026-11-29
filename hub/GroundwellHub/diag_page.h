@@ -96,7 +96,7 @@ Serial Monitor shows the same records as they happen, plus the steps of routine 
 </main><script>
 const $=id=>document.getElementById(id);
 const esc=x=>String(x==null?'':x).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
-let last=null,health=null,samples=[],open={},paused=0,evrs=[],evSeq=0,evBoot=0,fmod='';
+let last=null,health=null,samples=[],open={},paused=0,evrs=[],evSeq=0,evBoot=0,fmod='',lastOk=0,timer=0;
 const SEV=['DIAGNOSTIC','ACTIVITY_LO','ACTIVITY_HI','COMMAND','WARNING_LO','WARNING_HI','FATAL'];
 const MODS=[['NODE','Nodes'],['BLE','Bluetooth'],['SENSORS','Hub sensors'],['HUB','Hub'],['WIFI','Wi-Fi'],['CLOUD','Cloud'],['UPDATE','Node updates'],['OPERATOR','You']];
 // The steps the hub runs (evr.h, GroundwellHub.ino nodeCheck/nodeTransfer, node_dfu.h): the ones still to come show as waiting.
@@ -377,7 +377,12 @@ function render(d){
 }
 function tog(i){open[i]=!open[i];if(last)render(last)}
 async function refresh(i){const s=$('rf'+i);try{const r=await fetch('/api/diag/check',{method:'POST',body:new URLSearchParams({i})});if(s)s.textContent=r.ok?'The hub checks this node at its next burst (within about a minute).':'Refused ('+r.status+')'}catch(e){if(s)s.textContent='No answer'}}
-function snapshot(){if(!last)return;const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([JSON.stringify({diag:Object.assign({},last,{evr:undefined}),evr:evrs,health:health&&{verdict:health.text,findings:health.out}},null,1)],{type:'application/json'}));a.download='groundwell-diag-'+new Date().toISOString().replace(/[:.]/g,'-')+'.json';document.body.appendChild(a);a.click();a.remove()}
-async function tick(){try{const r=await fetch('/api/diag?since='+evSeq,{cache:'no-store'});if(!r.ok)throw'HTTP '+r.status;render(await r.json());$('err').textContent=''}catch(e){$('err').textContent='hub not answering ('+e+'), retrying'}setTimeout(tick,2000)}
+// The snapshot asks the hub first, so it never saves data from a tab that was asleep, and says when its data is from (v0.13.7).
+async function snapshot(){const ok=await poll();if(!last)return;const now=Date.now(),meta={takenAt:new Date(now).toISOString(),dataFrom:new Date(lastOk).toISOString(),dataAgeS:Math.round((now-lastOk)/1000),hubAnswering:ok};
+ const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([JSON.stringify({meta,diag:Object.assign({},last,{evr:undefined}),evr:evrs,health:health&&{verdict:health.text,findings:health.out}},null,1)],{type:'application/json'}));a.download='groundwell-diag-'+new Date().toISOString().replace(/[:.]/g,'-')+'.json';document.body.appendChild(a);a.click();a.remove()}
+async function poll(){try{const r=await fetch('/api/diag?since='+evSeq,{cache:'no-store'});if(!r.ok)throw'HTTP '+r.status;lastOk=Date.now();render(await r.json());$('err').textContent='';return true}
+ catch(e){$('err').textContent='hub not answering ('+e+')'+(lastOk?': everything below is from '+ago(Math.round((Date.now()-lastOk)/1000)):'')+', retrying';return false}}
+async function tick(){clearTimeout(timer);await poll();timer=setTimeout(tick,2000)}
+document.addEventListener('visibilitychange',()=>{if(!document.hidden)tick()});   // a tab that slept catches up at once
 tick();
 </script></body></html>)rawliteral";

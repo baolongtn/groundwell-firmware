@@ -507,6 +507,7 @@ static void handlePacket(const char *mac, int rssi, uint8_t addrType, bool conne
         // so 255 -> 0 every 256 readings is the normal wrap, not a restart (v0.11 took it for one).
         if (p.pid <= 2 && gap >= 50 && !n.updating) {
           n.nextCheckAt = 0;
+          n.windowAt = nowMs | 1;                  // a restart opens its link window: this record and check stand for it (v0.13.7)
           if (n.updatedAt && nowMs - n.updatedAt < 10UL * 60 * 1000) {   // the restart onto its new firmware (v0.13.7)
             n.updatedAt = 0;
             evr(M_NODE, S_ACT_LO, "NODE_ON_NEW_FW", "Node %s restarted on its new firmware", mac);
@@ -2258,6 +2259,10 @@ void setup() {
   WiFi.mode(WIFI_STA);
   WiFi.setHostname(HOSTNAME);
   WiFi.setAutoReconnect(true);
+  // Join the strongest access point of the network, every time (v0.13.7). The default fast scan takes the first
+  // one it finds: after the mesh's 3 AM restart the hub came back on a far one at -70 dBm instead of -24 dBm.
+  WiFi.setScanMethod(WIFI_ALL_CHANNEL_SCAN);
+  WiFi.setSortMethod(WIFI_CONNECT_AP_BY_SIGNAL);
   if (cfg.ssid.length()) WiFi.begin(cfg.ssid.c_str(), cfg.pass.c_str());
   else openSetup(0, "no Wi-Fi saved yet");
   configTime(0, 0, "pool.ntp.org", "time.google.com");   // UTC timestamps for the cloud
@@ -2311,7 +2316,9 @@ void loop() {
 
   bool connected = WiFi.status() == WL_CONNECTED;
   if (connected && !wasConnected) {
-    evr(M_WIFI, S_ACT_HI, "WIFI_UP", "Wi-Fi up: %s, %s, channel %d, %d dBm, access point %s", WiFi.SSID().c_str(), WiFi.localIP().toString().c_str(),
+    char down[24] = "";
+    if (wifiDownAt) snprintf(down, sizeof down, " after %lu s down", (unsigned long)(sinceMs(now, wifiDownAt) / 1000));
+    evr(M_WIFI, S_ACT_HI, "WIFI_UP", "Wi-Fi up%s: %s, %s, channel %d, %d dBm, access point %s", down, WiFi.SSID().c_str(), WiFi.localIP().toString().c_str(),
              (int)WiFi.channel(), (int)WiFi.RSSI(), WiFi.BSSIDstr().c_str());
     Serial.printf("Dashboard: http://%s/  (http://%s.local/)\n", WiFi.localIP().toString().c_str(), HOSTNAME);
     everConnected = true;
