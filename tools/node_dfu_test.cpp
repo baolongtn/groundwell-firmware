@@ -91,6 +91,10 @@ struct SimBootloader : DfuLink {
   }
   void drain() override { q.clear(); }
   bool restart() override { if (!canRestart) return false; st = IDLE; q.clear(); prn = cnt = 0; restarts++; return true; }
+  std::vector<std::string> stages;                 // "name" while running, "name: detail" once confirmed
+  void stage(const char *name) override { stages.push_back(name); }
+  void staged(const char *detail) override { if (!stages.empty()) stages.back() += std::string(": ") + detail; }
+  std::string stageList() const { std::string s; for (auto &x : stages) s += x + " | "; return s; }
   void progress(uint32_t done, uint32_t) override { lastProgress = done; }
 };
 
@@ -114,6 +118,14 @@ int main() {
     check(!e && b.activated && b.img == img && b.lastProgress == img.size(), "130,480-byte image, 20-byte packets, receipt every 8", e); }
   { SimBootloader b; const char *e = dfuTransfer(b, img.data(), img.size(), dat.data(), dat.size(), 244, 8, err, sizeof err);
     check(!e && b.activated && b.img == img, "same image, 244-byte packets (current bootloader)", e); }
+  { SimBootloader b; const char *e = dfuTransfer(b, img.data(), img.size(), dat.data(), dat.size(), 20, 8, err, sizeof err);
+    bool all = b.stages.size() == 5;
+    for (auto &x : b.stages) all = all && x.find(": ") != std::string::npos;
+    check(!e && all && b.stages[2].find("130480 bytes in 20-byte packets, 815 receipts matched") != std::string::npos,
+          "operator steps: 5 stages, each confirmed with what was seen", b.stageList().c_str()); }
+  { SimBootloader b; b.dropReceiptNo = 3; const char *e = dfuTransfer(b, img.data(), img.size(), dat.data(), dat.size(), 20, 8, err, sizeof err);
+    check(e && b.stages.size() == 3 && b.stages[2] == "Send the firmware",
+          "operator steps: a failed transfer stops at 'Send the firmware', unconfirmed", b.stageList().c_str()); }
   { SimBootloader b; b.maxPkt = 20; const char *e = dfuTransfer(b, img.data(), img.size(), dat.data(), dat.size(), 244, 8, err, sizeof err);
     check(e && !b.activated, "244-byte packets to an old bootloader (20-byte limit) fail cleanly, not activated", e); }
   { SimBootloader b; b.maxPkt = 20; const char *e = dfuTransfer(b, img.data(), img.size(), dat.data(), dat.size(), 20, 8, err, sizeof err);
@@ -137,7 +149,9 @@ int main() {
     check(e && !b.activated && strstr(e, "wrong state"), "a bootloader stuck mid-update that can't be restarted: 'wrong state'", e); }
   { SimBootloader b; b.st = SimBootloader::RECV;           // v0.13.3: restart it, then the update goes through
     const char *e = dfuTransfer(b, img.data(), img.size(), dat.data(), dat.size(), 20, 8, err, sizeof err);
-    check(!e && b.activated && b.img == img && b.restarts == 1, "a bootloader stuck mid-update is restarted once, then updated", e); }
+    check(!e && b.activated && b.img == img && b.restarts == 1, "a bootloader stuck mid-update is restarted once, then updated", e);
+    check(b.stages.size() == 7 && b.stages[1] == "Restart its bootloader: restarted and reconnected",
+          "operator steps: the restart shows as its own confirmed step", b.stageList().c_str()); }
   { SimBootloader b; b.maxPkt = 20;                         // the 2026-11-27 sequence: 244-byte try, then 20-byte retry
     const char *e1 = dfuTransfer(b, img.data(), img.size(), dat.data(), dat.size(), 244, 8, err, sizeof err);
     bool failed = e1 && !b.activated;

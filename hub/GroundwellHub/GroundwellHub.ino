@@ -1,5 +1,5 @@
 /*
-  GROUNDWELL hub v0.13.4
+  GROUNDWELL hub v0.13.5
   Board: Seeed XIAO ESP32-C6, Arduino core "esp32 by Espressif Systems" 3.x (NOT 4.x: it replaced the BLE API),
          board "XIAO_ESP32C6", Tools > Partition Scheme: "Huge APP (3MB No OTA/1MB SPIFFS)".
          The menu only sets the IDE's size check: partitions.csv in this folder replaces the layout with two
@@ -91,6 +91,12 @@
       XIAO's bootloader stayed in update mode instead of starting it; one press of reset brought the node up on
       the new firmware. So after a good transfer the hub looks for the bootloader a few seconds later and, if it
       still answers, sends it a restart.
+    - v0.13.5: its own DHT11 is read with a bounded timing loop. The DHT library kept interrupts off for
+      seconds when the sensor stumbled, and the interrupt watchdog restarted the hub (the "gwlocal" crashes).
+      And "is in its link window" is no longer logged several times a burst: the stamp could be 1 ms ahead.
+      It carries node 0.13.5, whose bursts really last 6 s (they lasted 30 s and looked like link windows).
+      And each advert is read once: the BLE library keeps a device's earlier adverts in its service-data list
+      until the 10 s clear, and the hub replayed them all on every new advert ("old packets", inflated copies).
     - Probe names and calibration set on the cloud dashboard (Admin > Calibrate) come back in the
       upload reply and are applied and saved here, as if set on this page (v0.6.2).
 
@@ -130,6 +136,7 @@
 #endif
 #include "gw_hmac.h"
 #include "node_dfu.h"
+#include "evr.h"                      // event records and operation traces (v0.13.6)
 #include "ota_check.h"                // web update check: is the file a hub app image (host-tested)
 #include "local_sensors.h"            // sensors wired to the hub (v0.12): the node's own measurement code
 #if __has_include("node_fw.h")
@@ -155,9 +162,9 @@
   #define GW_CRASH_TEST 0      // 1 = rollback test build: crashes 20 s after every boot (the GitHub build makes one)
 #endif
 #if GW_CRASH_TEST
-  #define GW_FW_VERSION "0.13.4-crashtest"
+  #define GW_FW_VERSION "0.13.6-crashtest"
 #else
-  #define GW_FW_VERSION "0.13.4"
+  #define GW_FW_VERSION "0.13.6"
 #endif
 static const char *FW_VERSION = GW_FW_VERSION;
 // Optional secrets.h (git-ignored): WIFI_SSID, WIFI_PASS, CLOUD_URL, INGEST_KEY and optionally OTA_PASS.
@@ -262,6 +269,8 @@ struct Node {
   uint16_t hStale[H_SLOTS];      // old packets (numbered behind the last reading) heard late, per slot (v0.12.2)
   uint32_t stale;                // the same, since the hub started
   uint32_t linkedAt;             // when this hub last wrote its key to the node (v0.12.2)
+  uint8_t missed;                // checks in a row that couldn't connect (v0.13.6)
+  bool asked;                    // the next check was requested from /diag: show its steps (v0.13.6)
   bool local;                    // the hub's own sensors (v0.12)
 };
 
@@ -336,12 +345,7 @@ uint8_t nodeKey[16];                         // this hub's link key for its node
 volatile bool jobBusy = false;               // a node check or update is running (Bluetooth scan paused)
 uint32_t jobStartedAt = 0;
 
-// ---------------- event log and counters (v0.11) ----------------
-struct LogEnt { uint32_t ms, epoch; char t[100]; };
-static const int LOG_LEN = 60;
-LogEnt logBuf[LOG_LEN];
-int logHead = 0, logCount = 0;
-SemaphoreHandle_t logLock;
+// ---------------- counters (v0.11); the event log is evr.h (v0.13.6) ----------------
 volatile uint32_t btAll = 0;                 // every Bluetooth advert heard, any device
 volatile uint32_t freshTotal = 0;            // new readings from GROUNDWELL nodes
 uint32_t uploadsOk = 0, uploadsFail = 0, lastUploadAt = 0, lastUploadMs = 0, wifiUps = 0, wifiDownAt = 0;
@@ -357,21 +361,6 @@ char localMac[18] = "";                      // the hub's own sensors appear as 
 volatile uint32_t localReadings = 0, localAirFails = 0, localLastAt = 0, localLastDt = 0;
 volatile uint16_t localCap = 0;
 
-static void logEvent(const char *fmt, ...) {   // Serial Monitor and the diagnostics page's event log
-  char b[sizeof logBuf[0].t];
-  va_list ap; va_start(ap, fmt); vsnprintf(b, sizeof b, fmt, ap); va_end(ap);
-  Serial.println(b);
-  if (!logLock) return;
-  time_t now = time(nullptr);
-  xSemaphoreTake(logLock, portMAX_DELAY);
-  LogEnt &e = logBuf[logHead];
-  e.ms = millis();
-  e.epoch = now > 1700000000 ? (uint32_t)now : 0;
-  strlcpy(e.t, b, sizeof e.t);
-  logHead = (logHead + 1) % LOG_LEN;
-  if (logCount < LOG_LEN) logCount++;
-  xSemaphoreGive(logLock);
-}
 
 static const char *espResetText(esp_reset_reason_t r) {
   switch (r) {
@@ -485,8 +474,8 @@ static void handlePacket(const char *mac, int rssi, uint8_t addrType, bool conne
     if (!n.firstSeen) {
       n.firstSeen = nowMs | 1;
       n.rssiMin = n.rssiMax = (int8_t)rssi;
-      if (local) logEvent("Sensors wired to this hub: first reading (as node %s)", mac);
-      else logEvent("Node %s first heard (%d dBm)", mac, rssi);
+      if (local) evr(M_SENS, S_ACT_HI, "SENS_FIRST", "Sensors wired to this hub: first reading (as node %s)", mac);
+      else evr(M_NODE, S_ACT_HI, "NODE_FIRST_HEARD", "Node %s first heard (%d dBm)", mac, rssi);
     }
     if (rssi < n.rssiMin) n.rssiMin = (int8_t)rssi;
     if (rssi > n.rssiMax) n.rssiMax = (int8_t)rssi;
@@ -500,12 +489,12 @@ static void handlePacket(const char *mac, int rssi, uint8_t addrType, bool conne
       if (back >= 1 && back <= 16) { fresh = false; n.stale++; n.hStale[hSlot]++; }
     }
     if (!fresh && !local && connectable && n.lastFreshAt && nowMs - n.lastFreshAt > 8000 &&
-        (!n.windowAt || nowMs - n.windowAt > 600000)) {
+        (!n.windowAt || (int32_t)(nowMs - n.windowAt) > 600000)) {   // signed: windowAt can be 1 ms ahead (v0.13.5)
       // Still advertising 8 s after its reading, when a burst lasts 6 s: the node is in its 10-minute link
       // window, so it was just reset or powered up. Check it now, while it can be linked.
       n.windowAt = nowMs | 1;
       if (!n.updating) n.nextCheckAt = 0;
-      logEvent("Node %s is in its link window (just reset or powered up)", mac);
+      evr(M_NODE, S_ACT_LO, "NODE_LINK_WINDOW", "Node %s is in its link window (just reset or powered up)", mac);
     }
     if (fresh) {
       if (!local) { advFresh++; freshTotal++; }
@@ -518,7 +507,7 @@ static void handlePacket(const char *mac, int rssi, uint8_t addrType, bool conne
         if (p.pid <= 2 && gap >= 50 && !n.updating) {
           n.nextCheckAt = 0;
           n.restarts++;
-          logEvent("Node %s restarted", mac);
+          evr(M_NODE, S_WARN_LO, "NODE_RESTARTED", "Node %s restarted", mac);
         }
       }
       if (p.hasPid) { n.lastPid = p.pid; n.havePid = true; }
@@ -585,7 +574,7 @@ static void handlePacket(const char *mac, int rssi, uint8_t addrType, bool conne
       // A probe this node no longer sends (the rod probe, after a node update to 0.12): drop its card and
       // stop listing it in the upload. Its readings already queued still go to the cloud.
       for (int k = 0; k < MAX_SENSORS; k++) if (sensors[k].used && sensors[k].node == ni && sensors[k].ch >= nv) {
-        logEvent("Node %s no longer sends probe %u (%s): card removed", mac, sensors[k].ch, sensors[k].name);
+        evr(M_NODE, S_WARN_LO, "NODE_PROBE_GONE", "Node %s no longer sends probe %u (%s): card removed", mac, sensors[k].ch, sensors[k].name);
         sensors[k].used = false;
       }
     }
@@ -596,7 +585,11 @@ static void handlePacket(const char *mac, int rssi, uint8_t addrType, bool conne
 class ScanCallbacks : public BLEAdvertisedDeviceCallbacks {
   void onResult(BLEAdvertisedDevice dev) override {
     btAll++;
-    for (int i = 0; i < dev.getServiceDataCount(); i++) {
+    // The BLE library appends each advert's service data to the device's list and only empties it when the scan
+    // results are cleared (every 10 s), so the list also holds this device's earlier adverts, oldest first. Only
+    // the newest BTHome entry is this advert (v0.13.5). Reading them all replayed every older packet on each new
+    // advert: the "old packets" on /diag, and copy counts several times too high.
+    for (int i = dev.getServiceDataCount() - 1; i >= 0; i--) {
       if (!dev.getServiceDataUUID(i).equals(BLEUUID((uint16_t)0xFCD2))) continue;
       auto sd = dev.getServiceData(i);                   // String (core 3.x) or std::string (2.x)
       BTHomePacket p;
@@ -604,6 +597,7 @@ class ScanCallbacks : public BLEAdvertisedDeviceCallbacks {
       String mac = String(dev.getAddress().toString().c_str());
       mac.toUpperCase();
       handlePacket(mac.c_str(), dev.getRSSI(), dev.getAddressType(), dev.isConnectable(), p);
+      break;                                         // the newest one only
     }
   }
 };
@@ -739,14 +733,14 @@ static void uploadBatch() {
   lastUploadMs = lastUploadAt - uploadStart;
   if (code == 200) {
     uploadsOk++;
-    if (!lastUploadGood) logEvent(uploadsOk == 1 ? "Cloud upload OK (%d readings)" : "Cloud upload OK again (%d readings)", n);
+    if (!lastUploadGood) evr(M_CLOUD, uploadsOk == 1 ? S_ACT_LO : S_ACT_HI, uploadsOk == 1 ? "CLOUD_OK" : "CLOUD_RECOVERED", uploadsOk == 1 ? "Cloud upload OK (%d readings)" : "Cloud upload OK again (%d readings)", n);
     lastUploadGood = true;
     lastUploadErr[0] = 0;
   } else {
     uploadsFail++;
     snprintf(lastUploadErr, sizeof lastUploadErr, "%s%s%s", code == -100 ? "too little free memory" : code < 0 ? HTTPClient::errorToString(code).c_str() : "HTTP error",
              tlsErr[0] ? " / TLS: " : "", tlsErr);
-    if (lastUploadGood || uploadsFail == 1) logEvent("Cloud upload failed: HTTP %d %s", code, lastUploadErr);
+    if (lastUploadGood || uploadsFail == 1) evr(M_CLOUD, S_WARN_LO, "CLOUD_FAIL", "Cloud upload failed: HTTP %d %s", code, lastUploadErr);
     lastUploadGood = false;
   }
   if (code == 200) uploadFailStreak = 0; else uploadFailStreak++;
@@ -937,7 +931,7 @@ static void applyCloudCfg(const String &resp) {
     applied++;
   }
   xSemaphoreGive(lock);
-  if (applied) logEvent("Applied %d calibration change(s) from the cloud dashboard", applied);
+  if (applied) evr(M_OPS, S_CMD, "CAL_FROM_CLOUD", "Applied %d calibration change(s) from the cloud dashboard", applied);
 }
 
 static bool adminOk() { return strlen(ADMIN_PIN) == 0 || server.arg("pin") == ADMIN_PIN; }
@@ -1013,7 +1007,7 @@ static void openSetup(uint32_t forMs, const char *why) {
     WiFi.softAP(apName().c_str(), SETUP_AP_PASS);
     dns.start(53, "*", WiFi.softAPIP());          // every name points at the hub, so phones show the setup page
     apOn = true;
-    logEvent("Setup hotspot open (%s): join \"%s\", then open http://%s/setup", why, apName().c_str(), WiFi.softAPIP().toString().c_str());
+    evr(M_WIFI, S_WARN_LO, "HOTSPOT_OPEN", "Setup hotspot open (%s): join \"%s\", then open http://%s/setup", why, apName().c_str(), WiFi.softAPIP().toString().c_str());
     Serial.printf("  hotspot password: \"%s\"\n", SETUP_AP_PASS);
   }
   apIdleSince = 0;
@@ -1026,7 +1020,7 @@ static void closeSetup() {
   WiFi.softAPdisconnect(true);
   apOn = false;
   apCloseAt = 0;
-  logEvent("Setup hotspot closed");
+  evr(M_WIFI, S_ACT_LO, "HOTSPOT_CLOSED", "Setup hotspot closed");
 }
 
 static bool fromHotspot() { return apOn && server.client().localIP() == WiFi.softAPIP(); }
@@ -1065,7 +1059,7 @@ static void readCrashDump() {
     String id = String(sha) + String(sum->exc_pc, HEX) + String(sum->ex_info.ra, HEX);
     if (otaPrefs.getString("crashid", "") != id) {           // a new crash
       otaPrefs.putString("crashid", id);
-      logEvent("Crash on record (%s): %s", crashIsMine ? "this firmware" : "another build", b);
+      evr(M_HUB, crashIsMine ? S_WARN_HI : S_DIAG, "CRASH_ON_RECORD", "Crash on record (%s): %s", crashIsMine ? "this firmware" : "another build", b);
     }
   }
   free(sum);
@@ -1095,14 +1089,14 @@ static void trialCheckAtBoot() {   // otaPrefs is open (setup)
   bool crash = r == ESP_RST_PANIC || r == ESP_RST_INT_WDT || r == ESP_RST_TASK_WDT || r == ESP_RST_WDT;
   uint8_t crashes = otaPrefs.getUChar("crashes", 0) + (crash ? 1 : 0);
   otaPrefs.putUChar("crashes", crashes);
-  if (crash) logEvent("Firmware %s on trial: crash %u of %u (%s)", FW_VERSION, crashes, TRIAL_CRASHES, espResetText(r));
+  if (crash) evr(M_HUB, S_WARN_HI, "TRIAL_CRASH", "Firmware %s on trial: crash %u of %u (%s)", FW_VERSION, crashes, TRIAL_CRASHES, espResetText(r));
   if (crashes >= TRIAL_CRASHES) {
     String back = otaPrefs.getString("prevVer", "the previous firmware");
     otaPrefs.putBool("trial", false);
     if (Update.rollBack()) {
       otaPrefs.putString("note", String("Firmware ") + FW_VERSION + " crashed " + crashes + " times on trial, so the hub went back to " + back + "." +
                                  (crashIsMine && crashText.length() ? String(" Last crash: ") + crashText : String("")));
-      logEvent("Going back to firmware %s", back.c_str());
+      evr(M_HUB, S_WARN_HI, "TRIAL_ROLLBACK", "Going back to firmware %s", back.c_str());
       delay(200);
       ESP.restart();
     }
@@ -1122,7 +1116,7 @@ static void trialMaybeConfirm() {   // proven: 10 minutes up, on Wi-Fi, a node h
   trialActive = false;
   otaPrefs.putBool("trial", false);
   otaPrefs.putString("note", String("Firmware ") + FW_VERSION + " passed its trial.");
-  logEvent("Firmware %s passed its trial", FW_VERSION);
+  evr(M_HUB, S_ACT_HI, "TRIAL_PASSED", "Firmware %s passed its trial", FW_VERSION);
 }
 
 static void startWatchdog() {   // a hang counts as a crash: the loop must come round within WATCHDOG_MS
@@ -1220,7 +1214,7 @@ static void handleSetupSave() {
     sens = LS_ON | (server.hasArg("s_dht") ? LS_DHT : 0) | (server.hasArg("s_ldr") ? LS_LDR : 0) | (server.hasArg("s_i2c") ? LS_I2C : 0);
   }
   cfgPrefs.putUChar("hubsens", sens);
-  logEvent("Settings saved on /setup: restarting to join %s", ssid.c_str());
+  evr(M_OPS, S_CMD, "SETUP_SAVED", "Settings saved on /setup: restarting to join %s", ssid.c_str());
   sendPage(200, "<p class=msg>Saved. The hub is restarting and will join <b>" + htmlEsc(ssid) +
                 "</b>. On that network the dashboard is at <a href=http://" HOSTNAME ".local/>http://" HOSTNAME ".local/</a>.</p>");
   delay(1500);
@@ -1295,6 +1289,7 @@ static void handleUpdateUpload() {
     if (run && ESP.getSketchSize() > run->size) { upErr = "The running firmware is bigger than its slot: flash over USB."; return; }
     if (jobBusy) { upErr = "The hub is updating a node right now. Try again in a few minutes."; return; }
     otaBusy = true;
+    evr(M_OPS, S_CMD, "HUB_UPD_START", "Web update started: receiving %s", up.filename.c_str());
     scan->stop();                                   // give Wi-Fi the radio while the file comes in
     if (!Update.begin(UPDATE_SIZE_UNKNOWN, U_FLASH)) upErr = String("Couldn't start: ") + Update.errorString();
   } else if (up.status == UPLOAD_FILE_WRITE) {
@@ -1311,7 +1306,7 @@ static void handleUpdateUpload() {
     if (Update.isRunning()) Update.abort();
     upErr = "Upload interrupted. Nothing was changed.";
     if (otaBusy) { otaBusy = false; scan->start(0, nullptr, false); }
-    logEvent("Web update interrupted: nothing changed");
+    evr(M_OPS, S_WARN_LO, "HUB_UPD_ABORTED", "Web update interrupted: nothing changed");
   }
 }
 
@@ -1322,12 +1317,12 @@ static void handleUpdateDone() {
     if (Update.isRunning()) Update.abort();
     if (otaBusy) { otaBusy = false; scan->start(0, nullptr, false); }
     server.send(400, "text/plain", upErr + " The hub keeps running " + FW_VERSION + ".");
-    logEvent("Web update failed: %s", upErr.c_str());
+    evr(M_OPS, S_WARN_HI, "HUB_UPD_FAILED", "Web update failed: %s", upErr.c_str());
     return;
   }
   trialStart();
   server.send(200, "text/plain", "Done. The hub is restarting into the new firmware; this page reloads in about 25 s.");
-  logEvent("Web update written: restarting into the new firmware");
+  evr(M_OPS, S_ACT_HI, "HUB_UPD_WRITTEN", "Web update written: restarting into the new firmware");
   delay(800);
   ESP.restart();
 }
@@ -1337,10 +1332,10 @@ static void startArduinoOta() {   // Arduino IDE network uploads, with the same 
   ArduinoOTA.setHostname(HOSTNAME);
   ArduinoOTA.setPassword(cfg.otapw.c_str());
   ArduinoOTA.setMdnsEnabled(false);                 // the hub runs mDNS itself (see loop)
-  ArduinoOTA.onStart([]() { otaBusy = true; scan->stop(); logEvent("Arduino IDE upload started"); });
+  ArduinoOTA.onStart([]() { otaBusy = true; scan->stop(); evr(M_OPS, S_CMD, "IDE_UPLOAD_START", "Arduino IDE upload started"); });
   ArduinoOTA.onProgress([](unsigned int, unsigned int) { esp_task_wdt_reset(); });
-  ArduinoOTA.onEnd([]() { trialStart(); logEvent("Arduino IDE upload done: restarting into the new firmware"); });
-  ArduinoOTA.onError([](ota_error_t e) { otaBusy = false; if (!jobBusy) scan->start(0, nullptr, false); logEvent("Arduino IDE upload failed (error %u)", (unsigned)e); });
+  ArduinoOTA.onEnd([]() { trialStart(); evr(M_OPS, S_ACT_HI, "IDE_UPLOAD_DONE", "Arduino IDE upload done: restarting into the new firmware"); });
+  ArduinoOTA.onError([](ota_error_t e) { otaBusy = false; if (!jobBusy) scan->start(0, nullptr, false); evr(M_OPS, S_WARN_HI, "IDE_UPLOAD_FAILED", "Arduino IDE upload failed (error %u)", (unsigned)e); });
   ArduinoOTA.begin();
   arduinoOtaUp = true;
 }
@@ -1395,19 +1390,22 @@ struct BleDfuLink : DfuLink {
     return true;
   }
   void drain() override { xQueueReset(notifQ); }
-  void progress(uint32_t done, uint32_t total) override { nodes[node].pct = (uint8_t)(done * 100ULL / total); }
+  void progress(uint32_t done, uint32_t total) override { nodes[node].pct = (uint8_t)(done * 100ULL / total); opProgress(done, total); }
+  void stage(const char *name) override { opStep(name); }                 // each part of the transfer is a step (v0.13.6)
+  void staged(const char *d) override { opDone("%s", d); }
+  void stagedWarn(const char *d) override { opWarn("%s", d); }
   const char *mac = nullptr;
   uint8_t type = 0;
+  const char *why = nullptr;                     // why restart() failed, for the operator
   bool restart() override;                       // defined after nodeConnect()
 };
 
-static void nodeStatus(int i, const char *fmt, ...) {
+static void nodeStatus(int i, const char *fmt, ...) {   // the node's status line; the records come from the operation trace
   char b[sizeof nodes[0].st];
   va_list ap; va_start(ap, fmt); vsnprintf(b, sizeof b, fmt, ap); va_end(ap);
   xSemaphoreTake(lock, portMAX_DELAY);
   strlcpy(nodes[i].st, b, sizeof nodes[i].st);
   xSemaphoreGive(lock);
-  logEvent("Node %s: %s", nodes[i].mac + 9, b);
 }
 
 static bool nodeConnect(const char *mac, uint8_t type, bool plusOne, uint32_t ms) {
@@ -1441,15 +1439,14 @@ bool BleDfuLink::restart() {
   delay(3000);
   bool up = false;
   for (int a = 0; a < 6 && !up; a++) up = nodeConnect(mac, type, a & 1, 4000);
-  if (!up) return false;
-  if (nodeClient->getService(BLEUUID(GW_SVC))) { nodeDisconnect(); return false; }   // its firmware, not the bootloader
+  if (!up) { why = "no answer after the restart"; return false; }
+  if (nodeClient->getService(BLEUUID(GW_SVC))) { nodeDisconnect(); why = "its own firmware answered instead"; return false; }
   BLERemoteService *dfu = nodeClient->getService(BLEUUID(DFU_SVC));
   ctrl = dfu ? dfu->getCharacteristic(BLEUUID(DFU_CTRL)) : nullptr;
   pkt  = dfu ? dfu->getCharacteristic(BLEUUID(DFU_PKT)) : nullptr;
-  if (!ctrl || !pkt) return false;
+  if (!ctrl || !pkt) { why = "no update service after the restart"; return false; }
   xQueueReset(notifQ);
   ctrl->registerForNotify(onDfuNotify);
-  logEvent("Node %s: its bootloader was left mid-update: restarted it", mac + 9);
   return true;
 }
 
@@ -1457,25 +1454,27 @@ bool BleDfuLink::restart() {
 // (2026-11-28: the node came up on it only after a press of reset). If the bootloader still answers a few seconds
 // later, restart it: a plain restart starts the new firmware (v0.13.4). False if the node's firmware answered
 // instead (it started on its own) or nothing answered (the normal checks see it come back).
-static bool nodeKickBootloader(const char *mac, uint8_t type) {
+enum { KICK_NONE, KICK_FW, KICK_BL };              // nothing answered; its firmware answered; restarted its bootloader
+static int nodeKickBootloader(const char *mac, uint8_t type) {
   delay(8000);                                    // activation copies the new firmware into place first
   bool up = false;
   for (int a = 0; a < 4 && !up; a++) up = nodeConnect(mac, type, a & 1, 4000);
-  if (!up) return false;
-  if (nodeClient->getService(BLEUUID(GW_SVC))) { nodeDisconnect(); return false; }   // the new firmware is running
+  if (!up) return KICK_NONE;
+  if (nodeClient->getService(BLEUUID(GW_SVC))) { nodeDisconnect(); return KICK_FW; }   // the new firmware is running
   BLERemoteService *dfu = nodeClient->getService(BLEUUID(DFU_SVC));
   BLERemoteCharacteristic *ctrl = dfu ? dfu->getCharacteristic(BLEUUID(DFU_CTRL)) : nullptr;
-  if (!ctrl) { nodeDisconnect(); return false; }
+  if (!ctrl) { nodeDisconnect(); return KICK_NONE; }
   uint8_t r = DFU_OP_RESET;
   ctrl->writeValue(&r, 1, true);                  // with response, or the control point drops it; it restarts at once
   nodeDisconnect();
-  return true;
+  return KICK_BL;
 }
 
 static uint32_t nodeFailed(int i, const char *why) {
   uint8_t f = ++nodes[i].fails;
   uint32_t mins = f >= 6 ? 360 : 10u << (f - 1);   // 10, 20, 40, 80, 160 min, then 6 h
   nodeStatus(i, "update failed (%s); retry in %lu min", why, (unsigned long)mins);
+  opEnd(false, S_WARN_HI, "failed: %s; retry %u in %lu min", why, f + 1, (unsigned long)mins);
   return mins * 60000UL;
 }
 
@@ -1498,9 +1497,15 @@ static bool nodeAuth(BLERemoteService *gw) {       // prove the link key: HMAC o
 
 // The bootloader is running (just handed over, or stuck after a failed try): send it the firmware.
 static uint32_t nodeTransfer(int i, const char *mac, uint8_t type, bool small) {
+  opStep("Connect to its bootloader");
   bool up = false;
-  for (int a = 0; a < 6 && !up; a++) up = nodeConnect(mac, type, a & 1, 4000);   // same address first, then +1
-  if (!up) { nodes[i].rescueAt = (millis() + 90000) | 1; return nodeFailed(i, "its bootloader didn't answer"); }
+  int a = 0;
+  for (; a < 6 && !up; a++) up = nodeConnect(mac, type, a & 1, 4000);   // same address first, then +1
+  if (!up) {
+    nodes[i].rescueAt = (millis() + 90000) | 1;
+    opFail(S_WARN_HI, "no answer in 6 tries (same address, then +1)");
+    return nodeFailed(i, "its bootloader didn't answer");
+  }
   BLERemoteService *dfu = nodeClient->getService(BLEUUID(DFU_SVC));
   BleDfuLink link;
   link.node = i;
@@ -1508,19 +1513,25 @@ static uint32_t nodeTransfer(int i, const char *mac, uint8_t type, bool small) {
   link.type = type;
   link.ctrl = dfu ? dfu->getCharacteristic(BLEUUID(DFU_CTRL)) : nullptr;
   link.pkt  = dfu ? dfu->getCharacteristic(BLEUUID(DFU_PKT)) : nullptr;
-  if (!link.ctrl || !link.pkt) { nodeDisconnect(); nodes[i].rescueAt = (millis() + 90000) | 1; return nodeFailed(i, "no update service in its bootloader"); }
+  if (!link.ctrl || !link.pkt) {
+    nodeDisconnect();
+    nodes[i].rescueAt = (millis() + 90000) | 1;
+    opFail(S_WARN_HI, "connected, but it has no update service");
+    return nodeFailed(i, "no update service in its bootloader");
+  }
   xQueueReset(notifQ);
   link.ctrl->registerForNotify(onDfuNotify);
   uint16_t mtu = nodeClient->getMTU();
+  opDone("connected on try %d (%s address), MTU %u", a, (a - 1) & 1 ? "next" : "same", mtu);
   // 20-byte packets (v0.13.3): the XIAO's bootloader gave no receipt at all for 244-byte packets, and a failed
   // first try costs the node its window. Larger packets stay possible for a bootloader known to take them.
   (void)small;
   uint16_t pkt = 20;
-  logEvent("Node %s: sending %lu bytes in %u-byte packets (MTU %u)", mac + 9, (unsigned long)NODE_FW_LEN, pkt, mtu);
   uint32_t t0 = millis();
   char err[96];
   const char *e = dfuTransfer(link, NODE_FW_BIN, NODE_FW_LEN, NODE_FW_DAT, NODE_FW_DAT_LEN, pkt, 8, err, sizeof err);
   if (e) {
+    opFail(S_WARN_HI, "%s", link.why ? link.why : e);   // the step that was running when it stopped
     uint8_t r = DFU_OP_RESET;                     // with response (v0.13.3): the control point drops writes without one
     if (nodeClient->isConnected() && link.ctrl) link.ctrl->writeValue(&r, 1, true);   // restarts: old firmware if still valid
     nodeDisconnect();
@@ -1532,14 +1543,30 @@ static uint32_t nodeTransfer(int i, const char *mac, uint8_t type, bool small) {
   nodes[i].fails = 0;
   nodes[i].rescueAt = 0;
   unsigned long took = (unsigned long)((millis() - t0) / 1000);
-  bool kicked = nodeKickBootloader(mac, type);
-  if (kicked) nodeStatus(i, "updated to %s in %lu s; restarted its bootloader to start it", NODE_FW_VERSION, took);
+  opStep("Check that the new firmware started");
+  int kick = nodeKickBootloader(mac, type);
+  if (kick == KICK_FW) opDone("its new firmware answered");
+  else if (kick == KICK_BL) opWarn("its bootloader stayed in update mode: restarted it");
+  else opDone("no answer yet: normal, it starts between broadcasts");
+  if (kick == KICK_BL) nodeStatus(i, "updated to %s in %lu s; restarted its bootloader to start it", NODE_FW_VERSION, took);
   else nodeStatus(i, "updated to %s in %lu s", NODE_FW_VERSION, took);
+  opEnd(true, S_ACT_HI, "%s sent and installed in %lu s; its next check confirms it", NODE_FW_VERSION, took);
+  opAwait(NODE_FW_VERSION);
   return 45000;                                    // check its new version (and link it) on a later burst
 }
 
 static uint32_t nodeCheck(int i, const char *mac, uint8_t type, float volt, bool small) {
-  if (!nodeConnect(mac, type, false, 5000)) return 120000;   // missed its burst: try again shortly, not a failure
+  opStep("Connect during its broadcast");
+  if (!nodeConnect(mac, type, false, 5000)) {     // missed its burst: try again shortly, not a failure
+    uint8_t m = nodes[i].missed < 255 ? ++nodes[i].missed : 255;
+    opFail(op.loud ? S_WARN_LO : S_DIAG, "no connection in 5 s; trying again in 2 min");
+    if (m == 5) opEnd(false, S_WARN_LO, "couldn't connect 5 times in a row: is it too far from the hub?");
+    else opEnd(false, op.loud ? S_WARN_LO : S_DIAG, "missed its broadcast (%u in a row)", m);
+    return 120000;
+  }
+  nodes[i].missed = 0;
+  opDone("connected (its signal %d dBm)", (int)nodes[i].rssi);
+  opStep("Read its version and state");
   String ver, info;
   bool linked = false, window = false;
   float v = volt;
@@ -1575,6 +1602,11 @@ static uint32_t nodeCheck(int i, const char *mac, uint8_t type, float volt, bool
   xSemaphoreTake(lock, portMAX_DELAY);
   strlcpy(nodes[i].fw, ver.length() ? ver.c_str() : "?", sizeof nodes[i].fw);
   xSemaphoreGive(lock);
+  char vb[16] = "not reported";
+  if (v > 0.5f) snprintf(vb, sizeof vb, "%.2f V", v);
+  opDone("%s, %s%s, battery %s", ver.length() ? ver.c_str() : "version unknown", !gw ? "before 0.10" : linked ? "linked" : "not linked",
+         window ? ", in its link window" : "", vb);
+  opConfirm(mac, ver.c_str());                     // the check after an update: is the new version running?
 
   if (gw) {
     // In its window (10 min after a reset) the node takes a key without proof. Write ours first, then prove it
@@ -1583,6 +1615,8 @@ static uint32_t nodeCheck(int i, const char *mac, uint8_t type, float volt, bool
     // the key and moves on to the update.
     bool wrote = false;
     if (window && !(nodes[i].linkedAt && millis() - nodes[i].linkedAt < 15UL * 60 * 1000)) {
+      opBecome("Link it to this hub");
+      opStep("Write this hub's link key");
       BLERemoteCharacteristic *ck = gw->getCharacteristic(BLEUUID(GW_KEY));
       uint32_t t0 = millis();
       wrote = ck && ck->writeValue(nodeKey, sizeof nodeKey, true);
@@ -1590,29 +1624,52 @@ static uint32_t nodeCheck(int i, const char *mac, uint8_t type, float volt, bool
       if (!wrote) {
         bool still = nodeClient->isConnected();
         nodeDisconnect();
-        if (!ck) nodeStatus(i, "linking failed: no key characteristic");
-        else if (!still) nodeStatus(i, "linking failed: connection dropped during the key write (%.1f s): move it closer", dt / 1000.0f);
-        else nodeStatus(i, dt > 20000 ? "linking failed: key write got no reply in %.0f s" : "linking failed: key write refused (%.1f s)", dt / 1000.0f);
+        if (!ck) { nodeStatus(i, "linking failed: no key characteristic"); opFail(S_WARN_HI, "it has no key characteristic"); }
+        else if (!still) {
+          nodeStatus(i, "linking failed: connection dropped during the key write (%.1f s): move it closer", dt / 1000.0f);
+          opFail(S_WARN_HI, "the connection dropped after %.1f s: move it closer", dt / 1000.0f);
+        } else {
+          nodeStatus(i, dt > 20000 ? "linking failed: key write got no reply in %.0f s" : "linking failed: key write refused (%.1f s)", dt / 1000.0f);
+          opFail(S_WARN_HI, dt > 20000 ? "no reply in %.0f s" : "refused after %.1f s", dt / 1000.0f);
+        }
+        opEnd(false, S_WARN_HI, "not linked; trying again in 2 min, while its link window lasts");
         return 120000;
       }
+      opDone("accepted in %.1f s", dt / 1000.0f);
     }
-    bool proven = (linked || wrote) && nodeAuth(gw);
+    bool proven = false;
+    if (linked || wrote) {
+      opStep("Prove the link key");
+      proven = nodeAuth(gw);
+      if (proven) opDone("its proof checks out: it holds this hub's key");
+    }
     // In its window the node accepts an update without a proof, as from a phone. So a node whose firmware can't
     // finish a link (before 0.13.2 its key and proof arrived cut short) is still brought up to date, and links
     // on a later check, after it restarts on the new firmware (v0.13.2).
     bool windowUpdate = !proven && window && NODE_FW_BUNDLED && dfuVersionCompare(NODE_FW_VERSION, ver.c_str()) > 0;
-    if (windowUpdate) logEvent("Node %s: can't link yet (proof %s); updating it in its window", mac + 9, authWhy);
+    if (!proven && (linked || wrote)) {
+      if (windowUpdate) opWarn("its proof %s; it can still update in its link window", authWhy);
+      else opFail(wrote ? S_WARN_HI : S_WARN_LO, "its proof %s", authWhy);
+    }
     if (!proven && !windowUpdate) {
       nodeDisconnect();
-      if (wrote) nodeStatus(i, "linking failed: key written, but its proof %s", authWhy);
-      else if (linked) nodeStatus(i, "linked to another hub (proof %s): press its reset button", authWhy);
-      else nodeStatus(i, "not linked: press its reset button");
+      if (wrote) {
+        nodeStatus(i, "linking failed: key written, but its proof %s", authWhy);
+        opEnd(false, S_WARN_HI, "not linked: key written, but its proof %s; trying again in 2 min", authWhy);
+      } else if (linked) {
+        nodeStatus(i, "linked to another hub (proof %s): press its reset button", authWhy);
+        opEnd(false, S_WARN_LO, "linked to another hub: press its reset button to link it here");
+      } else {
+        nodeStatus(i, "not linked: press its reset button");
+        opEnd(false, S_WARN_LO, "not linked: press its reset button to link it here");
+      }
       return wrote ? 120000 : 3600000;
     }
     if (proven && wrote) {                         // linked: update on a later connection, once the node has saved the key
       nodes[i].linkedAt = millis() | 1;
       nodeDisconnect();
       nodeStatus(i, "linked to this hub");
+      opEnd(true, S_ACT_HI, "linked to this hub; the next check, in about a minute, updates it if needed");
       return 40000;
     }
   }
@@ -1620,16 +1677,32 @@ static uint32_t nodeCheck(int i, const char *mac, uint8_t type, float volt, bool
     nodeDisconnect();
     nodes[i].fails = 0;
     nodeStatus(i, "up to date (%s)", ver.length() ? ver.c_str() : "?");
+    opEnd(true, S_ACT_LO, "up to date (%s)", ver.length() ? ver.c_str() : "?");
     return CHECK_EVERY_MS;
   }
+  char what[40];
+  snprintf(what, sizeof what, "Update %s to %s", ver.length() ? ver.c_str() : "?", NODE_FW_VERSION);
+  opBecome(what);
+  opStep("Check its battery");
   if (v > 0.5f && v < UPDATE_MIN_V) {
     nodeDisconnect();
     nodeStatus(i, "battery %.2f V: update to %s waits", v, NODE_FW_VERSION);
+    opFail(S_WARN_LO, "%.2f V, below %.1f V: a coin cell may sag mid-update", v, UPDATE_MIN_V);
+    opEnd(false, S_WARN_LO, "waits for a fresh battery; it tries again in 6 h");
     return 6UL * 3600 * 1000;
   }
+  if (v > 0.5f) opDone("%.2f V, enough (%.1f V needed)", v, UPDATE_MIN_V);
+  else opDone("not reported: going ahead");
+  opStep("Ask it to start its bootloader");
   BLERemoteService *dfu = nodeClient->getService(BLEUUID(DFU_SVC));
   BLERemoteCharacteristic *ctrl = dfu ? dfu->getCharacteristic(BLEUUID(DFU_CTRL)) : nullptr;
-  if (!ctrl) { nodeDisconnect(); nodeStatus(i, "%s has no update service: flash it over USB", ver.c_str()); return CHECK_EVERY_MS; }
+  if (!ctrl) {
+    nodeDisconnect();
+    nodeStatus(i, "%s has no update service: flash it over USB", ver.c_str());
+    opFail(S_WARN_HI, "its firmware has no update service");
+    opEnd(false, S_WARN_HI, "can't be updated over the air: flash it over USB");
+    return CHECK_EVERY_MS;
+  }
   ctrl->registerForNotify(onDfuNotify);            // the node only hands over with notifications on
   nodes[i].updating = true;
   nodes[i].pct = 0;
@@ -1640,9 +1713,12 @@ static uint32_t nodeCheck(int i, const char *mac, uint8_t type, float volt, bool
     nodeDisconnect();
     nodes[i].updating = false;
     nodeStatus(i, "%s refused the update: press its reset button", ver.c_str());
+    opFail(S_WARN_HI, "refused: it only takes this in its link window");
+    opEnd(false, S_WARN_HI, "refused: press its reset button; it updates in the 10 minutes after");
     return 3600000;
   }
   nodeDisconnect();                                // the node is restarting into its bootloader
+  opDone(ok ? "accepted: it restarts into its bootloader" : "it dropped the connection to restart: expected");
   delay(1500);
   uint32_t next = nodeTransfer(i, mac, type, small);
   nodes[i].updating = false;
@@ -1660,13 +1736,18 @@ static void nodeJobTask(void *) {
   xSemaphoreGive(lock);
   uint32_t next;
   if (jobRescue) {
+    opBegin(mac, "Recover an interrupted update", false, true);
     nodes[i].updating = true;
     nodeStatus(i, "didn't come back: looking for its bootloader");
     next = nodeTransfer(i, mac, type, true);
     nodes[i].updating = false;
   } else {
+    bool asked = nodes[i].asked;
+    nodes[i].asked = false;
+    opBegin(mac, asked ? "Check asked for on this page" : "Routine check", true, asked);
     next = nodeCheck(i, mac, type, volt, small);
   }
+  if (op.active) opEnd(false, S_WARN_LO, "ended without a result (%s)", nodes[i].st);   // every path above should close it
   nodes[i].nextCheckAt = (millis() + next) | 1;
   nodes[i].lastCheckAt = millis() | 1;
   nodes[i].checks++;
@@ -1680,18 +1761,24 @@ static void nodeJobTask(void *) {
 static void nodeUpdaterLoop() {
   uint32_t now = millis();
   if (jobBusy) {
-    if (now - jobStartedAt > JOB_MAX_MS) { logEvent("Node job stuck for 8 min: restarting the hub"); delay(200); ESP.restart(); }
+    if (now - jobStartedAt > JOB_MAX_MS) {
+      char at[56] = "";
+      if (op.active && op.n) snprintf(at, sizeof at, " at step %u, %s", op.n, op.s[op.n - 1].name);
+      evr(M_HUB, S_FATAL, "JOB_STUCK", "Node %s job stuck for 8 min%s: restarting the hub", opNode(), at);
+      delay(200);
+      ESP.restart();
+    }
     return;
   }
   if (otaBusy || now < 60000 || !nodeClient) return;   // let the hub settle after boot
-  int pick = -1;
+  int pick = -1, stuck = -1;
   bool rescue = false;
   xSemaphoreTake(lock, portMAX_DELAY);
   for (int i = 0; i < MAX_NODES && pick < 0; i++) {
     Node &n = nodes[i];
     if (!n.used) continue;
     if (n.rescueAt && (int32_t)(now - n.rescueAt) >= 0 && sinceMs(now, n.lastSeen) > 60000) {
-      if (n.fails >= 4) { n.rescueAt = 0; strlcpy(n.st, "stuck in its bootloader: flash it over USB", sizeof n.st); continue; }
+      if (n.fails >= 4) { n.rescueAt = 0; strlcpy(n.st, "stuck in its bootloader: flash it over USB", sizeof n.st); stuck = i; continue; }
       pick = i; rescue = true;
     } else if (n.connectable && sinceMs(now, n.lastSeen) < 2500 && (!n.nextCheckAt || (int32_t)(now - n.nextCheckAt) >= 0)) {
       pick = i;
@@ -1699,6 +1786,7 @@ static void nodeUpdaterLoop() {
   }
   if (pick >= 0) nodes[pick].rescueAt = 0;
   xSemaphoreGive(lock);
+  if (stuck >= 0) evr(M_UPDATE, S_WARN_HI, "NODE_STUCK_BL", "Node %s: 4 updates failed and it stays in its bootloader: flash it over USB", nodes[stuck].mac + 9);
   if (pick < 0) return;
   jobBusy = true;
   jobStartedAt = now;
@@ -1726,12 +1814,41 @@ static void jsonKB(String &j, const char *k, bool v) { j += '"'; j += k; j += "\
 static void jsonEnd(String &j, char close) { if (j.endsWith(",")) j.remove(j.length() - 1); j += close; }
 static long ageS(uint32_t now, uint32_t at) { return at ? (long)(sinceMs(now, at) / 1000) : -1L; }
 
+// An operation trace for /api/diag (v0.13.6). Copied under the lock first: the job task changes it as it runs.
+static void jsonOp(String &j, const char *key, const OpTrace &src) {
+  static OpTrace o;                                // only the web server calls this: one copy, off the stack
+  evrLockTake(); o = src; evrLockGive();
+  uint32_t now = millis();                         // after the copy: no step can be newer than "now"
+  j += '"'; j += key; j += "\":";
+  if (!o.t0) { j += "null,"; return; }
+  j += '{';
+  jsonKV(j, "node", o.mac);
+  jsonKV(j, "what", o.what);
+  jsonKB(j, "active", o.active); jsonKB(j, "ok", o.ok); jsonKB(j, "loud", o.loud);
+  jsonKV(j, "result", o.result);
+  jsonKV(j, "startS", ageS(now, o.t0));
+  jsonKV(j, "endS", o.active ? -1L : ageS(now, o.t1));
+  jsonKV(j, "bytes", (long)o.bytes); jsonKV(j, "total", (long)o.total);
+  jsonKV(j, "xferMs", o.xferT0 ? (long)(now - o.xferT0) : 0L);
+  j += "\"steps\":[";
+  for (int k = 0; k < o.n && k < OP_STEPS; k++) {
+    const OpStep &t = o.s[k];
+    j += '{';
+    jsonKV(j, "n", t.name); jsonKV(j, "st", (long)t.st); jsonKV(j, "d", t.detail);
+    jsonKV(j, "ms", (long)(t.st == ST_RUN ? now - t.t0 : t.st == ST_WAIT ? 0 : t.t1 - t.t0));
+    jsonEnd(j, '}'); j += ',';
+  }
+  jsonEnd(j, ']');
+  jsonEnd(j, '}'); j += ',';
+}
+
 static String activityNow() {
   if (otaBusy) return "Receiving a hub firmware update";
   if (jobBusy && jobNode >= 0) {
     Node &n = nodes[jobNode];
-    if (n.updating) return String("Updating node ") + n.mac + ": " + n.pct + "%";
-    return String(jobRescue ? "Looking for the bootloader of node " : "Checking node ") + n.mac;
+    String step = op.active && op.n ? String(", step ") + op.n + ": " + op.s[op.n - 1].name : String("");
+    if (n.updating) return String("Updating node ") + n.mac + ": " + n.pct + "%" + step;
+    return String(jobRescue ? "Looking for the bootloader of node " : "Checking node ") + n.mac + step;
   }
   if (apOn && WiFi.softAPgetStationNum()) return "Setup page in use on the hotspot";
   if (WiFi.status() != WL_CONNECTED) return cfg.ssid.length() ? "Waiting for Wi-Fi" : "Waiting for setup (hotspot open)";
@@ -1745,7 +1862,8 @@ static void handleDiagCheck() {                    // POST i=<node>: check that 
   int i = server.arg("i").toInt();
   if (i < 0 || i >= MAX_NODES || !nodes[i].used) { server.send(400, "text/plain", "bad node"); return; }
   nodes[i].nextCheckAt = 0;
-  logEvent("Node %s: check requested from the diagnostics page", nodes[i].mac);
+  nodes[i].asked = true;
+  evr(M_OPS, S_CMD, "CMD_NODE_CHECK", "Node %s: check asked for on the diagnostics page", nodes[i].mac + 9);
   server.send(200, "application/json", "{\"ok\":true}");
 }
 
@@ -1939,17 +2057,50 @@ static void handleDiagApi() {
   }
   jsonEnd(j, ']'); j += ',';
   xSemaphoreGive(lock);
-  j += "\"log\":[";
-  xSemaphoreTake(logLock, portMAX_DELAY);
-  for (int k = 0; k < logCount; k++) {               // newest first
-    const LogEnt &e = logBuf[(logHead - 1 - k + LOG_LEN) % LOG_LEN];
-    j += '{'; jsonKV(j, "ageS", ageS(now, e.ms)); jsonKV(j, "epoch", (long)e.epoch); jsonKV(j, "t", e.t); jsonEnd(j, '}'); j += ',';
+  // Operations and event records (v0.13.6). ?since=<seq>: only the records after it (the page keeps the rest).
+  jsonOp(j, "op", op);
+  jsonOp(j, "opUpd", opUpd);
+  jsonOp(j, "opChk", opChk);
+  uint32_t since = server.hasArg("since") ? strtoul(server.arg("since").c_str(), nullptr, 10) : 0;
+  evrLockTake();
+  uint32_t seq = evrs.seq;
+  uint16_t cnt = evrs.count, head = evrs.head, boot = evrs.boot;
+  evrLockGive();
+  bool all = since == 0 || since > seq || seq - since >= cnt;   // first load, or records the page missed
+  jsonKV(j, "evrBoot", (long)boot); jsonKV(j, "evrSeq", (long)seq); jsonKV(j, "evrKept", (long)evrKept);
+  jsonKB(j, "evrAll", all);
+  j += "\"evrCount\":{";
+  for (int m = 0; m < M_COUNT; m++) {
+    j += '"'; j += EVR_SRC[m]; j += "\":[";
+    for (int v = 0; v < S_COUNT; v++) { j += evrCount[m][v]; j += ','; }
+    jsonEnd(j, ']'); j += ',';
   }
-  xSemaphoreGive(logLock);
-  jsonEnd(j, ']');
-  j += '}';
+  jsonEnd(j, '}'); j += ',';
+  j += "\"evr\":[";
   server.sendHeader("Cache-Control", "no-store");
-  server.send(200, "application/json", j);
+  server.chunkResponseBegin("application/json");     // in pieces: the records alone can be 20 KB
+  server.chunkWrite(j.c_str(), j.length());
+  j = "";
+  bool first = true;
+  static Evr e;
+  for (int k = 0; k < cnt; k++) {                     // newest first
+    evrLockTake();
+    e = evrs.e[(head - 1 - k + EVR_LEN) % EVR_LEN];   // the ring may move on meanwhile: seq tells
+    evrLockGive();
+    if (e.seq > seq) continue;                       // written after this response started: the next poll has it
+    if (!all && e.seq <= since) break;
+    if (!first) j += ',';
+    first = false;
+    j += '{';
+    jsonKV(j, "q", (long)e.seq); jsonKV(j, "b", (long)e.boot); jsonKV(j, "ms", (long)e.ms); jsonKV(j, "e", (long)e.epoch);
+    jsonKV(j, "m", EVR_SRC[e.src < M_COUNT ? e.src : 0]); jsonKV(j, "s", EVR_SEV[e.sev < S_COUNT ? e.sev : 0]);
+    jsonKV(j, "n", e.name); jsonKV(j, "t", e.t);
+    jsonEnd(j, '}');
+    if (j.length() > 2500) { server.chunkWrite(j.c_str(), j.length()); j = ""; }
+  }
+  j += "]}";
+  server.chunkWrite(j.c_str(), j.length());
+  server.chunkResponseEnd();
 }
 
 // ---------------- sensors wired to the hub (v0.12) ----------------
@@ -2057,22 +2208,28 @@ static void localStart() {
   a.toUpperCase();
   strlcpy(localMac, a.c_str(), sizeof localMac);
   if (mask & LS_ON) {
-    logEvent("Sensors wired to this hub: capacitive probe%s%s; air %s, light %s%s; factory calibration %s",
+    evr(M_SENS, S_ACT_LO, "SENS_CONFIG", "Sensors wired to this hub: capacitive probe%s%s; air %s, light %s%s; factory calibration %s",
              (mask & LS_DHT) ? ", DHT11" : "", (mask & LS_I2C) ? ", I2C bus" : "",
              airSrc, lightName(), ltrOk ? ", UV ltr390" : "", calOk ? "yes" : "no (run tools/factory_cal.py)");
-    if ((mask & LS_I2C) && !shtOk && !ahtOk && !ltrOk) logEvent("Sensors wired to this hub: no I2C sensor answered on %s", I2C_PINS);
+    if ((mask & LS_I2C) && !shtOk && !ahtOk && !ltrOk) evr(M_SENS, S_WARN_LO, "SENS_NO_I2C", "Sensors wired to this hub: no I2C sensor answered on %s", I2C_PINS);
   }
   // Only when sensors are wired: a hub without them keeps the memory (loop() answers serial commands instead).
   if ((mask & LS_ON) && xTaskCreate(localTask, "gwlocal", 6144, nullptr, 1, nullptr) != pdPASS)
-    logEvent("Sensors wired to this hub: couldn't start their task (out of memory)");
+    evr(M_SENS, S_WARN_HI, "SENS_TASK_FAIL", "Sensors wired to this hub: couldn't start their task (out of memory)");
 }
 
 // ---------------- setup / loop ----------------
 void setup() {
   Serial.begin(115200);
   delay(300);
-  logLock = xSemaphoreCreateMutex();
-  logEvent("Hub %s started from slot %s (last reset: %s)", FW_VERSION, slotName(), espResetText(esp_reset_reason()));
+  evrInit();                                       // event records, kept across a crash or watchdog reset (v0.13.6)
+  {
+    esp_reset_reason_t rr = esp_reset_reason();
+    bool bad = rr == ESP_RST_PANIC || rr == ESP_RST_INT_WDT || rr == ESP_RST_TASK_WDT || rr == ESP_RST_WDT || rr == ESP_RST_BROWNOUT;
+    evr(M_HUB, bad ? S_WARN_HI : S_ACT_HI, "HUB_BOOT", "Hub %s started from slot %s (last reset: %s), boot %u",
+        FW_VERSION, slotName(), espResetText(rr), (unsigned)evrs.boot);
+    if (evrKept) evr(M_HUB, S_ACT_LO, "EVR_KEPT", "%u records from before this restart are kept below", (unsigned)evrKept);
+  }
   lock = xSemaphoreCreateMutex();
   prefs.begin("groundwell", false);
   otaPrefs.begin("gwota", false);
@@ -2143,7 +2300,7 @@ void loop() {
 
   bool connected = WiFi.status() == WL_CONNECTED;
   if (connected && !wasConnected) {
-    logEvent("Wi-Fi up: %s, %s, channel %d, %d dBm, access point %s", WiFi.SSID().c_str(), WiFi.localIP().toString().c_str(),
+    evr(M_WIFI, S_ACT_HI, "WIFI_UP", "Wi-Fi up: %s, %s, channel %d, %d dBm, access point %s", WiFi.SSID().c_str(), WiFi.localIP().toString().c_str(),
              (int)WiFi.channel(), (int)WiFi.RSSI(), WiFi.BSSIDstr().c_str());
     Serial.printf("Dashboard: http://%s/  (http://%s.local/)\n", WiFi.localIP().toString().c_str(), HOSTNAME);
     everConnected = true;
@@ -2156,7 +2313,7 @@ void loop() {
     if (mdnsUp && arduinoOtaUp) MDNS.enableArduino(3232, true);   // shows up as a network port in Arduino IDE
     wifiRebootMark = 0;
   }
-  if (!connected && wasConnected) { wifiDownAt = now | 1; logEvent("Wi-Fi down"); }
+  if (!connected && wasConnected) { wifiDownAt = now | 1; evr(M_WIFI, S_WARN_HI, "WIFI_DOWN", "Wi-Fi down"); }
   wasConnected = connected;
   if (arduinoOtaUp && connected) ArduinoOTA.handle();
 
@@ -2171,10 +2328,23 @@ void loop() {
       if (on != nodes[i].online) { nodes[i].online = on; strlcpy(went[nw], nodes[i].mac, 18); up[nw++] = on; }
     }
     xSemaphoreGive(lock);
-    for (int k = 0; k < nw; k++) logEvent(up[k] ? "Node %s online" : "Node %s offline (nothing heard for %lu s)", went[k], (unsigned long)(STALE_MS / 1000));
+    for (int k = 0; k < nw; k++) evr(M_NODE, up[k] ? S_ACT_HI : S_WARN_HI, up[k] ? "NODE_ONLINE" : "NODE_OFFLINE", up[k] ? "Node %s online" : "Node %s offline (nothing heard for %lu s)", went[k], (unsigned long)(STALE_MS / 1000));
   }
   trialMaybeConfirm();
   nodeUpdaterLoop();
+
+  // A health record every 6 h (v0.13.6): the state of each module, so the records show how the hub held up.
+  static uint32_t lastHealth = 0;
+  if (now - lastHealth >= 6UL * 3600 * 1000) {
+    lastHealth = now;
+    int on = 0, all = 0;
+    xSemaphoreTake(lock, portMAX_DELAY);
+    for (int i = 0; i < MAX_NODES; i++) if (nodes[i].used && !nodes[i].local) { all++; if (sinceMs(millis(), nodes[i].lastSeen) < STALE_MS) on++; }
+    xSemaphoreGive(lock);
+    if (now > 60000) evr(M_HUB, S_ACT_LO, "HEALTH", "Up %lu h; %lu KB free (low %lu); Wi-Fi %s %d dBm; nodes %d of %d on; uploads %lu OK, %lu failed",
+                         (unsigned long)(now / 3600000), (unsigned long)(ESP.getFreeHeap() / 1024), (unsigned long)(ESP.getMinFreeHeap() / 1024),
+                         connected ? "up" : "down", connected ? (int)WiFi.RSSI() : 0, on, all, (unsigned long)uploadsOk, (unsigned long)uploadsFail);
+  }
 
   // Setup hotspot: open when no Wi-Fi is saved, when the saved one isn't found after power-up, or when the
   // BOOT button is held for 3 s. Wi-Fi retries pause while a phone is on it (they would knock it off).
@@ -2217,7 +2387,7 @@ void loop() {
       WiFi.begin(cfg.ssid.c_str(), cfg.pass.c_str());
     }
     if (now - downSince >= WIFI_REBOOT_MS && wifiRebootMark != WIFI_REBOOT_MAGIC && !apOn) {
-      Serial.println("Wi-Fi down 30 min: restarting the hub (once per outage)");
+      evr(M_HUB, S_FATAL, "WIFI_REBOOT", "Wi-Fi down 30 min: restarting the hub (once per outage)");
       wifiRebootMark = WIFI_REBOOT_MAGIC;
       delay(200);
       ESP.restart();

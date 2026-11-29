@@ -17,6 +17,11 @@ struct DfuLink {
   // Restart the bootloader (DFU_OP_RESET) and connect to it again; false if that isn't possible or the node came
   // back on its own firmware instead. Used when a bootloader left mid-update answers START with "wrong state".
   virtual bool restart() { return false; }
+  // Steps of the transfer for the operator (v0.13.6): stage() when one starts, staged() with what was confirmed.
+  // A failure is the returned error, and belongs to the stage that was running.
+  virtual void stage(const char *name) { (void)name; }
+  virtual void staged(const char *detail) { (void)detail; }
+  virtual void stagedWarn(const char *detail) { staged(detail); }   // done, but not as planned (it goes on)
   virtual ~DfuLink() {}
 };
 
@@ -71,21 +76,28 @@ static const char *dfuTransfer(DfuLink &l, const uint8_t *bin, uint32_t len, con
   if (prn == 0) prn = 8;
   l.drain();
   uint8_t c[3];
+  char d[80];
   const char *e;
 
   uint8_t sizes[12] = {0};
   dfuPut32(sizes + 8, len);                                   // softdevice 0, bootloader 0, application len
   for (int attempt = 0;; attempt++) {
+    l.stage("Send the size; it erases flash");
     c[0] = DFU_OP_START; c[1] = DFU_IMAGE_APP;
     if (!l.writeCtrl(c, 2)) { snprintf(err, errLen, "the node refused the start command"); return err; }
     if (!l.writePkt(sizes, sizeof sizes)) { snprintf(err, errLen, "lost the connection sending the size"); return err; }
     e = dfuExpect(l, DFU_OP_START, 30000, err, errLen);      // the node erases flash first: a few seconds
-    if (!e) break;
+    if (!e) { snprintf(d, sizeof d, "%lu bytes accepted, flash erased", (unsigned long)len); l.staged(d); break; }
     // A bootloader left mid-update by an earlier try answers "wrong state" until it restarts (v0.13.3).
-    if (attempt > 0 || !strstr(e, "wrong state") || !l.restart()) return e;
+    if (attempt > 0 || !strstr(e, "wrong state")) return e;
+    l.stagedWarn("answered 'wrong state': left mid-update");
+    l.stage("Restart its bootloader");
+    if (!l.restart()) return e;
+    l.staged("restarted and reconnected");
     l.drain();
   }
 
+  l.stage("Send the update header");
   c[0] = DFU_OP_INIT; c[1] = 0;
   if (!l.writeCtrl(c, 2)) { snprintf(err, errLen, "the node refused the init command"); return err; }
   for (uint16_t off = 0; off < datLen; off += 20) {
@@ -95,13 +107,16 @@ static const char *dfuTransfer(DfuLink &l, const uint8_t *bin, uint32_t len, con
   c[1] = 1;
   if (!l.writeCtrl(c, 2)) { snprintf(err, errLen, "the node refused the init command"); return err; }
   if ((e = dfuExpect(l, DFU_OP_INIT, 10000, err, errLen))) return e;
+  snprintf(d, sizeof d, "%u bytes, accepted", (unsigned)datLen);
+  l.staged(d);
 
+  l.stage("Send the firmware");
   c[0] = DFU_OP_PRN_REQ; c[1] = prn & 0xFF; c[2] = prn >> 8;
   if (!l.writeCtrl(c, 3)) { snprintf(err, errLen, "the node refused the receipt setting"); return err; }
   c[0] = DFU_OP_RECEIVE;
   if (!l.writeCtrl(c, 1)) { snprintf(err, errLen, "the node refused the transfer command"); return err; }
 
-  uint32_t sent = 0;
+  uint32_t sent = 0, receipts = 0;
   uint16_t since = 0;
   while (sent < len) {
     uint16_t n = len - sent < pkt ? (uint16_t)(len - sent) : pkt;
@@ -116,16 +131,23 @@ static const char *dfuTransfer(DfuLink &l, const uint8_t *bin, uint32_t len, con
       if (mn < 5 || m[0] != DFU_OP_PRN) { snprintf(err, errLen, "unexpected message during the transfer"); return err; }
       uint32_t got = dfuGet32(m + 1);
       if (got != sent) { snprintf(err, errLen, "the node got %lu bytes, %lu were sent", (unsigned long)got, (unsigned long)sent); return err; }
+      receipts++;
     }
   }
   if ((e = dfuExpect(l, DFU_OP_RECEIVE, 15000, err, errLen))) return e;
+  snprintf(d, sizeof d, "%lu bytes in %u-byte packets, %lu receipts matched", (unsigned long)len, (unsigned)pkt, (unsigned long)receipts);
+  l.staged(d);
 
+  l.stage("Bootloader checks the image");
   c[0] = DFU_OP_VALIDATE;
   if (!l.writeCtrl(c, 1)) { snprintf(err, errLen, "the node refused the check command"); return err; }
   if ((e = dfuExpect(l, DFU_OP_VALIDATE, 15000, err, errLen))) return e;
+  l.staged("checksum OK");
 
+  l.stage("Activate the new firmware");
   c[0] = DFU_OP_ACTIVATE;
   l.writeCtrl(c, 1);                                          // the node restarts at once; the reply may never come
+  l.staged("sent; the bootloader installs it and restarts");
   return nullptr;
 }
 
