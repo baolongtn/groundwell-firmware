@@ -13,7 +13,7 @@ BLOCKS = [
     ("sensor math",      "// ---- sensor math (host-tested",              "// ---- end sensor math ----"),
     ("capacitive probe", "static uint16_t avgRead(int pin, uint8_t n) {", "// Supply voltage through the SAADC"),
     ("I2C sensors",      "static bool i2cWrite(uint8_t addr",              "#else\nstatic bool readUV(float &) { return false; }"),
-    ("DHT11",            "static bool readDHT(float &tempC, float &rh) {", "// Best temperature/humidity source"),
+    ("DHT11",            "// ---- DHT read (v0.13.5) ----",              "// Best temperature/humidity source"),
     ("photoresistor",    "__attribute__((unused)) static float ldrLux(uint16_t adc) {", "#if LIGHT_SENSOR == LIGHT_I2C\n// VEML7700"),
     ("calibration",      "static uint16_t calCheck(const CalData &c)",     "static const char *lightName()"),
     ("BTHome packet",    "static uint8_t buildBTHome(",                    "// ---- end BTHome packet"),

@@ -10,7 +10,12 @@
   LTR390 / VEML7700 / GL5539 light, LTR390 UV                                                air + light history, once a minute
 ```
 
-**Versions:** node firmware v0.13.4 (XIAO and the Nano ESP32 test node), hub firmware v0.13.4 (the hub updates its nodes for you, section 6; diagnostics and health checks, section 5; sensors on the hub, section 4b), cloud v0.9 (one new column, added automatically on first use; no migration step). The node reads light from the GL5539 photoresistor by default; set `LIGHT_SENSOR` to `LIGHT_I2C` in the node sketch for I2C sensors (section 1b).
+**Versions:** node firmware v0.13.5 (XIAO and the Nano ESP32 test node), hub firmware v0.13.5 (the hub updates its nodes for you, section 6; diagnostics and health checks, section 5; sensors on the hub, section 4b), cloud v0.9 (one new column, added automatically on first use; no migration step). The node reads light from the GL5539 photoresistor by default; set `LIGHT_SENSOR` to `LIGHT_I2C` in the node sketch for I2C sensors (section 1b).
+
+**New in v0.13.5 (node and hub): bursts, a hub crash, a log line**
+- **Node bursts really last 6 s now.** The Bluetooth library starts every advertising run with a 30 s fast phase and only then applies a shorter stop time, so every "6 s" burst lasted 30 s: 5 times the radio time in the battery budget, and the hub took each burst for a link window and connected to the node every 10 minutes (about 150 connections a day instead of one). Node 0.13.5 sets the fast phase to the burst length.
+- **Hub crash fix (likely cause).** The hub's own DHT11 was read by the DHT library with interrupts off; when the sensor stumbled, every remaining pulse waited out a long timeout and the interrupt watchdog restarted the hub (the "gwlocal" crashes). The hub and the Nano test node now time each pulse in microseconds and stop at the first miss (at most about 12 ms with interrupts off). The XIAO nodes keep the library read, which leaves interrupts on.
+- **"is in its link window" is logged once,** not 2 to 6 times: the hub's time stamp could be 1 ms ahead, which wrapped its 10-minute check.
 
 **New in v0.13.4 (hub): the last step of an over-the-air update**
 - **The first full over-the-air update worked** (2026-11-28): 137 KB in 227 s, written and checked by the node's bootloader. The bootloader then stayed in update mode instead of starting the new firmware, and one press of reset brought the node up on 0.13.3, linked.
