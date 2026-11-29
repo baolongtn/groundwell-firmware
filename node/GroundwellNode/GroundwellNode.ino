@@ -34,8 +34,10 @@
   The link callbacks now run at once, on the Bluetooth event itself, with the full data.
   v0.13.3: no change on the node; the version moves with the hub's transfer fixes, so a linked node has a newer
   firmware to receive over the air (the first end-to-end test of the hub's updates).
-  v0.13.4: no change on the node either: a newer version for the second over-the-air test (the hub now restarts
-  a bootloader that stays in update mode after a good transfer).
+  v0.13.4: each burst really is 6 s now. Bluefruit starts every advertising run with its fast phase, 30 s by
+  default, and only applies a shorter stop time after it, so every "6 s" burst lasted 30 s (5x the radio time,
+  and the hub took each one for a link window and checked the node every 10 minutes). The fast phase is set
+  to the burst length. On the ESP32 test node, the DHT11 is read with a bounded timing loop (see readDHT).
   Diagnostics (v0.11): a read-only characteristic reports uptime, why it last restarted, readings sent,
   air-sensor read failures, sensors, calibration, link, update window, radio power, interval, connections
   and failed link-key attempts. The hub reads it at each check and shows it on http://plants.local/diag.
@@ -515,15 +517,63 @@ static bool readUV(float &uvi) {
 static bool readUV(float &) { return false; }
 #endif
 
-static bool readDHT(float &tempC, float &rh) {
-  float h = dht.readHumidity();
-  float t = dht.readTemperature();
-  if (!finite32(h) || !finite32(t)) {
-    delay(50);                                       // one retry: a radio event can disturb the 4 ms bit stream
-    h = dht.readHumidity(true);
-    t = dht.readTemperature(false, true);
+// ---- DHT read (v0.13.4) ----
+// On the ESP32 (the hub and the Nano test node) the DHT library reads with interrupts off, times each pulse by
+// counting loop passes (about 100 ms per pulse on this chip) and doesn't stop at the first miss. One stumble by
+// the sensor kept interrupts off for seconds, and the interrupt watchdog restarted the hub. This read times each
+// pulse in microseconds and stops at the first one that runs long: interrupts are off for at most about 12 ms.
+// The nRF52 keeps the library read, which leaves interrupts on there.
+#if defined(ARDUINO_ARCH_ESP32)
+static uint32_t dhtLevelUs(int level, uint32_t maxUs) {     // how long the line stays at level, in us; 0 = too long
+  uint32_t t0 = micros();
+  while (digitalRead(PIN_DHT) == level) if (micros() - t0 > maxUs) return 0;
+  return micros() - t0 + 1;
+}
+static bool dhtSample(float &rh, float &tempC, bool) {
+  uint8_t d[5] = {0, 0, 0, 0, 0};
+  pinMode(PIN_DHT, INPUT_PULLUP);
+  delay(1);
+  pinMode(PIN_DHT, OUTPUT);
+  digitalWrite(PIN_DHT, LOW);
+  if (DHT_TYPE == DHT11) delay(20); else delayMicroseconds(1100);   // start signal
+  pinMode(PIN_DHT, INPUT_PULLUP);                    // release: the sensor answers within 40 us
+  noInterrupts();
+  bool ok = dhtLevelUs(HIGH, 200) && dhtLevelUs(LOW, 150) && dhtLevelUs(HIGH, 150);
+  for (uint8_t i = 0; ok && i < 40; i++) {           // each bit: about 50 us low, then 27 us (0) or 70 us (1) high
+    uint32_t lo = dhtLevelUs(LOW, 150), hi = lo ? dhtLevelUs(HIGH, 150) : 0;
+    ok = lo && hi;
+    d[i / 8] = (uint8_t)((d[i / 8] << 1) | (hi > lo ? 1 : 0));
   }
-  if (!finite32(h) || !finite32(t) || !(h >= 0 && h <= 100) || !(t >= -40 && t <= 80)) return false;
+  interrupts();
+  if (!ok || (uint8_t)(d[0] + d[1] + d[2] + d[3]) != d[4]) return false;
+  if (DHT_TYPE == DHT11) {                           // same conversions as the library
+    rh = d[0] + d[1] * 0.1f;
+    tempC = d[2];
+    if (d[3] & 0x80) tempC = -1 - tempC;
+    tempC += (d[3] & 0x0F) * 0.1f;
+  } else {
+    rh = ((d[0] << 8) | d[1]) * 0.1f;
+    tempC = (((d[2] & 0x7F) << 8) | d[3]) * 0.1f;
+    if (d[2] & 0x80) tempC = -tempC;
+  }
+  return true;
+}
+#else
+static bool dhtSample(float &rh, float &tempC, bool force) {
+  rh = dht.readHumidity(force);
+  tempC = dht.readTemperature(false, force);
+  return finite32(rh) && finite32(tempC);
+}
+#endif
+
+static bool readDHT(float &tempC, float &rh) {
+  float h = 0, t = 0;
+  bool ok = dhtSample(h, t, false);
+  if (!ok) {
+    delay(50);                                       // one retry: a radio event can disturb the 4 ms bit stream
+    ok = dhtSample(h, t, true);
+  }
+  if (!ok || !finite32(h) || !finite32(t) || !(h >= 0 && h <= 100) || !(t >= -40 && t <= 80)) return false;
   tempC = t;
   rh = h;
   return true;
@@ -1195,6 +1245,7 @@ void setup() {
   Bluefruit.begin();
   Bluefruit.autoConnLed(false);
   Bluefruit.setTxPower(TX_POWER_DBM);
+  Bluefruit.Advertising.setFastTimeout(ADV_BURST_S);  // v0.13.4: else the fast phase (30 s) runs before any stop time
   Bluefruit.setName("GW");
   wakeSem = xSemaphoreCreateBinary();
   loadKey();

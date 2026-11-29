@@ -91,6 +91,10 @@
       XIAO's bootloader stayed in update mode instead of starting it; one press of reset brought the node up on
       the new firmware. So after a good transfer the hub looks for the bootloader a few seconds later and, if it
       still answers, sends it a restart.
+    - v0.13.4 also: its own DHT11 is read with a bounded timing loop. The DHT library kept interrupts off for
+      seconds when the sensor stumbled, and the interrupt watchdog restarted the hub (the "gwlocal" crashes).
+      And "is in its link window" is no longer logged several times a burst: the stamp could be 1 ms ahead.
+      It carries node 0.13.4, whose bursts really last 6 s (they lasted 30 s and looked like link windows).
     - Probe names and calibration set on the cloud dashboard (Admin > Calibrate) come back in the
       upload reply and are applied and saved here, as if set on this page (v0.6.2).
 
@@ -500,7 +504,7 @@ static void handlePacket(const char *mac, int rssi, uint8_t addrType, bool conne
       if (back >= 1 && back <= 16) { fresh = false; n.stale++; n.hStale[hSlot]++; }
     }
     if (!fresh && !local && connectable && n.lastFreshAt && nowMs - n.lastFreshAt > 8000 &&
-        (!n.windowAt || nowMs - n.windowAt > 600000)) {
+        (!n.windowAt || (int32_t)(nowMs - n.windowAt) > 600000)) {   // signed: windowAt can be 1 ms ahead (v0.13.4)
       // Still advertising 8 s after its reading, when a burst lasts 6 s: the node is in its 10-minute link
       // window, so it was just reset or powered up. Check it now, while it can be linked.
       n.windowAt = nowMs | 1;
