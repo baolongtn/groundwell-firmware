@@ -23,6 +23,7 @@ The first update on 0.13.6 (2026-11-29, node CC:1F:C1, 0.13.4 to 0.13.5) ran by 
 And from a night on 0.13.6 (snapshot 2026-11-29):
 - **The hub joins the strongest access point.** The mesh's 3 AM restart took Wi-Fi down for 92 s, and the hub came back on a far access point at -70 dBm instead of -24 dBm: the default fast scan takes the first one it finds. It now scans every channel and picks the strongest, at start and at every reconnect. The Wi-Fi record says how long it was down ("Wi-Fi up after 92 s down").
 - **A snapshot says when its data is from.** The page stops polling while its tab sleeps, so a snapshot saved hours later held old data with no sign of it. "Download snapshot" now asks the hub first, and the file starts with `meta`: when it was taken, when its data is from, and whether the hub answered. A tab that wakes up polls at once, and while the hub isn't answering the page says how old what it shows is.
+- **`/update` explains its node table.** Hub and node firmware are numbered separately, so a node on 0.13.5 under a 0.13.6 hub is up to date. The page now says so, labels the hub's own sensors as part of the hub firmware (they show the hub's version), and says a broadcast-only test node (the Nano) is flashed over USB instead of "not checked yet".
 - **One record per node restart.** A restart opens the node's link window, so the hub no longer announces that window again (with a second check) 10 minutes after the first.
 
 **New in v0.13.6 (hub): diagnostics you can follow during an update**

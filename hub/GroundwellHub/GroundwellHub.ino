@@ -1256,7 +1256,10 @@ static void handleUpdatePage() {
     b += "<p class=note>The new firmware runs on trial. If it crashes 3 times before it proves itself, the hub goes back to this one.</p>";
   }
   b += "<h1>Nodes</h1><p class=note>";
-  if (NODE_FW_BUNDLED) { b += "This hub carries node firmware <b>"; b += NODE_FW_VERSION; b += "</b> and updates its nodes to it over Bluetooth."; }
+  if (NODE_FW_BUNDLED) {                          // v0.13.7: hub and node numbers move separately; say so
+    b += "This hub carries node firmware <b>"; b += NODE_FW_VERSION;
+    b += "</b>, the newest, and updates its nodes to it over Bluetooth. Hub and node firmware are numbered separately: a hub-only release leaves the nodes as they are.";
+  }
   else b += "This hub build carries no node firmware, so it checks its nodes but doesn't update them.";
   b += "</p><table>";
   xSemaphoreTake(lock, portMAX_DELAY);
@@ -1264,7 +1267,9 @@ static void handleUpdatePage() {
   for (int i = 0; i < MAX_NODES; i++) if (nodes[i].used) {
     shown++;
     b += "<tr><td>"; b += nodes[i].mac + 9; b += "</td><td>"; b += nodes[i].fw[0] ? nodes[i].fw : "?"; b += "</td><td>";
-    b += htmlEsc(nodes[i].st[0] ? String(nodes[i].st) : String("not checked yet"));
+    if (nodes[i].local) b += "the hub's own sensors: part of the hub firmware";
+    else if (!nodes[i].connectable && !nodes[i].st[0]) b += "broadcast-only test node: the hub can't check or update it; flash it over USB";
+    else b += htmlEsc(nodes[i].st[0] ? String(nodes[i].st) : String("not checked yet"));
     if (nodes[i].updating) { b += " ("; b += nodes[i].pct; b += "%)"; }
     b += "</td></tr>";
   }
