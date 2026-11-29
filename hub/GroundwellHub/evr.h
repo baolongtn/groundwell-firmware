@@ -108,7 +108,7 @@ static OpTrace op, opUpd, opChk;                   // running; last update, link
 __attribute__((unused)) static const char *opNode() { return strlen(op.mac) == 17 ? op.mac + 9 : op.mac[0] ? op.mac : "?"; }
 static const char *opWho() {
   static char w[24];
-  if (strlen(op.mac) == 17) snprintf(w, sizeof w, "Node %s", op.mac + 9); else strlcpy(w, "Hub", sizeof w);
+  if (strlen(op.mac) == 17) snprintf(w, sizeof w, "Node %.8s", op.mac + 9); else strlcpy(w, "Hub", sizeof w);
   return w;
 }
 static bool opQuiet(uint8_t sev) { return !op.loud && sev == S_DIAG; }

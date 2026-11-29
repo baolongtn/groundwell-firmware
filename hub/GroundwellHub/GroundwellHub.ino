@@ -1590,8 +1590,7 @@ static void cloudFwParse(const String &r) {
   cfw = c;
 }
 
-// One release file from the Worker into sink. False, with err set, on any problem.
-typedef bool (*FwSink)(const uint8_t *d, size_t n, void *ctx);
+// One release file from the Worker into sink (FwSink: fw_sign.h). False, with err set, on any problem.
 static bool cloudFetch(const char *f, uint32_t size, FwSink sink, void *ctx, char *err, size_t en) {
   int at = cfg.url.indexOf("/api/ingest");
   if (at < 0) { snprintf(err, en, "the cloud URL doesn't end in /api/ingest"); return false; }

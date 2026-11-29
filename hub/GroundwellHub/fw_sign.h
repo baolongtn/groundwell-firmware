@@ -11,6 +11,10 @@
 static const uint32_t NFW_HDR_LEN = 256;           // node bundle header
 static const uint32_t NFW_PAYLOAD_AT = 4096;       // where the payload sits in the cache partition (header in sector 0)
 
+// Where a download goes, a piece at a time (the hub's cloud update). Here, not in the sketch: the Arduino build
+// declares the sketch's functions at its top, before any type the sketch itself defines.
+typedef bool (*FwSink)(const uint8_t *d, size_t n, void *ctx);
+
 struct NodeFwHdr {
   char ver[16];
   uint32_t datLen, binLen;
