@@ -95,6 +95,18 @@ int main() {
   CHECK(nodes[b].lost == 0);                              // a restart isn't counted as lost readings
   CHECK(countEv("restarted") == 1);
   CHECK(countEv("NODE WARNING_LO NODE_RESTARTED: Node") == 1);   // module, severity and name (v0.13.6)
+  // 2b. The restart onto its new firmware, right after an update, is expected: not counted, not a warning (v0.13.7).
+  for (int k = 2; k <= 5; k++) { fakeMs += 30000; handlePacket(B, -60, 1, true, pkt((uint8_t)k, true, 0)); }
+  nodes[b].updatedAt = fakeMs;
+  fakeMs += 90000; handlePacket(B, -60, 1, true, pkt(1, true, 0));
+  CHECK(nodes[b].restarts == 1 && nodes[b].updatedAt == 0 && nodes[b].nextCheckAt == 0);
+  CHECK(countEv("NODE ACTIVITY_LO NODE_ON_NEW_FW: Node") == 1);
+  for (int k = 2; k <= 60; k++) { fakeMs += 30000; handlePacket(B, -60, 1, true, pkt((uint8_t)k, true, 0)); }
+  fakeMs += 30000; handlePacket(B, -60, 1, true, pkt(1, true, 0));
+  CHECK(nodes[b].restarts == 2 && countEv("NODE_RESTARTED") == 2);   // a later restart counts again
+  for (int k = 90; k <= 100; k++) { fakeMs += 30000; handlePacket(B, -60, 1, true, pkt((uint8_t)k, true, 0)); }
+  fakeMs += 30000; handlePacket(B, -60, 1, true, pkt(1, true, 0));
+  nodes[b].restarts = 1;                                  // back to the state the cases below expect
 
   // 3. Dropped readings: ids 2, 3, then 7 (4, 5, 6 lost), also counted in the hour window.
   fakeMs += 30000; handlePacket(B, -60, 1, true, pkt(2, true, 0));

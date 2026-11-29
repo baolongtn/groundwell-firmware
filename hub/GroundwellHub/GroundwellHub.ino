@@ -162,9 +162,9 @@
   #define GW_CRASH_TEST 0      // 1 = rollback test build: crashes 20 s after every boot (the GitHub build makes one)
 #endif
 #if GW_CRASH_TEST
-  #define GW_FW_VERSION "0.13.6-crashtest"
+  #define GW_FW_VERSION "0.13.7-crashtest"
 #else
-  #define GW_FW_VERSION "0.13.6"
+  #define GW_FW_VERSION "0.13.7"
 #endif
 static const char *FW_VERSION = GW_FW_VERSION;
 // Optional secrets.h (git-ignored): WIFI_SSID, WIFI_PASS, CLOUD_URL, INGEST_KEY and optionally OTA_PASS.
@@ -271,6 +271,7 @@ struct Node {
   uint32_t linkedAt;             // when this hub last wrote its key to the node (v0.12.2)
   uint8_t missed;                // checks in a row that couldn't connect (v0.13.6)
   bool asked;                    // the next check was requested from /diag: show its steps (v0.13.6)
+  uint32_t updatedAt;            // when its last update was sent and installed: its restart then is expected (v0.13.7)
   bool local;                    // the hub's own sensors (v0.12)
 };
 
@@ -506,8 +507,13 @@ static void handlePacket(const char *mac, int rssi, uint8_t addrType, bool conne
         // so 255 -> 0 every 256 readings is the normal wrap, not a restart (v0.11 took it for one).
         if (p.pid <= 2 && gap >= 50 && !n.updating) {
           n.nextCheckAt = 0;
-          n.restarts++;
-          evr(M_NODE, S_WARN_LO, "NODE_RESTARTED", "Node %s restarted", mac);
+          if (n.updatedAt && nowMs - n.updatedAt < 10UL * 60 * 1000) {   // the restart onto its new firmware (v0.13.7)
+            n.updatedAt = 0;
+            evr(M_NODE, S_ACT_LO, "NODE_ON_NEW_FW", "Node %s restarted on its new firmware", mac);
+          } else {
+            n.restarts++;
+            evr(M_NODE, S_WARN_LO, "NODE_RESTARTED", "Node %s restarted", mac);
+          }
         }
       }
       if (p.hasPid) { n.lastPid = p.pid; n.havePid = true; }
@@ -1542,6 +1548,7 @@ static uint32_t nodeTransfer(int i, const char *mac, uint8_t type, bool small) {
   nodeDisconnect();
   nodes[i].fails = 0;
   nodes[i].rescueAt = 0;
+  nodes[i].updatedAt = millis() | 1;
   unsigned long took = (unsigned long)((millis() - t0) / 1000);
   opStep("Check that the new firmware started");
   int kick = nodeKickBootloader(mac, type);
@@ -1615,7 +1622,10 @@ static uint32_t nodeCheck(int i, const char *mac, uint8_t type, float volt, bool
     // the key and moves on to the update.
     bool wrote = false;
     if (window && !(nodes[i].linkedAt && millis() - nodes[i].linkedAt < 15UL * 60 * 1000)) {
-      opBecome("Link it to this hub");
+      // A node that already holds a key (every node after a restart, an update's too) gets ours again: part of the
+      // check. Only a node with no key is a link of its own, shown as the last link (v0.13.7: the renewal after an
+      // update replaced the update on /diag).
+      if (!linked) opBecome("Link it to this hub");
       opStep("Write this hub's link key");
       BLERemoteCharacteristic *ck = gw->getCharacteristic(BLEUUID(GW_KEY));
       uint32_t t0 = millis();
@@ -1669,7 +1679,8 @@ static uint32_t nodeCheck(int i, const char *mac, uint8_t type, float volt, bool
       nodes[i].linkedAt = millis() | 1;
       nodeDisconnect();
       nodeStatus(i, "linked to this hub");
-      opEnd(true, S_ACT_HI, "linked to this hub; the next check, in about a minute, updates it if needed");
+      if (op.loud) opEnd(true, S_ACT_HI, "linked to this hub; an update, if one is due, follows at the next check");
+      else opEnd(true, S_ACT_LO, "this hub's link key renewed in its link window (%s)", ver.length() ? ver.c_str() : "?");
       return 40000;
     }
   }

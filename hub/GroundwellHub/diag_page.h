@@ -3,7 +3,7 @@
 // from the raw numbers in /api/diag and what the firmware expects ("expect"), plus the hub's own sensors.
 // v0.13.6: the operation panel (a node update as a live checklist), a status board per module, and event records
 // (evr.h) with severity, module and text filters. The page asks only for records it hasn't got (?since=) and keeps
-// up to 600, so leaving it open keeps a longer history than the hub's 100.
+// up to 600, so leaving it open keeps a longer history than the hub's 90.
 #pragma once
 static const char DIAG_PAGE[] PROGMEM = R"rawliteral(<!doctype html><html><head><meta charset=utf-8>
 <meta name=viewport content="width=device-width,initial-scale=1"><title>groundwell hub · diagnostics</title>
@@ -203,13 +203,16 @@ function nodeHealth(n,d){
  if(!loc&&n.dtN>=3&&med>4&&med<6.5){exp=5;five=g.ivl!=='5'}       // 5 s: FAST mode, or firmware before 0.9
  if(!n.online)add(2,'Offline: nothing heard '+ago(n.seenS),loc?'The hub stopped reading its own sensors. Restart the hub; if it happens again, download a snapshot.':'Check its power and distance to the hub, then press its reset button and watch the event log for it.');
  else if(n.freshS>3*exp)add(2,'Heard, but no new reading for '+mins(n.freshS)+' (expected every '+exp+' s)','Press its reset button.');
+ // Its own update (v0.13.7): a node sends nothing while it updates, so that time isn't missed readings.
+ const U=d.op&&d.op.active&&d.op.loud&&d.op.node==n.mac?d.op:d.opUpd&&d.opUpd.node==n.mac&&/^(Update|Recover)/.test(d.opUpd.what)?d.opUpd:null;
+ const win=Math.min(E.hourS,n.firstS>=0?n.firstS:0),upd=U&&U.endS<win?Math.min(win,U.startS)-Math.max(U.endS,0):0;
+ const expN=Math.max(0,win-upd)/exp,got=n.hRx,lost=n.hLost,inUpd=upd>0&&mx<upd+2.5*exp;
  if(n.dtN>=3){
   const dev=Math.abs(med-exp)/exp,t='Readings every '+med.toFixed(1)+' s (middle of the last '+n.dtN+'), expected '+exp+' s';
   if(dev>.25)add(2,t,'The node is running a different interval than the hub expects: update it, or check REPORT_MS.');else if(dev>.1)add(1,t,'Its clock or schedule drifts: worth a reset.');
-  if(mn<.75*exp)add(1,'Two readings came only '+mn.toFixed(1)+' s apart','It sent early or restarted: see its restarts and the event log.');
-  if(mx>1.9*exp)add(1,'Longest gap '+mx.toFixed(0)+' s, about '+Math.round(mx/exp-1)+' readings missed',loc?'The hub was busy or restarting.':'See dropped readings and the link checks.');
+  if(mn<.75*exp)add(upd?-1:1,'Two readings came only '+mn.toFixed(1)+' s apart'+(upd?', around its update':''),'It sent early or restarted: see its restarts and the event records.');
+  if(mx>1.9*exp)add(inUpd?-1:1,'Longest gap '+mx.toFixed(0)+' s'+(inUpd?', while it was updating ('+mins(upd)+')':', about '+Math.round(mx/exp-1)+' readings missed'),loc?'The hub was busy or restarting.':inUpd?'Expected: it sends nothing while it updates.':'See dropped readings and the link checks.');
  }
- const win=Math.min(E.hourS,n.firstS>=0?n.firstS:0),expN=win/exp,got=n.hRx,lost=n.hLost;
  // Percentages need enough readings to mean something (v0.12.2): under 20 expected, a miss or two is only a note.
  const few=expN<20,sure=(l)=>few?Math.min(l,got+lost>=6&&lost>=3?1:-1):l;
  if(expN>=4){const p=100*got/expN,t='Received '+got+' of about '+Math.round(expN)+' readings in the last '+mins(win)+' ('+Math.min(100,Math.round(p))+'%)';
