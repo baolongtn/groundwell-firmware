@@ -95,6 +95,8 @@
       seconds when the sensor stumbled, and the interrupt watchdog restarted the hub (the "gwlocal" crashes).
       And "is in its link window" is no longer logged several times a burst: the stamp could be 1 ms ahead.
       It carries node 0.13.5, whose bursts really last 6 s (they lasted 30 s and looked like link windows).
+      And each advert is read once: the BLE library keeps a device's earlier adverts in its service-data list
+      until the 10 s clear, and the hub replayed them all on every new advert ("old packets", inflated copies).
     - Probe names and calibration set on the cloud dashboard (Admin > Calibrate) come back in the
       upload reply and are applied and saved here, as if set on this page (v0.6.2).
 
@@ -600,7 +602,11 @@ static void handlePacket(const char *mac, int rssi, uint8_t addrType, bool conne
 class ScanCallbacks : public BLEAdvertisedDeviceCallbacks {
   void onResult(BLEAdvertisedDevice dev) override {
     btAll++;
-    for (int i = 0; i < dev.getServiceDataCount(); i++) {
+    // The BLE library appends each advert's service data to the device's list and only empties it when the scan
+    // results are cleared (every 10 s), so the list also holds this device's earlier adverts, oldest first. Only
+    // the newest BTHome entry is this advert (v0.13.5). Reading them all replayed every older packet on each new
+    // advert: the "old packets" on /diag, and copy counts several times too high.
+    for (int i = dev.getServiceDataCount() - 1; i >= 0; i--) {
       if (!dev.getServiceDataUUID(i).equals(BLEUUID((uint16_t)0xFCD2))) continue;
       auto sd = dev.getServiceData(i);                   // String (core 3.x) or std::string (2.x)
       BTHomePacket p;
@@ -608,6 +614,7 @@ class ScanCallbacks : public BLEAdvertisedDeviceCallbacks {
       String mac = String(dev.getAddress().toString().c_str());
       mac.toUpperCase();
       handlePacket(mac.c_str(), dev.getRSSI(), dev.getAddressType(), dev.isConnectable(), p);
+      break;                                         // the newest one only
     }
   }
 };
