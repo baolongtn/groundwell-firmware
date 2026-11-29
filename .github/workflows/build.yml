@@ -16,7 +16,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Host tests (link key HMAC, node update protocol, hub web update check, packets, hub packet handling)
+      - name: Host tests (link key HMAC, node update protocol, hub web update check, event records, packets, hub packet handling)
         run: |
           cmp node/GroundwellNode/gw_hmac.h hub/GroundwellHub/gw_hmac.h || { echo "gw_hmac.h differs between node and hub"; exit 1; }
           # The hub reads its own sensors with the node's code (local_sensors.h): fail if the copies drift apart.
@@ -24,6 +24,7 @@ jobs:
           g++ -O2 -Wall -Wextra -o /tmp/hmac_test tools/hmac_test.cpp && /tmp/hmac_test
           g++ -O2 -Wall -Wextra -o /tmp/node_dfu_test tools/node_dfu_test.cpp && /tmp/node_dfu_test
           g++ -O2 -Wall -Wextra -o /tmp/ota_check_test tools/ota_check_test.cpp && /tmp/ota_check_test
+          g++ -std=c++17 -O2 -Wall -Wextra -Itools/host -o /tmp/evr_test tools/evr_test.cpp && /tmp/evr_test
           cd tools
           python3 -c "s=open('../node/GroundwellNode/GroundwellNode.ino').read(); a=s.index('static uint8_t buildBTHome('); b=s.index('// ---- end BTHome packet'); open('node_build.inc','w').write(s[a:b])"
           g++ -std=c++17 -Wall -o /tmp/roundtrip bthome_roundtrip_test.cpp && /tmp/roundtrip

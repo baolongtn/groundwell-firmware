@@ -34,8 +34,16 @@ struct Preferences {
   uint8_t getUChar(const char *k, uint8_t d) { auto i = u8.find(k); return i == u8.end() ? d : i->second; }
   uint16_t getUShort(const char *k, uint16_t d) { auto i = u16.find(k); return i == u16.end() ? d : i->second; }
 };
-static std::vector<std::string> events;
-static void logEvent(const char *fmt, ...) { char b[200]; va_list ap; va_start(ap, fmt); vsnprintf(b, sizeof b, fmt, ap); va_end(ap); events.push_back(b); }
+static std::vector<std::string> events;              // "MODULE SEVERITY NAME: message", like the hub's Serial line
+enum { M_HUB, M_WIFI, M_CLOUD, M_BLE, M_NODE, M_UPDATE, M_SENS, M_OPS };
+enum { S_DIAG, S_ACT_LO, S_ACT_HI, S_CMD, S_WARN_LO, S_WARN_HI, S_FATAL };
+static const char *const SRC[] = {"HUB", "WIFI", "CLOUD", "BLE", "NODE", "UPDATE", "SENSORS", "OPERATOR"};
+static const char *const SEV[] = {"DIAGNOSTIC", "ACTIVITY_LO", "ACTIVITY_HI", "COMMAND", "WARNING_LO", "WARNING_HI", "FATAL"};
+static void evr(int src, int sev, const char *name, const char *fmt, ...) __attribute__((format(printf, 4, 5)));
+static void evr(int src, int sev, const char *name, const char *fmt, ...) {
+  char b[200]; va_list ap; va_start(ap, fmt); vsnprintf(b, sizeof b, fmt, ap); va_end(ap);
+  events.push_back(std::string(SRC[src]) + " " + SEV[sev] + " " + name + ": " + b);
+}
 static const char *FW_VERSION = "0.12.0";
 static const float SOIL_DRY_PS = 30.0f, SOIL_WET_PS = 75.0f;
 static const uint32_t NODE_INTERVAL_MS = 30000, CLIMATE_MS = 60000;
@@ -86,6 +94,7 @@ int main() {
   CHECK(nodes[b].nextCheckAt == 0);
   CHECK(nodes[b].lost == 0);                              // a restart isn't counted as lost readings
   CHECK(countEv("restarted") == 1);
+  CHECK(countEv("NODE WARNING_LO NODE_RESTARTED: Node") == 1);   // module, severity and name (v0.13.6)
 
   // 3. Dropped readings: ids 2, 3, then 7 (4, 5, 6 lost), also counted in the hour window.
   fakeMs += 30000; handlePacket(B, -60, 1, true, pkt(2, true, 0));
@@ -106,6 +115,7 @@ int main() {
   CHECK(countEv("link window") == 1);
   fakeMs += 1000; handlePacket(B, -61, 1, true, pkt(7, true, 0));
   CHECK(countEv("link window") == 1);                     // once per window, not every advert
+  CHECK(countEv("NODE ACTIVITY_LO NODE_LINK_WINDOW") == 1);
   // A broadcast-only test node (not connectable) never triggers it.
   fakeMs += 30000; handlePacket(C, -50, 0, false, pkt(1, true, 0));
   fakeMs += 9000;  handlePacket(C, -50, 0, false, pkt(1, true, 0));
@@ -134,6 +144,7 @@ int main() {
   long ha = 0; for (int k = 0; k < H_SLOTS; k++) ha += nodes[h].hAdv[k]; CHECK(ha == 0);   // no "copies heard" for a wired node
   CHECK(findSensor(h, 0, false) >= 0 && sensors[findSensor(h, 0, false)].fcal);
   CHECK(countEv("Sensors wired to this hub: first reading") == 1);
+  CHECK(countEv("SENSORS ACTIVITY_HI SENS_FIRST") == 1);
 
   // 7. The hour window: 12 rotations clear what node A did an hour ago.
   long hr = 0; for (int k = 0; k < H_SLOTS; k++) hr += nodes[a].hRx[k]; CHECK(hr == 300);

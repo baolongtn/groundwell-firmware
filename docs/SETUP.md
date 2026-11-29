@@ -10,7 +10,16 @@
   LTR390 / VEML7700 / GL5539 light, LTR390 UV                                                air + light history, once a minute
 ```
 
-**Versions:** node firmware v0.13.5 (XIAO and the Nano ESP32 test node), hub firmware v0.13.5 (the hub updates its nodes for you, section 6; diagnostics and health checks, section 5; sensors on the hub, section 4b), cloud v0.9 (one new column, added automatically on first use; no migration step). The node reads light from the GL5539 photoresistor by default; set `LIGHT_SENSOR` to `LIGHT_I2C` in the node sketch for I2C sensors (section 1b).
+**Versions:** node firmware v0.13.5 (XIAO and the Nano ESP32 test node), hub firmware v0.13.6 (the hub updates its nodes for you, section 6; diagnostics, event records and health checks, section 5; sensors on the hub, section 4b), cloud v0.9 (one new column, added automatically on first use; no migration step). The node reads light from the GL5539 photoresistor by default; set `LIGHT_SENSOR` to `LIGHT_I2C` in the node sketch for I2C sensors (section 1b).
+
+**New in v0.13.6 (hub): diagnostics you can follow during an update**
+- **Node updates as a live checklist.** The top of `/diag` shows the update the hub is running, one step at a time: connect, read its version, prove the link key, check its battery, start its bootloader, connect to it, erase, header, send (with %, KB/s and time left), check, activate, check that it started. Each step is confirmed with what the hub saw ("130480 bytes in 20-byte packets, 815 receipts matched") or marked failed with the reason. Steps still to come show as waiting. The node's next check confirms it runs the new version, and only then is the update done.
+- **Event records, after JPL's EVRs.** Each module (hub, Wi-Fi, cloud, Bluetooth, nodes, node updates, hub sensors, and you) reports what it does as a numbered record with a severity: FATAL, WARNING_HI, WARNING_LO, COMMAND, ACTIVITY_HI, ACTIVITY_LO or DIAGNOSTIC. Filter them by severity, module or text. Serial Monitor prints the same records as they happen.
+- **Records survive a crash.** They sit in memory that a restart leaves alone. After a watchdog reset or a crash, the records that led up to it are still there, marked with the boot they came from. A power cut clears them.
+- **A card per module** replaces the chain tiles: its state now, its warnings since the hub started, its last failure and its latest record. Click one to see only its records.
+- **Routine checks stay quiet.** A daily check that finds a node up to date leaves one record; its steps go to Serial Monitor only. A check you ask for with **Refresh** shows every step.
+- **A health record every 6 hours:** uptime, free memory, Wi-Fi, nodes online, uploads.
+- **Node firmware stays 0.13.5.** Only the hub changes. Update it from `/update` as usual.
 
 **New in v0.13.5 (node and hub): bursts, a hub crash, a log line**
 - **Node bursts really last 6 s now.** The Bluetooth library starts every advertising run with a 30 s fast phase and only then applies a shorter stop time, so every "6 s" burst lasted 30 s: 5 times the radio time in the battery budget, and the hub took each burst for a link window and connected to the node every 10 minutes (about 150 connections a day instead of one). Node 0.13.5 sets the fast phase to the burst length.
@@ -373,11 +382,39 @@ The hub can be a pot too. Wire a capacitive probe (and, if you like, a DHT11 and
 
 ### Diagnostics: `http://plants.local/diag`
 
-Admin view > **Diagnostics** (same password as `/update` once one is set). It refreshes every 2 seconds.
+Admin view > **Diagnostics** (same password as `/update` once one is set). It refreshes every 2 seconds. From the top: what the hub is doing now, node updates and checks, health, event records, nodes, probes, then the detail cards.
 
-**Health (v0.12), at the top.** The page checks every link from the nodes to the cloud against what the firmware expects, and says what to do:
+**Node updates and checks (v0.13.6).** While the hub updates or links a node, a live checklist:
+
+- ✓ confirmed, with what the hub saw and how long it took
+- ● running (while the firmware goes over: a bar with %, bytes, KB/s and time left)
+- ✗ failed, with the reason
+- ! done another way: a warning, and the update went on
+- ○ still to come
+
+| Step | What the hub confirms |
+|---|---|
+| Connect during its broadcast | connected, and the node's signal |
+| Read its version and state | version, linked or not, in its link window or not, battery |
+| Write this hub's link key (in its link window only) | the node accepted it |
+| Prove the link key | the node's proof checks out |
+| Check its battery | 2.7 V or more, or the update waits |
+| Ask it to start its bootloader | accepted, or the expected drop as it restarts |
+| Connect to its bootloader | which try and address, and the MTU |
+| Restart its bootloader (only if an earlier try left it mid-update) | restarted and reconnected |
+| Send the size; it erases flash | size accepted, flash erased |
+| Send the update header | accepted |
+| Send the firmware | every receipt matched the bytes sent |
+| Bootloader checks the image | checksum OK |
+| Activate the new firmware | sent |
+| Check that the new firmware started | its firmware answered; no answer yet (normal); or its bootloader stayed in update mode and was restarted |
+| Confirm it runs 0.13.x | at the node's next check, about a minute later |
+
+If the node reports the old version at that last step, the update is marked failed and a WARNING_HI record says so. Below the checklist: the last update, link or recovery (open while it's recent, failed or waiting to confirm), and the last routine check.
+
+**Health (v0.12), next.** The page checks every link from the nodes to the cloud against what the firmware expects, and says what to do:
 - **Verdict:** Healthy, Needs attention (nothing broken yet) or Problem (something isn't working), with a count.
-- **The chain:** a tile for each link, in order: **Nodes** (online, and the share of expected readings that came in over the last hour), **Bluetooth** (scan running, adverts per minute), **Hub sensors** (if on), **Hub** (firmware, free memory), **Wi-Fi** (signal), **Cloud** (last upload that worked). Green is fine, amber needs attention, red is a problem.
+- **Modules (v0.13.6):** a card for each, in the order of the chain: **Nodes** (online, and the share of expected readings that came in over the last hour), **Bluetooth** (scan running, adverts per minute), **Hub sensors** (if on), **Hub** (firmware, free memory), **Wi-Fi** (signal), **Cloud** (last upload that worked), then **Node updates** and **You** (your commands). Each also shows its warnings since the hub started, a failure in the last 15 minutes, and its latest record. Green is fine, amber needs attention (a failure in the last 15 minutes keeps it amber even if it recovered), red is a problem, blue is running. Click a card to see only its records.
 - **Findings:** each one with where it is, what's wrong and what to do, worst first. A grey dot is a note (a broadcast-only test node, a reconnect).
 
 What it checks, per node, over the last hour (so a problem from this morning doesn't linger all day):
@@ -404,8 +441,22 @@ And for the rest of the chain: the hub's own probe reading 0 or full scale, I2C 
 - **Sensors wired to this hub** (v0.12): what's fitted and found, failed air reads, the probe's raw count, its factory calibration, and the last reading.
 - **Nodes:** one row each: full address, its health and the worst finding, online or offline, last heard, last new reading and newest reading in the cloud, readings received against expected and dropped over the last hour, copies heard of each reading, timing (middle gap, expected, range, last), average signal, battery, firmware against the expected version, and update status with the next check. **Details** lists every health check for that node, then what the node reports about itself (node 0.11+): uptime, why it last restarted, readings sent, air read failures, sensors, calibration, link, update window, radio power, connections and failed link-key attempts. **Refresh** asks the hub to check that node at its next burst.
 - **Probes:** raw value, moisture, calibration and when each was last stored.
-- **Event log:** the last 60 events, newest first: nodes first heard, restarted, offline and back, every node check and update step, Wi-Fi up and down, cloud failures and recoveries, hub updates and trial results.
-- **Download snapshot** saves the whole page, the health findings included, as one `.json` file. Send that when something needs debugging.
+- **Event records (v0.13.6):** newest first, numbered. Each has a time, the module, a severity, an event name and what happened. Pick what to show (everything; activity, commands and warnings, the default; milestones, commands and warnings; or warnings only), one module, or a word to search for. Records from before a restart are grey, under a "Hub restarted here" line. The hub keeps the last 100; the page keeps up to 600 while it stays open.
+- **Download snapshot** saves the whole page, the findings and every record the page holds, as one `.json` file. Send that when something needs debugging.
+
+**Severities**, from the top (F Prime's set, as used at JPL):
+
+| Severity | Means | Examples |
+|---|---|---|
+| FATAL | The hub restarted itself to recover | a node job stuck for 8 minutes, Wi-Fi down for 30 minutes |
+| WARNING_HI | Something failed | an update step, Wi-Fi down, a node offline, a crash on record, a failed hub update |
+| WARNING_LO | Worth a look; the hub carries on | a node restarted, a cloud upload failed, a battery too low to update, a refused link-key proof, 5 missed checks in a row |
+| COMMAND | Something you did | **Refresh** on a node, settings saved, a hub update started, calibration from the cloud |
+| ACTIVITY_HI | A milestone, or a step confirmed | Wi-Fi up, a node online, an update step confirmed, an update confirmed |
+| ACTIVITY_LO | Routine progress | a step starting, 25, 50 and 75% sent, a routine check's result, the 6-hour health record |
+| DIAGNOSTIC | Detail for debugging | a crash dump from another build |
+
+Serial Monitor prints every record the same way, plus the steps of routine checks: `EVR 000123 UPDATE   ACTIVITY_HI STEP_OK: Node CC:1F:C1, step 9, Send the firmware: 130480 bytes in 20-byte packets, 815 receipts matched (210.4 s)`. The number is 0 for a line that isn't kept.
 
 
 - **User and Admin tabs** (hub page, top left; remembered per browser):
@@ -518,7 +569,7 @@ The hub carries the node firmware inside its own. Update the hub and it brings e
 - **What happens:** about a minute after the hub starts, it checks each node during one of its bursts (one a minute). A node on older firmware gets the new one: it hands over to its bootloader, the hub sends the file (1 to 2 minutes), and the node restarts with its calibration intact. After that the hub checks each node once a day.
 - **Linking:** a node only accepts updates from the hub it's linked to. A node links to the hub that reaches it in the **10 minutes after its power-up or a reset**; the hub does this on its own. A node linked to another hub, or never linked, shows "press its reset button": press it once and the hub links it within a minute.
 - **Battery:** the hub only updates a node whose battery reads 2.7 V or more; otherwise the update waits.
-- **Where to watch:** `http://plants.local/update` has a **Nodes** table (firmware and status for each). The Admin view of the dashboard shows the same on each card. Serial Monitor on the hub prints every step as `Node EE:FF: ...`.
+- **Where to watch:** `http://plants.local/diag` shows the update as a checklist, each step confirmed as it goes (section 5). `http://plants.local/update` has a **Nodes** table (firmware and status for each), and the Admin view of the dashboard shows the same on each card. Serial Monitor on the hub prints every step as an `EVR` line.
 - **If an update fails,** the node goes back to its old firmware and the hub tries again later (10 minutes, then longer gaps), with the smaller packet size older bootloaders need. If a node doesn't come back at all, the hub looks for its bootloader and finishes the job. After 4 failures it says "flash it over USB".
 - **Nodes on v0.9.1** only accept connections in their 10-minute window. After the hub is on v0.10, press each one's reset button once; the hub updates it, then links it.
 - **Building the hub yourself:** the GitHub build bundles the node firmware automatically. In Arduino IDE, export the node first (Sketch > Export Compiled Binary), then run `python tools/make_node_fw_h.py node/GroundwellNode/build/<board folder>/GroundwellNode.ino.zip` before compiling the hub. Without that file the hub still checks and links nodes, but doesn't update them.
@@ -529,6 +580,7 @@ Still works, for a node the hub can't reach: press its reset button once, then i
 
 ## Verified before release
 
+- **v0.13.6 hub diagnostics:** `tools/evr_test.cpp` runs the hub's `evr.h`: records are numbered and counted per module and severity; they survive a watchdog reset and a software restart, with the numbering carried on, but not a power cut or a damaged ring; the ring keeps the newest 100; a routine check keeps only its result and a missed broadcast stays quiet; an update's steps are dispatched and confirmed in order, with progress records at 25, 50 and 75%; the next check confirms the new version, another node's check doesn't, and an old version marks the update failed; a failed update waits for no confirmation; long text is cut to fit. `tools/node_dfu_test.cpp` checks that a transfer reports its 5 steps, each confirmed with what was seen, that a failed transfer stops at "Send the firmware" unconfirmed, and that a bootloader restart shows as its own step. The diagnostics page script parses and was run in Node with a stand-in page against a live update (step 9 of 13, 47%, time left, waiting steps), a finished one waiting to confirm, and records across a restart (the "Hub restarted here" line, the warnings filter). Not yet run on hardware.
 - **v0.13 node and hub:** the host tests (with new hub packet cases for old packets, a restart, the 255 wrap and a restart with missed readings) and the shared-code check pass, the diagnostics page script parses, and the GitHub build compiles the XIAO node, both Nano ESP32 test-node packages and the hub (with the node firmware inside) against the real board packages. Not yet run on hardware: the QSPI flash command, the DHT11 on D3 and the battery figures above need a bench check ("Running on a battery").
 - **v0.12 hub, compiled against the real ESP32 core** (esp32 3.3.13, board XIAO_ESP32C6, the two-slot size limit): no new warnings (the 6 it prints were in v0.11.1 too). 1,792,555 bytes without the node firmware; with a 160 KB stand-in node firmware bundled, 1,956,469 of 1,966,080 bytes, so a node firmware up to about 169 KB fits. The rollback test build fits too. With a 185 KB stand-in, the GitHub build's fallback leaves the I2C sensors out and lands at about 1,951,000 bytes.
 - **v0.12 node, compiled against the real ESP32 core** as the Nano ESP32 test node, in both light modes, with no warnings. The XIAO nRF52840 build needs the Seeed core, which couldn't be downloaded here: the GitHub build compiles it on every push.

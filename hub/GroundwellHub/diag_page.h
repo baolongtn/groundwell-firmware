@@ -1,6 +1,9 @@
 // GROUNDWELL hub diagnostics page (v0.12; v0.12.1 adds the crash on record): http://plants.local/diag, data from /api/diag every 2 s.
 // v0.12: a health check of the whole chain (nodes -> Bluetooth -> hub -> Wi-Fi -> cloud) worked out in the page
 // from the raw numbers in /api/diag and what the firmware expects ("expect"), plus the hub's own sensors.
+// v0.13.6: the operation panel (a node update as a live checklist), a status board per module, and event records
+// (evr.h) with severity, module and text filters. The page asks only for records it hasn't got (?since=) and keeps
+// up to 600, so leaving it open keeps a longer history than the hub's 100.
 #pragma once
 static const char DIAG_PAGE[] PROGMEM = R"rawliteral(<!doctype html><html><head><meta charset=utf-8>
 <meta name=viewport content="width=device-width,initial-scale=1"><title>groundwell hub · diagnostics</title>
@@ -29,23 +32,59 @@ th{font-weight:600;color:#8a7461;font-size:.8rem}
 button{padding:.35rem .7rem;background:#6f8f5e;color:#fff;border:0;border-radius:3px;font-size:.85rem;cursor:pointer}
 button.ghost{background:#fff;color:#6f8f5e;border:1px solid #6f8f5e}
 #err{color:#c9573b}
-.log td:first-child{white-space:nowrap;color:#8a7461}
 .verdict{background:#fff;border:1px solid #e6d6c4;border-left:6px solid #6f8f5e;border-radius:3px;padding:.7rem .9rem;font-size:1.1rem}
 .verdict.v1{border-left-color:#d9a23b}.verdict.v2{border-left-color:#c9573b}
-.chain{display:flex;flex-wrap:wrap;align-items:stretch;gap:.3rem;margin:.6rem 0}
-.link{flex:1 1 8.5rem;background:#fff;border:1px solid #e6d6c4;border-top:4px solid #6f8f5e;border-radius:3px;padding:.4rem .55rem}
-.link.v1{border-top-color:#d9a23b}.link.v2{border-top-color:#c9573b}.link b{display:block;font-size:.85rem}
-.arrow{align-self:center;color:#c8b8a6}
 .fx td:nth-child(2){white-space:nowrap;color:#8a7461}
+.op{background:#fff;border:1px solid #e6d6c4;border-left:6px solid #4e7a9a;border-radius:3px;padding:.6rem .8rem;margin:.4rem 0}
+.op.ok{border-left-color:#6f8f5e}.op.bad{border-left-color:#c9573b}.op.idle{border-left-color:#c8b8a6}
+.op h3{margin:0 0 .2rem;font-size:1rem}.op summary{cursor:pointer}
+.steps{list-style:none;margin:.4rem 0 0;padding:0}
+.steps li{display:grid;grid-template-columns:1.4rem 1fr auto;gap:.5rem;padding:.3rem .2rem;border-top:1px solid #f1e6da}
+.steps .i{font-weight:700;text-align:center}.steps .d{font-size:.82rem;color:#8a7461}.steps .t{font-size:.8rem;color:#8a7461;white-space:nowrap}
+.s0{color:#a8937f}.s0 .i{color:#c8b8a6}.s1{background:#eef4f8}.s1 .i{color:#4e7a9a}.s2 .i{color:#6f8f5e}.s3{background:#fbeeea}.s3 .i{color:#c9573b}.s4 .i{color:#d9a23b}
+.bar{height:.6rem;background:#f1e6da;border-radius:3px;overflow:hidden;margin:.3rem 0}.bar i{display:block;height:100%;background:#4e7a9a}
+.mods{display:grid;grid-template-columns:repeat(auto-fit,minmax(13.5rem,1fr));gap:.5rem;margin:.6rem 0}
+.mod{background:#fff;border:1px solid #e6d6c4;border-top:4px solid #6f8f5e;border-radius:3px;padding:.4rem .55rem;cursor:pointer}
+.mod.v1{border-top-color:#d9a23b}.mod.v2{border-top-color:#c9573b}.mod.vn{border-top-color:#c8b8a6}.mod.vb{border-top-color:#4e7a9a}.mod.sel{outline:2px solid #4e7a9a}
+.mod b{font-size:.82rem;letter-spacing:.05em}.mod .x{font-size:.78rem;color:#8a7461;margin-top:.15rem;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.sev{display:inline-block;padding:0 .35rem;border-radius:3px;font-size:.7rem;font-weight:600;white-space:nowrap}
+.FATAL{background:#c9573b;color:#fff}.WARNING_HI{background:#f6d9d1;color:#9c3a22}.WARNING_LO{background:#f7e8c8;color:#7d5810}
+.COMMAND{background:#dde8f0;color:#355a74}.ACTIVITY_HI{background:#e3ecdc;color:#4d6a3f}.ACTIVITY_LO{background:#f1ede6;color:#7a6a5a}.DIAGNOSTIC{background:#f6f3ef;color:#a8937f}
+.evr td{font-size:.84rem}.evr td:nth-child(-n+3){white-space:nowrap;color:#8a7461}.evr .pb td{color:#9a8775;background:#faf6f1}
+.evr .sep td{background:#efe6da;font-weight:600;font-size:.8rem}.evr .hi td{background:#fdf1ee}
+.tools{display:flex;flex-wrap:wrap;gap:.6rem;align-items:center;margin:.3rem 0}
+select,input{font:inherit;padding:.2rem .3rem;border:1px solid #e6d6c4;border-radius:3px;background:#fff;color:#5a4636}
+.legend td{font-size:.8rem;border:0;padding:.1rem .4rem}
 </style></head><body><main>
 <div class=top><h1>groundwell hub · diagnostics</h1>
 <span class=small><a href="/">Dashboard</a> · <a href="/update">Update</a> · <a href="/setup">Settings</a> · <button class=ghost onclick="snapshot()">Download snapshot</button></span></div>
 <div class=now>Now: <b id=now>loading…</b> <span id=err class=small></span></div>
+<h2>Node updates and checks</h2>
+<div id=op></div>
 <h2>Health</h2>
 <div id=verdict class=verdict>Checking…</div>
-<div id=chain class=chain></div>
+<div id=mods class=mods></div>
 <div class=wide><table id=findings class=fx></table></div>
-<p class=small>Timing, dropped packets and copies heard cover the last hour (<span id=win></span> so far). A node is expected to send every <span id=eivl></span> s; this hub carries node firmware <b id=efw></b>.</p>
+<p class=small>Each module shows its state now, its warnings since the hub started and its latest record; click one to see only its records. Timing, dropped packets and copies heard cover the last hour (<span id=win></span> so far). A node is expected to send every <span id=eivl></span> s; this hub carries node firmware <b id=efw></b>.</p>
+<h2>Event records <span id=evsub class=small></span></h2>
+<div class=tools><label>Show <select id=fsev onchange=draw()><option value=0>everything</option><option value=1 selected>activity, commands and warnings</option><option value=2>milestones, commands and warnings</option><option value=4>warnings only</option></select></label>
+<label>Module <select id=fmod onchange="pick(this.value)"></select></label>
+<input id=fq placeholder="search the records" oninput=draw() size=18> <span id=fcount class=small></span></div>
+<details class=small><summary>What the severities mean</summary><table class=legend>
+<tr><td><span class="sev FATAL">FATAL</span></td><td>The hub restarted itself to get out of trouble. The records before it are kept.</td></tr>
+<tr><td><span class="sev WARNING_HI">WARNING_HI</span></td><td>Something failed. It says what, and whether the hub retries by itself.</td></tr>
+<tr><td><span class="sev WARNING_LO">WARNING_LO</span></td><td>Worth a look. The hub carries on.</td></tr>
+<tr><td><span class="sev COMMAND">COMMAND</span></td><td>Something you did: a button here, saved settings, a firmware upload.</td></tr>
+<tr><td><span class="sev ACTIVITY_HI">ACTIVITY_HI</span></td><td>A milestone, or a step of an update confirmed.</td></tr>
+<tr><td><span class="sev ACTIVITY_LO">ACTIVITY_LO</span></td><td>Routine progress: a step starting, a routine check's result.</td></tr>
+<tr><td><span class="sev DIAGNOSTIC">DIAGNOSTIC</span></td><td>Detail for debugging.</td></tr></table>
+Serial Monitor shows the same records as they happen, plus the steps of routine checks.</details>
+<div class=wide><table id=evr class=evr></table></div>
+<h2>Nodes <span id=ncount class=small></span></h2>
+<div class=wide><table id=nodes></table></div>
+<h2>Probes</h2>
+<div class=wide><table id=probes></table></div>
+<h2>Details</h2>
 <div class=grid>
 <div class=card><h3>Hub</h3><div id=hub></div></div>
 <div class=card><h3>Sensors wired to this hub</h3><div id=sens></div></div>
@@ -53,17 +92,16 @@ button.ghost{background:#fff;color:#6f8f5e;border:1px solid #6f8f5e}
 <div class=card><h3>Bluetooth</h3><div id=ble></div></div>
 <div class=card><h3>Cloud</h3><div id=cloud></div></div>
 </div>
-<h2>Nodes <span id=ncount class=small></span></h2>
-<div class=wide><table id=nodes></table></div>
-<h2>Probes</h2>
-<div class=wide><table id=probes></table></div>
-<h2>Event log <span class=small>(newest first, last 60)</span></h2>
-<div class=wide><table id=log class=log></table></div>
-<p class=small>Updates every 2 s. "Download snapshot" saves everything on this page, the health findings included, as one file for debugging.</p>
+<p class=small>Updates every 2 s. "Download snapshot" saves everything on this page, the findings and every record it holds, as one file for debugging.</p>
 </main><script>
 const $=id=>document.getElementById(id);
 const esc=x=>String(x==null?'':x).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
-let last=null,health=null,samples=[],open={},paused=0;
+let last=null,health=null,samples=[],open={},paused=0,evrs=[],evSeq=0,evBoot=0,fmod='';
+const SEV=['DIAGNOSTIC','ACTIVITY_LO','ACTIVITY_HI','COMMAND','WARNING_LO','WARNING_HI','FATAL'];
+const MODS=[['NODE','Nodes'],['BLE','Bluetooth'],['SENSORS','Hub sensors'],['HUB','Hub'],['WIFI','Wi-Fi'],['CLOUD','Cloud'],['UPDATE','Node updates'],['OPERATOR','You']];
+// The steps the hub runs (evr.h, GroundwellHub.ino nodeCheck/nodeTransfer, node_dfu.h): the ones still to come show as waiting.
+const P0=['Connect during its broadcast','Read its version and state'],P1=['Connect to its bootloader','Send the size; it erases flash','Send the update header','Send the firmware','Bootloader checks the image','Activate the new firmware','Check that the new firmware started'];
+const PLAN={Update:P0.concat(['Prove the link key','Check its battery','Ask it to start its bootloader'],P1),Link:P0.concat(['Write this hub\'s link key','Prove the link key']),Recover:P1};
 function ago(s){if(s==null||s<0)return'never';if(s<90)return s+' s ago';if(s<5400)return Math.round(s/60)+' min ago';if(s<172800)return(s/3600).toFixed(1)+' h ago';return Math.round(s/86400)+' d ago'}
 function dur(s){if(s==null||s<0)return'?';const d=Math.floor(s/86400),h=Math.floor(s%86400/3600),m=Math.floor(s%3600/60);return(d?d+' d ':'')+(d||h?h+' h ':'')+m+' min'}
 function mins(s){return s<90?Math.round(s)+' s':Math.round(s/60)+' min'}
@@ -72,7 +110,76 @@ function kb(b){return(b/1024).toFixed(0)+' KB'}
 function dot(ok,warn){return'<span class="dot'+(ok?(warn?' warn':''):' off')+'"></span>'}
 function ld(l){return'<span class="dot l'+(l<0?'n':l)+'"></span>'}
 function kv(rows){return'<table class=kv>'+rows.filter(r=>r).map(([k,v])=>'<tr><td>'+k+'</td><td>'+v+'</td></tr>').join('')+'</table>'}
-function when(e,d){if(e.epoch)return new Date(e.epoch*1000).toLocaleTimeString();return'up '+dur(d.uptimeS-e.ageS)}
+function hms(s){s=Math.round(s);return Math.floor(s/3600)+':'+String(Math.floor(s%3600/60)).padStart(2,'0')+':'+String(s%60).padStart(2,'0')}
+function evWhen(e){if(e.e){const t=new Date(e.e*1000);return(Date.now()-t>8e7?t.toLocaleDateString()+' ':'')+t.toLocaleTimeString()}return(e.b!=evBoot?'boot '+e.b+' ':'')+'+'+hms(e.ms/1000)}
+function evAge(e,d){return e.b==d.evrBoot?d.uptimeS-e.ms/1000:e.e&&d.epoch?d.epoch-e.e:-1}
+function secs(ms){return ms<1e4?(ms/1000).toFixed(1)+' s':ms<9e4?Math.round(ms/1000)+' s':Math.floor(ms/6e4)+' min '+Math.round(ms%6e4/1000)+' s'}
+function sevI(s){return SEV.indexOf(s)}
+// ---- node updates and checks: the operation the hub is running, the last update or link, the last routine check ----
+function stepsOf(o,live){
+ const st=o.steps.slice(),key=o.what.split(' ')[0],P=live&&PLAN[key];
+ if(P){let i=-1;for(let k=st.length-1;k>=0&&i<0;k--)i=P.lastIndexOf(st[k].n);if(i>=0||!st.length)P.slice(i+1).forEach(n=>st.push({n,st:0,d:'',ms:0}))}
+ if(live&&key=='Update')st.push({n:'Confirm it runs '+o.what.split(' to ')[1],st:0,d:'at its next broadcast',ms:0});
+ return st;
+}
+function opHtml(o,live,d){
+ const st=stepsOf(o,live),done=st.filter(x=>x.st>=2).length,run=st.find(x=>x.st==1),fail=st.find(x=>x.st==3);
+ const I=['○','●','✓','✗','!'],cls=live?'':o.ok?(st.some(x=>x.st==0)?'':' ok'):' bad';
+ let h='<div class="op'+cls+'"><h3>'+esc(o.what)+', node '+esc(o.node.slice(-8))+'</h3><div class=small>';
+ if(live)h+='Running for '+secs(o.startS*1000)+(run?' · step '+(st.indexOf(run)+1)+' of '+st.length+': '+esc(run.n):'')+' · '+done+' confirmed';
+ else h+=(o.ok?'':'<b style="color:#c9573b">Failed</b> · ')+'Ended '+ago(o.endS)+' after '+secs((o.startS-o.endS)*1000)+': '+esc(o.result);
+ h+='</div><ol class=steps>';
+ st.forEach(x=>{
+  let extra='';
+  if(x.st==1&&x.n=='Send the firmware'&&o.total){const p=o.bytes/o.total,r=o.xferMs?o.bytes/o.xferMs:0,left=r?(o.total-o.bytes)/r:0;
+   extra='<div class=bar><i style="width:'+(100*p).toFixed(1)+'%"></i></div><div class=d>'+Math.floor(100*p)+'% · '+kb(o.bytes)+' of '+kb(o.total)+(r?' · '+(r/1.024).toFixed(2)+' KB/s · about '+secs(left)+' left':'')+'</div>'}
+  h+='<li class=s'+x.st+'><span class=i>'+I[x.st]+'</span><div>'+esc(x.n)+(x.d?'<div class=d>'+esc(x.d)+'</div>':x.st==1&&!extra?'<div class=d>working on it…</div>':'')+extra+'</div><span class=t>'+(x.st&&x.ms?secs(x.ms):'')+'</span></li>'});
+ return h+'</ol>'+(fail&&!live?'<div class=small>The record of each step is in the event records below (module UPDATE).</div>':'')+'</div>';
+}
+function opPanel(d){
+ const o=d.op,u=d.opUpd,c=d.opChk;let h='';
+ if(o&&o.active&&o.loud)h+=opHtml(o,true,d);
+ else if(o&&o.active)h+='<div class="op idle"><b>Checking node '+esc(o.node.slice(-8))+'</b> <span class=small>(a routine check: its steps go to Serial Monitor)</span></div>';
+ if(u&&!(o&&o.active&&o.loud&&o.startS<=u.startS)){
+  const wait=u.steps.length&&u.steps[u.steps.length-1].st==0,fresh=u.endS<3600||!u.ok||wait;
+  h+='<details'+(fresh?' open':'')+'><summary class=small>Last update, link or recovery: '+esc(u.what)+', node '+esc(u.node.slice(-8))+', '+(wait?'waiting to confirm':u.ok?'done':'failed')+' '+ago(u.endS)+'</summary>'+opHtml(u,false,d)+'</details>';
+ }
+ if(c&&!c.active)h+='<details><summary class=small>Last routine check: node '+esc(c.node.slice(-8))+', '+ago(c.endS)+': '+esc(c.result)+'</summary>'+opHtml(c,false,d)+'</details>';
+ return h||'<div class="op idle small">No node check, link or update since the hub started. Each node is checked when it is first heard and then once a day. When this hub carries newer node firmware, the update starts by itself and shows here step by step.</div>';
+}
+// ---- event records ----
+function takeEvr(d){
+ if(d.evrSeq<evSeq||d.evrBoot<evBoot)evrs=[];                      // power cut: the hub's records start over
+ const have=new Set(evrs.map(e=>e.q));
+ evrs=d.evr.filter(e=>!have.has(e.q)).concat(evrs).sort((a,b)=>b.q-a.q).slice(0,600);
+ evSeq=d.evrSeq;evBoot=d.evrBoot;
+}
+function pick(m){fmod=fmod==m?'':m;$('fmod').value=fmod;if(last)render(last)}
+function draw(){
+ const d=last;if(!d)return;
+ const min=+$('fsev').value,q=$('fq').value.toLowerCase();
+ const rows=evrs.filter(e=>sevI(e.s)>=min&&(!fmod||e.m==fmod)&&(!q||(e.m+' '+e.s+' '+e.n+' '+e.t).toLowerCase().includes(q)));
+ let t='<tr><th>#</th><th>Time</th><th>Module</th><th>Severity</th><th>Event</th><th>What happened</th></tr>',b=d.evrBoot;
+ rows.slice(0,300).forEach(e=>{
+  if(e.b!=b){b=e.b;t+='<tr class=sep><td colspan=6>Hub restarted here. Below: boot '+b+', before the restart</td></tr>'}
+  t+='<tr class="'+(e.b!=d.evrBoot?'pb':sevI(e.s)>=5?'hi':'')+'"><td>'+e.q+'</td><td>'+evWhen(e)+'</td><td>'+e.m+'</td><td><span class="sev '+e.s+'">'+e.s+'</span></td><td class=mono>'+esc(e.n)+'</td><td>'+esc(e.t)+'</td></tr>'});
+ if(!rows.length)t+='<tr><td colspan=6>'+(evrs.length?'No records match.':'Nothing yet.')+'</td></tr>';
+ $('evr').innerHTML=t;
+ $('fcount').textContent='showing '+Math.min(rows.length,300)+' of '+evrs.length;
+}
+function board(d,H){
+ const cnt=d.evrCount||{},T={};H.tiles.forEach(x=>T[x[0]]=x);
+ const o=d.op,u=d.opUpd;
+ T.UPDATE=o&&o.active&&o.loud?['UPDATE',-2,'running: '+o.what]:u?['UPDATE',u.ok?0:1,u.what+': '+(u.ok?u.steps.some(x=>x.st==0)?'confirming':'done':'failed')+' '+ago(u.endS)]:['UPDATE',-1,'nothing run yet'];
+ const cmd=evrs.find(e=>e.s=='COMMAND');T.OPERATOR=['OPERATOR',-1,cmd?esc(cmd.t):'no commands since start'];
+ return MODS.filter(([k])=>T[k]).map(([k,name])=>{
+  const c=cnt[k]||[],w=(c[4]||0)+(c[5]||0)+(c[6]||0),lr=evrs.find(e=>e.m==k),lw=evrs.find(e=>e.m==k&&sevI(e.s)>=5&&e.b==d.evrBoot);
+  let l=T[k][1];if(lw&&evAge(lw,d)<900&&l>=0&&l<1)l=1;                // a failure in the last 15 min: worth a look even if it recovered
+  return'<div class="mod v'+(l==-2?'b':l<0?'n':l)+(fmod==k?' sel':'')+'" onclick="pick(\''+k+'\')"><b>'+ld(l<0?-1:l)+name.toUpperCase()+'</b><div class=x>'+esc(T[k][2])+'</div>'+
+   '<div class=x>'+(w?w+' warning'+(w>1?'s':'')+' since start'+(c[6]?', '+c[6]+' fatal':''):'no warnings since start')+'</div>'+
+   (lw?'<div class=x title="'+esc(lw.t)+'">last failure '+ago(evAge(lw,d))+': '+esc(lw.t)+'</div>':'')+
+   (lr&&lr!=lw?'<div class=x title="'+esc(lr.t)+'">'+evWhen(lr)+' '+esc(lr.t)+'</div>':'')+'</div>'}).join('');
+}
 function rateN(key){if(samples.length<2)return null;const a=samples[0],b=samples[samples.length-1],dt=(b.t-a.t)/60;return dt>0?Math.round((b[key]-a[key])/dt):null}
 function rate(key){const r=rateN(key);return r==null?'…':r+'/min'}
 function pd(s){const o={};(s||'').split(';').forEach(p=>{const i=p.indexOf('=');if(i>0)o[p.slice(0,i)]=p.slice(i+1)});return o}
@@ -121,7 +228,7 @@ function nodeHealth(n,d){
   else if(!n.fw||n.fw=='?'){if(d.uptimeS>900)add(1,'Firmware not checked yet','Press Refresh in its details, or its reset button.')}
   else if(E.bundled){const c=vcmp(n.fw,E.nodeFw);if(c<0)add(1,'Firmware '+n.fw+', expected '+E.nodeFw+(n.upd?' (updating now)':''),n.upd?'Leave it in range until it finishes.':'The hub updates it at its next check; see its Updates column.');else if(c>0)add(1,'Firmware '+n.fw+' is newer than the '+E.nodeFw+' this hub carries','Update the hub so the two match.')}
   if(five)add(1,'Sends every 5 s: firmware before 0.9, or in FAST mode','Update it; 0.9 and later send every 30 s, 0.13 and later every 60 s, and last far longer on a battery.');
-  const st=n.st||'';if(/fail|stuck|press its reset|refused|no update service/.test(st))add(/stuck|update failed/.test(st)?2:1,'Update status: '+st,/press its reset/.test(st)?'Press the node\'s reset button once; the hub links it within a minute.':'See the event log.');
+  const st=n.st||'';if(/fail|stuck|press its reset|refused|no update service/.test(st))add(/stuck|update failed/.test(st)?2:1,'Update status: '+st,/press its reset/.test(st)?'Press the node\'s reset button once; the hub links it within a minute.':'See its last update at the top and the UPDATE records.');
   if(n.restarts)add(n.restarts>3?1:-1,'Restarted '+n.restarts+' time'+(n.restarts>1?'s':'')+' since the hub started','Repeated restarts usually mean a sagging coin cell or a loose battery.');
  }
  if(n.diag){
@@ -189,24 +296,30 @@ function evaluate(d){
  }
  const worst=k=>out.filter(x=>x.who==k||(k=='Nodes'&&/^Node /.test(x.who))).reduce((m,x)=>Math.max(m,x.l),0);
  const on=radio.filter(n=>n.online).length,rx=radio.reduce((a,n)=>a+nh[n.i].got,0),ex=radio.reduce((a,n)=>a+Math.max(nh[n.i].expN,0),0);
- tiles.push(['Nodes',radio.length?worst('Nodes'):(s.on?-1:1),radio.length?on+' of '+radio.length+' online'+(ex>=4?', '+Math.min(100,Math.round(100*rx/ex))+'% of readings in':''):'none heard']);
- tiles.push(['Bluetooth',worst('Bluetooth'),(b.scanning?'listening':b.job?'paused for a node':'paused')+(all!=null?', '+all+' adverts/min':'')]);
- if(s.on)tiles.push(['Hub sensors',worst('Hub sensors'),wired?'reading '+ago(s.lastS):'no reading yet']);
- tiles.push(['Hub',worst('Hub'),h.fw+', '+kb(h.heap)+' free']);
- tiles.push(['Wi-Fi',worst('Wi-Fi'),w.up?w.rssi+' dBm':'down']);
- tiles.push(['Cloud',worst('Cloud'),!c.on?'off':c.okS>=0?'upload OK '+ago(c.okS):'no upload yet']);
+ tiles.push(['NODE',radio.length?worst('Nodes'):(s.on?-1:1),radio.length?on+' of '+radio.length+' online'+(ex>=4?', '+Math.min(100,Math.round(100*rx/ex))+'% of readings in':''):'none heard']);
+ tiles.push(['BLE',worst('Bluetooth'),(b.scanning?'listening':b.job?'paused for a node':'paused')+(all!=null?', '+all+' adverts/min':'')]);
+ if(s.on)tiles.push(['SENSORS',worst('Hub sensors'),wired?'reading '+ago(s.lastS):'no reading yet']);
+ tiles.push(['HUB',worst('Hub'),h.fw+', '+kb(h.heap)+' free']);
+ tiles.push(['WIFI',worst('Wi-Fi'),w.up?w.rssi+' dBm':'down']);
+ tiles.push(['CLOUD',worst('Cloud'),!c.on?'off':c.okS>=0?'upload OK '+ago(c.okS):'no upload yet']);
  out.sort((a,b)=>b.l-a.l);
  const l=out.reduce((m,x)=>Math.max(m,x.l),0),n1=out.filter(x=>x.l==1).length,n2=out.filter(x=>x.l==2).length;
  return{l,out,nh,tiles,text:l==0?'Healthy: every link from the nodes to the cloud is working as expected.':l==1?'Needs attention: '+n1+' thing'+(n1>1?'s':'')+' below, nothing broken.':'Problem: '+n2+' thing'+(n2>1?'s':'')+' not working'+(n1?', and '+n1+' to keep an eye on':'')+'.'};
 }
 function render(d){
  last=d;
+ if(d.evr)takeEvr(d);
  samples.push({t:d.uptimeS,all:d.ble.all,gw:d.ble.gw,fresh:d.ble.fresh});
  while(samples.length>2&&samples[samples.length-1].t-samples[0].t>60)samples.shift();
  $('now').textContent=d.now;
  const H=health=evaluate(d),E=d.expect;
  $('verdict').className='verdict v'+H.l;$('verdict').textContent=H.text;
- $('chain').innerHTML=H.tiles.map(([k,l,t],i)=>(i?'<span class=arrow>›</span>':'')+'<div class="link v'+Math.max(l,0)+'"><b>'+ld(l)+k+'</b><span class=small>'+esc(t)+'</span></div>').join('');
+ $('op').innerHTML=opPanel(d);
+ $('mods').innerHTML=board(d,H);
+ if(!$('fmod').options.length)$('fmod').innerHTML='<option value="">all</option>'+MODS.map(([k,n])=>'<option value='+k+'>'+n+'</option>').join('');
+ const C=d.evrCount||{},sum=i=>Object.values(C).reduce((a,c)=>a+(c[i]||0),0);
+ $('evsub').textContent='(newest first; '+sum(5)+' failures and '+sum(4)+' warnings since the hub started, boot '+d.evrBoot+(d.evrKept?', '+d.evrKept+' records kept from before it':'')+')';
+ draw();
  const fs=H.out.filter(x=>x.l!=0);
  $('findings').innerHTML=fs.length?'<tr><th></th><th>Where</th><th>What</th><th>What to do</th></tr>'+fs.map(x=>'<tr><td>'+ld(x.l)+'</td><td>'+esc(x.who)+'</td><td>'+esc(x.what)+'</td><td class=small>'+esc(x.todo)+'</td></tr>').join(''):'<tr><td>Nothing to report.</td></tr>';
  $('win').textContent=mins(E.hourS);$('eivl').textContent=E.nodeIvlS;$('efw').textContent=E.bundled?E.nodeFw:'none';
@@ -258,11 +371,10 @@ function render(d){
  if(!d.probes.length)p+='<tr><td colspan=7>No probes yet.</td></tr>';
  d.probes.forEach(q=>{const s=q.fcal?100:1;p+='<tr><td>'+esc(q.name)+'</td><td class=mono>'+esc(q.node.slice(-8))+'</td><td>'+esc(q.kind)+'</td><td>'+q.raw+(q.fcal?' (probe %, x100)':'')+'</td><td>'+q.pct+'%</td><td>'+(q.dry/s)+' / '+(q.wet/s)+'</td><td>'+ago(q.qS)+'</td></tr>'});
  $('probes').innerHTML=p;
- $('log').innerHTML=d.log.length?d.log.map(e=>'<tr><td>'+when(e,d)+'</td><td>'+esc(e.t)+'</td></tr>').join(''):'<tr><td>Nothing yet.</td></tr>';
 }
 function tog(i){open[i]=!open[i];if(last)render(last)}
 async function refresh(i){const s=$('rf'+i);try{const r=await fetch('/api/diag/check',{method:'POST',body:new URLSearchParams({i})});if(s)s.textContent=r.ok?'The hub checks this node at its next burst (within about a minute).':'Refused ('+r.status+')'}catch(e){if(s)s.textContent='No answer'}}
-function snapshot(){if(!last)return;const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([JSON.stringify({diag:last,health:health&&{verdict:health.text,findings:health.out}},null,1)],{type:'application/json'}));a.download='groundwell-diag-'+new Date().toISOString().replace(/[:.]/g,'-')+'.json';document.body.appendChild(a);a.click();a.remove()}
-async function tick(){try{const r=await fetch('/api/diag',{cache:'no-store'});if(!r.ok)throw'HTTP '+r.status;render(await r.json());$('err').textContent=''}catch(e){$('err').textContent='hub not answering ('+e+'), retrying'}setTimeout(tick,2000)}
+function snapshot(){if(!last)return;const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([JSON.stringify({diag:Object.assign({},last,{evr:undefined}),evr:evrs,health:health&&{verdict:health.text,findings:health.out}},null,1)],{type:'application/json'}));a.download='groundwell-diag-'+new Date().toISOString().replace(/[:.]/g,'-')+'.json';document.body.appendChild(a);a.click();a.remove()}
+async function tick(){try{const r=await fetch('/api/diag?since='+evSeq,{cache:'no-store'});if(!r.ok)throw'HTTP '+r.status;render(await r.json());$('err').textContent=''}catch(e){$('err').textContent='hub not answering ('+e+'), retrying'}setTimeout(tick,2000)}
 tick();
 </script></body></html>)rawliteral";
