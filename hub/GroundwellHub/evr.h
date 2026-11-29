@@ -42,10 +42,12 @@ static bool evrValid() {
   return true;
 }
 
-// First thing in setup(): keeps the records from before a software restart, crash or watchdog reset.
+// First thing in setup(): keeps the records from before a restart whenever they come through it intact. A software
+// restart, a crash or a watchdog reset always leaves them; the reset button reads as a power-on on the C6, and
+// may leave them too (v0.13.7: on 2026-11-29 a restart by hand wiped the records of a 5-hour stall). A real power
+// cut scrambles the memory, and the check below turns that away.
 static void evrInit() {
-  esp_reset_reason_t r = esp_reset_reason();
-  bool keep = r != ESP_RST_POWERON && r != ESP_RST_BROWNOUT && r != ESP_RST_UNKNOWN && evrValid();
+  bool keep = evrValid();
   if (!keep) { memset(&evrs, 0, sizeof evrs); evrs.magic = EVR_MAGIC; evrs.size = sizeof evrs; }
   evrKept = keep ? evrs.count : 0;
   evrs.boot++;

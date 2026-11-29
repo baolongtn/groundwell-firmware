@@ -44,9 +44,12 @@ int main() {
   for (int k = 0; k < 150; k++) evr(M_NODE, S_ACT_LO, "X", "record %d", k);
   char oldest[16]; snprintf(oldest, sizeof oldest, "record %d", 150 - EVR_LEN);
   check(evrs.count == EVR_LEN && !strcmp(rec(0).t, "record 149") && !strcmp(rec(EVR_LEN - 1).t, oldest), "the ring keeps the newest 90");
-  fakeReset = ESP_RST_POWERON;
+  fakeReset = ESP_RST_POWERON;                    // the reset button: memory intact, records kept (v0.13.7)
   evrInit();
-  check(evrs.count == 0 && evrs.boot == 1, "a power cut clears it");
+  check(evrs.count == EVR_LEN && evrKept == EVR_LEN, "the reset button keeps them, when the memory held");
+  memset(&evrs, 0x5A, sizeof evrs);                // a power cut: scrambled memory
+  evrInit();
+  check(evrs.count == 0 && evrs.boot == 1, "a power cut clears them");
 
   // a routine check: only its result is kept
   int before = evrs.count;

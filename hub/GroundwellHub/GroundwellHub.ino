@@ -210,6 +210,8 @@ static const uint32_t STALE_MS         = 300000; // card shows "no signal" after
 static const uint32_t CLIMATE_MS       = 60000; // air temp/humidity and light sent to the cloud once a minute per node
 static const uint32_t WIFI_RETRY_MS    = 30000; // Wi-Fi down this long: start the connection over (rescans, picks any mesh point)
 static const uint32_t WIFI_REBOOT_MS   = 30UL * 60 * 1000;   // still down after this: restart the hub, once per outage
+static const uint32_t NET_KICK_MS      = 10UL * 60 * 1000;   // Wi-Fi up but nothing gets through this long: reconnect (v0.13.7)
+static const uint32_t NET_REBOOT_MS    = 30UL * 60 * 1000;   // and still nothing: restart the hub, once until an upload works
 static const uint32_t SETUP_AFTER_MS   = 3UL * 60 * 1000;    // no Wi-Fi this long after power-up: open the setup hotspot too
 static const uint32_t SETUP_OPEN_MS    = 15UL * 60 * 1000;   // hotspot opened with the BOOT button stays this long
 static const uint32_t TRIAL_MIN_MS     = 10UL * 60 * 1000;   // a new firmware must run this long (plus the checks) to be kept
@@ -328,6 +330,8 @@ bool wasConnected = false, mdnsUp = false;
 // so a long outage (router off for hours) costs at most one restart and the readings queued in RAM survive after that.
 RTC_NOINIT_ATTR uint32_t wifiRebootMark;
 static const uint32_t WIFI_REBOOT_MAGIC = 0x57494649;   // "WIFI"
+RTC_NOINIT_ATTR uint32_t netRebootMark;
+static const uint32_t NET_REBOOT_MAGIC = 0x4E455430;    // "NET0"
 
 SemaphoreHandle_t lock;
 WebServer server(80);
@@ -2415,6 +2419,32 @@ void loop() {
       delay(200);
       ESP.restart();
     }
+  }
+
+  // Wi-Fi up, but nothing gets through (v0.13.7). On 2026-11-29 the hub stopped answering and stopped sending
+  // at 05:24 without crashing, and stayed that way until it was restarted by hand at 10:46. Wi-Fi can report
+  // "connected" while no traffic passes, and nothing above acts on that. The sign: uploads failing with no reply
+  // at all (a network error, not an HTTP error from the cloud). Reconnect every 10 min; after 30 min, restart the
+  // hub, once until an upload works again (the readings waiting in memory are lost then, so not in a loop).
+  static uint32_t netBadSince = 0, lastNetKick = 0;
+  bool netErr = lastUploadCode < 0 && lastUploadCode != -100 && uploadFailStreak >= 3;
+  if (lastUploadGood) { netBadSince = 0; netRebootMark = 0; }
+  else if (connected && netErr) {
+    if (!netBadSince) netBadSince = lastNetKick = now | 1;
+    if (now - lastNetKick >= NET_KICK_MS) {
+      lastNetKick = now;
+      evr(M_WIFI, S_WARN_HI, "NET_STUCK", "Wi-Fi up, but nothing gets through for %lu min (%u uploads failed: %s): reconnecting",
+          (unsigned long)((now - netBadSince) / 60000), (unsigned)uploadFailStreak, lastUploadErr);
+      WiFi.disconnect();
+      WiFi.begin(cfg.ssid.c_str(), cfg.pass.c_str());
+    }
+  }
+  if (netBadSince && now - netBadSince >= NET_REBOOT_MS && netRebootMark != NET_REBOOT_MAGIC && !otaBusy && !jobBusy) {
+    netRebootMark = NET_REBOOT_MAGIC;
+    evr(M_HUB, S_FATAL, "NET_REBOOT", "Nothing has got through for %lu min (%s): restarting the hub, once until an upload works",
+        (unsigned long)((now - netBadSince) / 60000), lastUploadErr);
+    delay(200);
+    ESP.restart();
   }
 
   // The scan result list is cleared during each upload pause (every 30 s), while the scan is stopped.
