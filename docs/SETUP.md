@@ -10,7 +10,12 @@
   LTR390 / VEML7700 / GL5539 light, LTR390 UV                                                air + light history, once a minute
 ```
 
-**Versions:** node firmware v0.13.3 (XIAO and the Nano ESP32 test node), hub firmware v0.13.3 (the hub updates its nodes for you, section 6; diagnostics and health checks, section 5; sensors on the hub, section 4b), cloud v0.9 (one new column, added automatically on first use; no migration step). The node reads light from the GL5539 photoresistor by default; set `LIGHT_SENSOR` to `LIGHT_I2C` in the node sketch for I2C sensors (section 1b).
+**Versions:** node firmware v0.13.4 (XIAO and the Nano ESP32 test node), hub firmware v0.13.4 (the hub updates its nodes for you, section 6; diagnostics and health checks, section 5; sensors on the hub, section 4b), cloud v0.9 (one new column, added automatically on first use; no migration step). The node reads light from the GL5539 photoresistor by default; set `LIGHT_SENSOR` to `LIGHT_I2C` in the node sketch for I2C sensors (section 1b).
+
+**New in v0.13.4 (hub): the last step of an over-the-air update**
+- **The first full over-the-air update worked** (2026-11-28): 137 KB in 227 s, written and checked by the node's bootloader. The bootloader then stayed in update mode instead of starting the new firmware, and one press of reset brought the node up on 0.13.3, linked.
+- **The hub now does that restart.** A few seconds after a good transfer it looks for the bootloader; if it still answers, the hub sends it a restart, which starts the new firmware. `/update` says "restarted its bootloader to start it" when it had to.
+- **Node 0.13.4 changes only its version,** for the second over-the-air test.
 
 **New in v0.13.3 (hub): over-the-air transfers**
 - **Linking works** (confirmed on a node, 2026-11-27): "linked to this hub", then "up to date".

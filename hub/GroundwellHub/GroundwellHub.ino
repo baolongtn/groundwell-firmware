@@ -1,5 +1,5 @@
 /*
-  GROUNDWELL hub v0.13.3
+  GROUNDWELL hub v0.13.4
   Board: Seeed XIAO ESP32-C6, Arduino core "esp32 by Espressif Systems" 3.x (NOT 4.x: it replaced the BLE API),
          board "XIAO_ESP32C6", Tools > Partition Scheme: "Huge APP (3MB No OTA/1MB SPIFFS)".
          The menu only sets the IDE's size check: partitions.csv in this folder replaces the layout with two
@@ -87,6 +87,10 @@
       command now reaches the bootloader: it went out as a write without response, which the bootloader's
       control point drops, so the bootloader stayed mid-update and refused every later start ("wrong state").
       A bootloader still in that state is restarted and the update begun again.
+    - v0.13.4: the first full over-the-air update (2026-11-28, 137 KB in 227 s) was written and checked, but the
+      XIAO's bootloader stayed in update mode instead of starting it; one press of reset brought the node up on
+      the new firmware. So after a good transfer the hub looks for the bootloader a few seconds later and, if it
+      still answers, sends it a restart.
     - Probe names and calibration set on the cloud dashboard (Admin > Calibrate) come back in the
       upload reply and are applied and saved here, as if set on this page (v0.6.2).
 
@@ -151,9 +155,9 @@
   #define GW_CRASH_TEST 0      // 1 = rollback test build: crashes 20 s after every boot (the GitHub build makes one)
 #endif
 #if GW_CRASH_TEST
-  #define GW_FW_VERSION "0.13.3-crashtest"
+  #define GW_FW_VERSION "0.13.4-crashtest"
 #else
-  #define GW_FW_VERSION "0.13.3"
+  #define GW_FW_VERSION "0.13.4"
 #endif
 static const char *FW_VERSION = GW_FW_VERSION;
 // Optional secrets.h (git-ignored): WIFI_SSID, WIFI_PASS, CLOUD_URL, INGEST_KEY and optionally OTA_PASS.
@@ -1449,6 +1453,25 @@ bool BleDfuLink::restart() {
   return true;
 }
 
+// After a good transfer the XIAO's bootloader can stay in update mode instead of starting the new firmware
+// (2026-11-28: the node came up on it only after a press of reset). If the bootloader still answers a few seconds
+// later, restart it: a plain restart starts the new firmware (v0.13.4). False if the node's firmware answered
+// instead (it started on its own) or nothing answered (the normal checks see it come back).
+static bool nodeKickBootloader(const char *mac, uint8_t type) {
+  delay(8000);                                    // activation copies the new firmware into place first
+  bool up = false;
+  for (int a = 0; a < 4 && !up; a++) up = nodeConnect(mac, type, a & 1, 4000);
+  if (!up) return false;
+  if (nodeClient->getService(BLEUUID(GW_SVC))) { nodeDisconnect(); return false; }   // the new firmware is running
+  BLERemoteService *dfu = nodeClient->getService(BLEUUID(DFU_SVC));
+  BLERemoteCharacteristic *ctrl = dfu ? dfu->getCharacteristic(BLEUUID(DFU_CTRL)) : nullptr;
+  if (!ctrl) { nodeDisconnect(); return false; }
+  uint8_t r = DFU_OP_RESET;
+  ctrl->writeValue(&r, 1, true);                  // with response, or the control point drops it; it restarts at once
+  nodeDisconnect();
+  return true;
+}
+
 static uint32_t nodeFailed(int i, const char *why) {
   uint8_t f = ++nodes[i].fails;
   uint32_t mins = f >= 6 ? 360 : 10u << (f - 1);   // 10, 20, 40, 80, 160 min, then 6 h
@@ -1508,7 +1531,10 @@ static uint32_t nodeTransfer(int i, const char *mac, uint8_t type, bool small) {
   nodeDisconnect();
   nodes[i].fails = 0;
   nodes[i].rescueAt = 0;
-  nodeStatus(i, "updated to %s in %lu s", NODE_FW_VERSION, (unsigned long)((millis() - t0) / 1000));
+  unsigned long took = (unsigned long)((millis() - t0) / 1000);
+  bool kicked = nodeKickBootloader(mac, type);
+  if (kicked) nodeStatus(i, "updated to %s in %lu s; restarted its bootloader to start it", NODE_FW_VERSION, took);
+  else nodeStatus(i, "updated to %s in %lu s", NODE_FW_VERSION, took);
   return 45000;                                    // check its new version (and link it) on a later burst
 }
 
