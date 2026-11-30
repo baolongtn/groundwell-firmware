@@ -24,8 +24,8 @@ static const char *const EVR_SRC[M_COUNT] = {"HUB", "WIFI", "CLOUD", "BLE", "NOD
 enum EvrSev : uint8_t { S_DIAG, S_ACT_LO, S_ACT_HI, S_CMD, S_WARN_LO, S_WARN_HI, S_FATAL, S_COUNT };
 static const char *const EVR_SEV[S_COUNT] = {"DIAGNOSTIC", "ACTIVITY_LO", "ACTIVITY_HI", "COMMAND", "WARNING_LO", "WARNING_HI", "FATAL"};
 
-struct Evr { uint32_t seq, ms, epoch; uint16_t boot; uint8_t src, sev; char name[20]; char t[96]; };
-static const int EVR_LEN = 100;                    // 13 KB of RAM; the page keeps more once it has them
+struct Evr { uint32_t seq, ms, epoch; uint16_t boot; uint8_t src, sev; char name[20]; char t[128]; };   // v0.13.7: 128, 96 cut steps short
+static const int EVR_LEN = 90;                     // 15 KB of RAM; the page keeps more once it has them
 static const uint32_t EVR_MAGIC = 0x45565231;      // "EVR1"
 struct EvrRing { uint32_t magic, size, seq; uint16_t head, count, boot, spare; Evr e[EVR_LEN]; };
 __NOINIT_ATTR static EvrRing evrs;
@@ -42,10 +42,12 @@ static bool evrValid() {
   return true;
 }
 
-// First thing in setup(): keeps the records from before a software restart, crash or watchdog reset.
+// First thing in setup(): keeps the records from before a restart whenever they come through it intact. A software
+// restart, a crash or a watchdog reset always leaves them; the reset button reads as a power-on on the C6, and
+// may leave them too (v0.13.7: on 2026-11-29 a restart by hand wiped the records of a 5-hour stall). A real power
+// cut scrambles the memory, and the check below turns that away.
 static void evrInit() {
-  esp_reset_reason_t r = esp_reset_reason();
-  bool keep = r != ESP_RST_POWERON && r != ESP_RST_BROWNOUT && r != ESP_RST_UNKNOWN && evrValid();
+  bool keep = evrValid();
   if (!keep) { memset(&evrs, 0, sizeof evrs); evrs.magic = EVR_MAGIC; evrs.size = sizeof evrs; }
   evrKept = keep ? evrs.count : 0;
   evrs.boot++;
@@ -117,13 +119,27 @@ static void opBegin(const char *mac, const char *what, bool routine, bool loud) 
   evrQ(M_UPDATE, sev, "OP_START", opQuiet(sev), "%s, node %s: started", what, opNode());
 }
 
-// A check that turns into a link or an update: shown and kept as one from here on.
+// A check that turns into a link or an update: shown and kept as one from here on. The steps it already ran
+// were quiet (Serial only): they are kept now, so the records tell the whole operation (v0.13.7).
 static void opBecome(const char *what) {
+  static OpStep done[OP_STEPS];
+  bool wasLoud;
+  uint8_t n;
   evrLockTake();
   strlcpy(op.what, what, sizeof op.what);
+  wasLoud = op.loud;
   op.routine = false; op.loud = true;
+  n = op.n;
+  memcpy(done, op.s, sizeof done);
   evrLockGive();
   evr(M_UPDATE, S_ACT_HI, "OP_IS_UPDATE", "Node %s: %s", opNode(), what);
+  if (wasLoud) return;
+  for (int k = 0; k < n; k++) {
+    const OpStep &s = done[k];
+    if (s.st == ST_RUN || s.st == ST_WAIT) continue;
+    evr(M_UPDATE, s.st == ST_FAIL ? S_WARN_HI : s.st == ST_WARN ? S_WARN_LO : S_ACT_HI, s.st == ST_FAIL ? "STEP_FAIL" : s.st == ST_WARN ? "STEP_WARN" : "STEP_OK",
+        "Node %s, step %d, %s: %s (%.1f s, before it was an update)", opNode(), k + 1, s.name, s.detail, (s.t1 - s.t0) / 1000.0f);
+  }
 }
 
 static void opStep(const char *name) {

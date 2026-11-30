@@ -162,9 +162,9 @@
   #define GW_CRASH_TEST 0      // 1 = rollback test build: crashes 20 s after every boot (the GitHub build makes one)
 #endif
 #if GW_CRASH_TEST
-  #define GW_FW_VERSION "0.13.6-crashtest"
+  #define GW_FW_VERSION "0.13.7-crashtest"
 #else
-  #define GW_FW_VERSION "0.13.6"
+  #define GW_FW_VERSION "0.13.7"
 #endif
 static const char *FW_VERSION = GW_FW_VERSION;
 // Optional secrets.h (git-ignored): WIFI_SSID, WIFI_PASS, CLOUD_URL, INGEST_KEY and optionally OTA_PASS.
@@ -210,6 +210,8 @@ static const uint32_t STALE_MS         = 300000; // card shows "no signal" after
 static const uint32_t CLIMATE_MS       = 60000; // air temp/humidity and light sent to the cloud once a minute per node
 static const uint32_t WIFI_RETRY_MS    = 30000; // Wi-Fi down this long: start the connection over (rescans, picks any mesh point)
 static const uint32_t WIFI_REBOOT_MS   = 30UL * 60 * 1000;   // still down after this: restart the hub, once per outage
+static const uint32_t NET_KICK_MS      = 10UL * 60 * 1000;   // Wi-Fi up but nothing gets through this long: reconnect (v0.13.7)
+static const uint32_t NET_REBOOT_MS    = 30UL * 60 * 1000;   // and still nothing: restart the hub, once until an upload works
 static const uint32_t SETUP_AFTER_MS   = 3UL * 60 * 1000;    // no Wi-Fi this long after power-up: open the setup hotspot too
 static const uint32_t SETUP_OPEN_MS    = 15UL * 60 * 1000;   // hotspot opened with the BOOT button stays this long
 static const uint32_t TRIAL_MIN_MS     = 10UL * 60 * 1000;   // a new firmware must run this long (plus the checks) to be kept
@@ -271,6 +273,7 @@ struct Node {
   uint32_t linkedAt;             // when this hub last wrote its key to the node (v0.12.2)
   uint8_t missed;                // checks in a row that couldn't connect (v0.13.6)
   bool asked;                    // the next check was requested from /diag: show its steps (v0.13.6)
+  uint32_t updatedAt;            // when its last update was sent and installed: its restart then is expected (v0.13.7)
   bool local;                    // the hub's own sensors (v0.12)
 };
 
@@ -327,6 +330,8 @@ bool wasConnected = false, mdnsUp = false;
 // so a long outage (router off for hours) costs at most one restart and the readings queued in RAM survive after that.
 RTC_NOINIT_ATTR uint32_t wifiRebootMark;
 static const uint32_t WIFI_REBOOT_MAGIC = 0x57494649;   // "WIFI"
+RTC_NOINIT_ATTR uint32_t netRebootMark;
+static const uint32_t NET_REBOOT_MAGIC = 0x4E455430;    // "NET0"
 
 SemaphoreHandle_t lock;
 WebServer server(80);
@@ -506,8 +511,14 @@ static void handlePacket(const char *mac, int rssi, uint8_t addrType, bool conne
         // so 255 -> 0 every 256 readings is the normal wrap, not a restart (v0.11 took it for one).
         if (p.pid <= 2 && gap >= 50 && !n.updating) {
           n.nextCheckAt = 0;
-          n.restarts++;
-          evr(M_NODE, S_WARN_LO, "NODE_RESTARTED", "Node %s restarted", mac);
+          n.windowAt = nowMs | 1;                  // a restart opens its link window: this record and check stand for it (v0.13.7)
+          if (n.updatedAt && nowMs - n.updatedAt < 10UL * 60 * 1000) {   // the restart onto its new firmware (v0.13.7)
+            n.updatedAt = 0;
+            evr(M_NODE, S_ACT_LO, "NODE_ON_NEW_FW", "Node %s restarted on its new firmware", mac);
+          } else {
+            n.restarts++;
+            evr(M_NODE, S_WARN_LO, "NODE_RESTARTED", "Node %s restarted", mac);
+          }
         }
       }
       if (p.hasPid) { n.lastPid = p.pid; n.havePid = true; }
@@ -1249,7 +1260,10 @@ static void handleUpdatePage() {
     b += "<p class=note>The new firmware runs on trial. If it crashes 3 times before it proves itself, the hub goes back to this one.</p>";
   }
   b += "<h1>Nodes</h1><p class=note>";
-  if (NODE_FW_BUNDLED) { b += "This hub carries node firmware <b>"; b += NODE_FW_VERSION; b += "</b> and updates its nodes to it over Bluetooth."; }
+  if (NODE_FW_BUNDLED) {                          // v0.13.7: hub and node numbers move separately; say so
+    b += "This hub carries node firmware <b>"; b += NODE_FW_VERSION;
+    b += "</b>, the newest, and updates its nodes to it over Bluetooth. Hub and node firmware are numbered separately: a hub-only release leaves the nodes as they are.";
+  }
   else b += "This hub build carries no node firmware, so it checks its nodes but doesn't update them.";
   b += "</p><table>";
   xSemaphoreTake(lock, portMAX_DELAY);
@@ -1257,7 +1271,9 @@ static void handleUpdatePage() {
   for (int i = 0; i < MAX_NODES; i++) if (nodes[i].used) {
     shown++;
     b += "<tr><td>"; b += nodes[i].mac + 9; b += "</td><td>"; b += nodes[i].fw[0] ? nodes[i].fw : "?"; b += "</td><td>";
-    b += htmlEsc(nodes[i].st[0] ? String(nodes[i].st) : String("not checked yet"));
+    if (nodes[i].local) b += "the hub's own sensors: part of the hub firmware";
+    else if (!nodes[i].connectable && !nodes[i].st[0]) b += "broadcast-only test node: the hub can't check or update it; flash it over USB";
+    else b += htmlEsc(nodes[i].st[0] ? String(nodes[i].st) : String("not checked yet"));
     if (nodes[i].updating) { b += " ("; b += nodes[i].pct; b += "%)"; }
     b += "</td></tr>";
   }
@@ -1542,6 +1558,7 @@ static uint32_t nodeTransfer(int i, const char *mac, uint8_t type, bool small) {
   nodeDisconnect();
   nodes[i].fails = 0;
   nodes[i].rescueAt = 0;
+  nodes[i].updatedAt = millis() | 1;
   unsigned long took = (unsigned long)((millis() - t0) / 1000);
   opStep("Check that the new firmware started");
   int kick = nodeKickBootloader(mac, type);
@@ -1615,7 +1632,10 @@ static uint32_t nodeCheck(int i, const char *mac, uint8_t type, float volt, bool
     // the key and moves on to the update.
     bool wrote = false;
     if (window && !(nodes[i].linkedAt && millis() - nodes[i].linkedAt < 15UL * 60 * 1000)) {
-      opBecome("Link it to this hub");
+      // A node that already holds a key (every node after a restart, an update's too) gets ours again: part of the
+      // check. Only a node with no key is a link of its own, shown as the last link (v0.13.7: the renewal after an
+      // update replaced the update on /diag).
+      if (!linked) opBecome("Link it to this hub");
       opStep("Write this hub's link key");
       BLERemoteCharacteristic *ck = gw->getCharacteristic(BLEUUID(GW_KEY));
       uint32_t t0 = millis();
@@ -1669,7 +1689,8 @@ static uint32_t nodeCheck(int i, const char *mac, uint8_t type, float volt, bool
       nodes[i].linkedAt = millis() | 1;
       nodeDisconnect();
       nodeStatus(i, "linked to this hub");
-      opEnd(true, S_ACT_HI, "linked to this hub; the next check, in about a minute, updates it if needed");
+      if (op.loud) opEnd(true, S_ACT_HI, "linked to this hub; an update, if one is due, follows at the next check");
+      else opEnd(true, S_ACT_LO, "this hub's link key renewed in its link window (%s)", ver.length() ? ver.c_str() : "?");
       return 40000;
     }
   }
@@ -2247,6 +2268,10 @@ void setup() {
   WiFi.mode(WIFI_STA);
   WiFi.setHostname(HOSTNAME);
   WiFi.setAutoReconnect(true);
+  // Join the strongest access point of the network, every time (v0.13.7). The default fast scan takes the first
+  // one it finds: after the mesh's 3 AM restart the hub came back on a far one at -70 dBm instead of -24 dBm.
+  WiFi.setScanMethod(WIFI_ALL_CHANNEL_SCAN);
+  WiFi.setSortMethod(WIFI_CONNECT_AP_BY_SIGNAL);
   if (cfg.ssid.length()) WiFi.begin(cfg.ssid.c_str(), cfg.pass.c_str());
   else openSetup(0, "no Wi-Fi saved yet");
   configTime(0, 0, "pool.ntp.org", "time.google.com");   // UTC timestamps for the cloud
@@ -2300,7 +2325,9 @@ void loop() {
 
   bool connected = WiFi.status() == WL_CONNECTED;
   if (connected && !wasConnected) {
-    evr(M_WIFI, S_ACT_HI, "WIFI_UP", "Wi-Fi up: %s, %s, channel %d, %d dBm, access point %s", WiFi.SSID().c_str(), WiFi.localIP().toString().c_str(),
+    char down[24] = "";
+    if (wifiDownAt) snprintf(down, sizeof down, " after %lu s down", (unsigned long)(sinceMs(now, wifiDownAt) / 1000));
+    evr(M_WIFI, S_ACT_HI, "WIFI_UP", "Wi-Fi up%s: %s, %s, channel %d, %d dBm, access point %s", down, WiFi.SSID().c_str(), WiFi.localIP().toString().c_str(),
              (int)WiFi.channel(), (int)WiFi.RSSI(), WiFi.BSSIDstr().c_str());
     Serial.printf("Dashboard: http://%s/  (http://%s.local/)\n", WiFi.localIP().toString().c_str(), HOSTNAME);
     everConnected = true;
@@ -2392,6 +2419,32 @@ void loop() {
       delay(200);
       ESP.restart();
     }
+  }
+
+  // Wi-Fi up, but nothing gets through (v0.13.7). On 2026-11-29 the hub stopped answering and stopped sending
+  // at 05:24 without crashing, and stayed that way until it was restarted by hand at 10:46. Wi-Fi can report
+  // "connected" while no traffic passes, and nothing above acts on that. The sign: uploads failing with no reply
+  // at all (a network error, not an HTTP error from the cloud). Reconnect every 10 min; after 30 min, restart the
+  // hub, once until an upload works again (the readings waiting in memory are lost then, so not in a loop).
+  static uint32_t netBadSince = 0, lastNetKick = 0;
+  bool netErr = lastUploadCode < 0 && lastUploadCode != -100 && uploadFailStreak >= 3;
+  if (lastUploadGood) { netBadSince = 0; netRebootMark = 0; }
+  else if (connected && netErr) {
+    if (!netBadSince) netBadSince = lastNetKick = now | 1;
+    if (now - lastNetKick >= NET_KICK_MS) {
+      lastNetKick = now;
+      evr(M_WIFI, S_WARN_HI, "NET_STUCK", "Wi-Fi up, but nothing gets through for %lu min (%u uploads failed: %s): reconnecting",
+          (unsigned long)((now - netBadSince) / 60000), (unsigned)uploadFailStreak, lastUploadErr);
+      WiFi.disconnect();
+      WiFi.begin(cfg.ssid.c_str(), cfg.pass.c_str());
+    }
+  }
+  if (netBadSince && now - netBadSince >= NET_REBOOT_MS && netRebootMark != NET_REBOOT_MAGIC && !otaBusy && !jobBusy) {
+    netRebootMark = NET_REBOOT_MAGIC;
+    evr(M_HUB, S_FATAL, "NET_REBOOT", "Nothing has got through for %lu min (%s): restarting the hub, once until an upload works",
+        (unsigned long)((now - netBadSince) / 60000), lastUploadErr);
+    delay(200);
+    ESP.restart();
   }
 
   // The scan result list is cleared during each upload pause (every 30 s), while the scan is stopped.

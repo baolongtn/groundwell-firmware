@@ -1,7 +1,7 @@
 // Host test for the hub's event records and operation traces (hub/GroundwellHub/evr.h, v0.13.6).
 //   g++ -std=c++17 -Wall -Wextra -Itools/host -o /tmp/evr_test tools/evr_test.cpp && /tmp/evr_test
 // Checks: records are numbered and kept across a crash or software restart but not a power cut; the ring keeps
-// the newest 100; routine checks keep only their result; an update's steps are dispatched, confirmed or failed
+// the newest 90; routine checks keep only their result; an update's steps are dispatched, confirmed or failed
 // in order; the confirmation at the next check closes the update.
 #include <ctime>
 #include "host/Arduino.h"
@@ -43,10 +43,13 @@ int main() {
   fakeReset = ESP_RST_SW;
   for (int k = 0; k < 150; k++) evr(M_NODE, S_ACT_LO, "X", "record %d", k);
   char oldest[16]; snprintf(oldest, sizeof oldest, "record %d", 150 - EVR_LEN);
-  check(evrs.count == EVR_LEN && !strcmp(rec(0).t, "record 149") && !strcmp(rec(EVR_LEN - 1).t, oldest), "the ring keeps the newest 100");
-  fakeReset = ESP_RST_POWERON;
+  check(evrs.count == EVR_LEN && !strcmp(rec(0).t, "record 149") && !strcmp(rec(EVR_LEN - 1).t, oldest), "the ring keeps the newest 90");
+  fakeReset = ESP_RST_POWERON;                    // the reset button: memory intact, records kept (v0.13.7)
   evrInit();
-  check(evrs.count == 0 && evrs.boot == 1, "a power cut clears it");
+  check(evrs.count == EVR_LEN && evrKept == EVR_LEN, "the reset button keeps them, when the memory held");
+  memset(&evrs, 0x5A, sizeof evrs);                // a power cut: scrambled memory
+  evrInit();
+  check(evrs.count == 0 && evrs.boot == 1, "a power cut clears them");
 
   // a routine check: only its result is kept
   int before = evrs.count;
@@ -76,8 +79,11 @@ int main() {
   opEnd(true, S_ACT_HI, "%s sent and installed in %d s", "0.13.6", 12);
   opAwait("0.13.6");
   check(!opUpd.active && opUpd.ok && opUpd.n == 6 && opUpd.s[5].st == ST_WAIT, "update done, its last step waits for the confirmation");
-  check(kept("OP_IS_UPDATE") == 1 && kept("STEP_START") == 3 && kept("STEP_OK") == 3 && kept("OP_DONE") == 2,
+  check(kept("OP_IS_UPDATE") == 1 && kept("STEP_START") == 3 && kept("STEP_OK") == 5 && kept("OP_DONE") == 2,
         "once it is an update, its steps are kept: dispatched and confirmed");
+  int early = 0;
+  for (int k = 0; k < evrs.count; k++) if (strstr(rec(k).t, "before it was an update")) early++;
+  check(early == 2, "the steps it ran as a routine check are kept too, once it is an update");
   int ok = 1;
   for (int k = 0; k < evrs.count && k < 12; k++) if (rec(k).src != M_UPDATE && rec(k).seq > (uint32_t)before) ok = 0;
   check(ok, "all of them from the UPDATE module");

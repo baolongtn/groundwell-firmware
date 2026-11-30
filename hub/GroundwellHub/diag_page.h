@@ -3,7 +3,7 @@
 // from the raw numbers in /api/diag and what the firmware expects ("expect"), plus the hub's own sensors.
 // v0.13.6: the operation panel (a node update as a live checklist), a status board per module, and event records
 // (evr.h) with severity, module and text filters. The page asks only for records it hasn't got (?since=) and keeps
-// up to 600, so leaving it open keeps a longer history than the hub's 100.
+// up to 600, so leaving it open keeps a longer history than the hub's 90.
 #pragma once
 static const char DIAG_PAGE[] PROGMEM = R"rawliteral(<!doctype html><html><head><meta charset=utf-8>
 <meta name=viewport content="width=device-width,initial-scale=1"><title>groundwell hub · diagnostics</title>
@@ -96,7 +96,7 @@ Serial Monitor shows the same records as they happen, plus the steps of routine 
 </main><script>
 const $=id=>document.getElementById(id);
 const esc=x=>String(x==null?'':x).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
-let last=null,health=null,samples=[],open={},paused=0,evrs=[],evSeq=0,evBoot=0,fmod='';
+let last=null,health=null,samples=[],open={},paused=0,evrs=[],evSeq=0,evBoot=0,fmod='',lastOk=0,timer=0;
 const SEV=['DIAGNOSTIC','ACTIVITY_LO','ACTIVITY_HI','COMMAND','WARNING_LO','WARNING_HI','FATAL'];
 const MODS=[['NODE','Nodes'],['BLE','Bluetooth'],['SENSORS','Hub sensors'],['HUB','Hub'],['WIFI','Wi-Fi'],['CLOUD','Cloud'],['UPDATE','Node updates'],['OPERATOR','You']];
 // The steps the hub runs (evr.h, GroundwellHub.ino nodeCheck/nodeTransfer, node_dfu.h): the ones still to come show as waiting.
@@ -203,13 +203,16 @@ function nodeHealth(n,d){
  if(!loc&&n.dtN>=3&&med>4&&med<6.5){exp=5;five=g.ivl!=='5'}       // 5 s: FAST mode, or firmware before 0.9
  if(!n.online)add(2,'Offline: nothing heard '+ago(n.seenS),loc?'The hub stopped reading its own sensors. Restart the hub; if it happens again, download a snapshot.':'Check its power and distance to the hub, then press its reset button and watch the event log for it.');
  else if(n.freshS>3*exp)add(2,'Heard, but no new reading for '+mins(n.freshS)+' (expected every '+exp+' s)','Press its reset button.');
+ // Its own update (v0.13.7): a node sends nothing while it updates, so that time isn't missed readings.
+ const U=d.op&&d.op.active&&d.op.loud&&d.op.node==n.mac?d.op:d.opUpd&&d.opUpd.node==n.mac&&/^(Update|Recover)/.test(d.opUpd.what)?d.opUpd:null;
+ const win=Math.min(E.hourS,n.firstS>=0?n.firstS:0),upd=U&&U.endS<win?Math.min(win,U.startS)-Math.max(U.endS,0):0;
+ const expN=Math.max(0,win-upd)/exp,got=n.hRx,lost=n.hLost,inUpd=upd>0&&mx<upd+2.5*exp;
  if(n.dtN>=3){
   const dev=Math.abs(med-exp)/exp,t='Readings every '+med.toFixed(1)+' s (middle of the last '+n.dtN+'), expected '+exp+' s';
   if(dev>.25)add(2,t,'The node is running a different interval than the hub expects: update it, or check REPORT_MS.');else if(dev>.1)add(1,t,'Its clock or schedule drifts: worth a reset.');
-  if(mn<.75*exp)add(1,'Two readings came only '+mn.toFixed(1)+' s apart','It sent early or restarted: see its restarts and the event log.');
-  if(mx>1.9*exp)add(1,'Longest gap '+mx.toFixed(0)+' s, about '+Math.round(mx/exp-1)+' readings missed',loc?'The hub was busy or restarting.':'See dropped readings and the link checks.');
+  if(mn<.75*exp)add(upd?-1:1,'Two readings came only '+mn.toFixed(1)+' s apart'+(upd?', around its update':''),'It sent early or restarted: see its restarts and the event records.');
+  if(mx>1.9*exp)add(inUpd?-1:1,'Longest gap '+mx.toFixed(0)+' s'+(inUpd?', while it was updating ('+mins(upd)+')':', about '+Math.round(mx/exp-1)+' readings missed'),loc?'The hub was busy or restarting.':inUpd?'Expected: it sends nothing while it updates.':'See dropped readings and the link checks.');
  }
- const win=Math.min(E.hourS,n.firstS>=0?n.firstS:0),expN=win/exp,got=n.hRx,lost=n.hLost;
  // Percentages need enough readings to mean something (v0.12.2): under 20 expected, a miss or two is only a note.
  const few=expN<20,sure=(l)=>few?Math.min(l,got+lost>=6&&lost>=3?1:-1):l;
  if(expN>=4){const p=100*got/expN,t='Received '+got+' of about '+Math.round(expN)+' readings in the last '+mins(win)+' ('+Math.min(100,Math.round(p))+'%)';
@@ -374,7 +377,12 @@ function render(d){
 }
 function tog(i){open[i]=!open[i];if(last)render(last)}
 async function refresh(i){const s=$('rf'+i);try{const r=await fetch('/api/diag/check',{method:'POST',body:new URLSearchParams({i})});if(s)s.textContent=r.ok?'The hub checks this node at its next burst (within about a minute).':'Refused ('+r.status+')'}catch(e){if(s)s.textContent='No answer'}}
-function snapshot(){if(!last)return;const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([JSON.stringify({diag:Object.assign({},last,{evr:undefined}),evr:evrs,health:health&&{verdict:health.text,findings:health.out}},null,1)],{type:'application/json'}));a.download='groundwell-diag-'+new Date().toISOString().replace(/[:.]/g,'-')+'.json';document.body.appendChild(a);a.click();a.remove()}
-async function tick(){try{const r=await fetch('/api/diag?since='+evSeq,{cache:'no-store'});if(!r.ok)throw'HTTP '+r.status;render(await r.json());$('err').textContent=''}catch(e){$('err').textContent='hub not answering ('+e+'), retrying'}setTimeout(tick,2000)}
+// The snapshot asks the hub first, so it never saves data from a tab that was asleep, and says when its data is from (v0.13.7).
+async function snapshot(){const ok=await poll();if(!last)return;const now=Date.now(),meta={takenAt:new Date(now).toISOString(),dataFrom:new Date(lastOk).toISOString(),dataAgeS:Math.round((now-lastOk)/1000),hubAnswering:ok};
+ const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([JSON.stringify({meta,diag:Object.assign({},last,{evr:undefined}),evr:evrs,health:health&&{verdict:health.text,findings:health.out}},null,1)],{type:'application/json'}));a.download='groundwell-diag-'+new Date().toISOString().replace(/[:.]/g,'-')+'.json';document.body.appendChild(a);a.click();a.remove()}
+async function poll(){try{const r=await fetch('/api/diag?since='+evSeq,{cache:'no-store'});if(!r.ok)throw'HTTP '+r.status;lastOk=Date.now();render(await r.json());$('err').textContent='';return true}
+ catch(e){$('err').textContent='hub not answering ('+e+')'+(lastOk?': everything below is from '+ago(Math.round((Date.now()-lastOk)/1000)):'')+', retrying';return false}}
+async function tick(){clearTimeout(timer);await poll();timer=setTimeout(tick,2000)}
+document.addEventListener('visibilitychange',()=>{if(!document.hidden)tick()});   // a tab that slept catches up at once
 tick();
 </script></body></html>)rawliteral";
