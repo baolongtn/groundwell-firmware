@@ -104,7 +104,13 @@ struct OpTrace {
 };
 static OpTrace op, opUpd, opChk;                   // running; last update, link or recovery; last routine check
 
-static const char *opNode() { return op.mac[0] ? op.mac + 9 : "?"; }   // the last three bytes: "CC:1F:C1"
+// Who an operation is about: "Node CC:1F:C1" (the last three bytes) or, for the hub's own updates (v0.14.0), "Hub".
+__attribute__((unused)) static const char *opNode() { return strlen(op.mac) == 17 ? op.mac + 9 : op.mac[0] ? op.mac : "?"; }
+static const char *opWho() {
+  static char w[24];
+  if (strlen(op.mac) == 17) snprintf(w, sizeof w, "Node %.8s", op.mac + 9); else strlcpy(w, "Hub", sizeof w);
+  return w;
+}
 static bool opQuiet(uint8_t sev) { return !op.loud && sev == S_DIAG; }
 
 // routine: a check (kept as the last check, not the last update). loud: its steps are kept as records too.
@@ -116,7 +122,7 @@ static void opBegin(const char *mac, const char *what, bool routine, bool loud) 
   op.active = true; op.routine = routine; op.loud = loud; op.t0 = millis();
   evrLockGive();
   uint8_t sev = loud ? S_ACT_HI : S_DIAG;
-  evrQ(M_UPDATE, sev, "OP_START", opQuiet(sev), "%s, node %s: started", what, opNode());
+  evrQ(M_UPDATE, sev, "OP_START", opQuiet(sev), "%s: %s started", opWho(), what);
 }
 
 // A check that turns into a link or an update: shown and kept as one from here on. The steps it already ran
@@ -132,13 +138,13 @@ static void opBecome(const char *what) {
   n = op.n;
   memcpy(done, op.s, sizeof done);
   evrLockGive();
-  evr(M_UPDATE, S_ACT_HI, "OP_IS_UPDATE", "Node %s: %s", opNode(), what);
+  evr(M_UPDATE, S_ACT_HI, "OP_IS_UPDATE", "%s: %s", opWho(), what);
   if (wasLoud) return;
   for (int k = 0; k < n; k++) {
     const OpStep &s = done[k];
     if (s.st == ST_RUN || s.st == ST_WAIT) continue;
     evr(M_UPDATE, s.st == ST_FAIL ? S_WARN_HI : s.st == ST_WARN ? S_WARN_LO : S_ACT_HI, s.st == ST_FAIL ? "STEP_FAIL" : s.st == ST_WARN ? "STEP_WARN" : "STEP_OK",
-        "Node %s, step %d, %s: %s (%.1f s, before it was an update)", opNode(), k + 1, s.name, s.detail, (s.t1 - s.t0) / 1000.0f);
+        "%s, step %d, %s: %s (%.1f s, before it was an update)", opWho(), k + 1, s.name, s.detail, (s.t1 - s.t0) / 1000.0f);
   }
 }
 
@@ -155,7 +161,7 @@ static void opStep(const char *name) {
   n = op.n;
   evrLockGive();
   uint8_t sev = op.loud ? S_ACT_LO : S_DIAG;
-  evrQ(M_UPDATE, sev, "STEP_START", opQuiet(sev), "Node %s, step %u: %s", opNode(), n, name);
+  evrQ(M_UPDATE, sev, "STEP_START", opQuiet(sev), "%s, step %u: %s", opWho(), n, name);
 }
 
 // Closes the running step: done, failed or done with a warning, with what was seen. One record each.
@@ -173,7 +179,7 @@ static void opMarkV(uint8_t st, uint8_t sev, const char *evName, const char *fmt
     n = op.n; secs = (s.t1 - s.t0) / 1000.0f;
   }
   evrLockGive();
-  if (n) evrQ(M_UPDATE, sev, evName, opQuiet(sev), "Node %s, step %u, %s: %s (%.1f s)", opNode(), n, name, d, secs);
+  if (n) evrQ(M_UPDATE, sev, evName, opQuiet(sev), "%s, step %u, %s: %s (%.1f s)", opWho(), n, name, d, secs);
 }
 static void opDone(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 static void opDone(const char *fmt, ...) {         // the step did what it should
@@ -198,7 +204,7 @@ static void opProgress(uint32_t bytes, uint32_t total) {
   uint32_t ms = millis() - op.xferT0;
   evrLockGive();
   if (after > before && after < 4)
-    evr(M_UPDATE, S_ACT_LO, "XFER_PROGRESS", "Node %s: %u%% sent (%lu of %lu bytes, %.2f KB/s)", opNode(), after * 25,
+    evr(M_UPDATE, S_ACT_LO, "XFER_PROGRESS", "%s: %u%% %s (%lu of %lu bytes, %.2f KB/s)", opWho(), after * 25, strlen(op.mac) == 17 ? "sent" : "downloaded",
         (unsigned long)bytes, (unsigned long)total, ms ? bytes / 1.024f / ms : 0.0f);
 }
 
@@ -214,7 +220,7 @@ static void opEnd(bool ok, uint8_t sev, const char *fmt, ...) {
   float secs = (op.t1 - op.t0) / 1000.0f;
   if (op.routine) opChk = op; else opUpd = op;
   evrLockGive();
-  evrQ(M_UPDATE, sev, ok ? "OP_DONE" : "OP_FAILED", opQuiet(sev), "%s, node %s: %s (%.0f s)", op.what, opNode(), r, secs);
+  evrQ(M_UPDATE, sev, ok ? "OP_DONE" : "OP_FAILED", opQuiet(sev), "%s, %s: %s (%.0f s)", opWho(), op.what, r, secs);
 }
 
 // After a good transfer: the update's last step waits for the node's next check to report the new version.

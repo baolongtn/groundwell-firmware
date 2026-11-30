@@ -101,7 +101,9 @@ const SEV=['DIAGNOSTIC','ACTIVITY_LO','ACTIVITY_HI','COMMAND','WARNING_LO','WARN
 const MODS=[['NODE','Nodes'],['BLE','Bluetooth'],['SENSORS','Hub sensors'],['HUB','Hub'],['WIFI','Wi-Fi'],['CLOUD','Cloud'],['UPDATE','Node updates'],['OPERATOR','You']];
 // The steps the hub runs (evr.h, GroundwellHub.ino nodeCheck/nodeTransfer, node_dfu.h): the ones still to come show as waiting.
 const P0=['Connect during its broadcast','Read its version and state'],P1=['Connect to its bootloader','Send the size; it erases flash','Send the update header','Send the firmware','Bootloader checks the image','Activate the new firmware','Check that the new firmware started'];
-const PLAN={Update:P0.concat(['Prove the link key','Check its battery','Ask it to start its bootloader'],P1),Link:P0.concat(['Write this hub\'s link key','Prove the link key']),Recover:P1};
+const PLAN={Update:P0.concat(['Prove the link key','Check its battery','Ask it to start its bootloader'],P1),Link:P0.concat(['Write this hub\'s link key','Prove the link key']),Recover:P1,
+ Hub:['Download it from the cloud','Check its signature','Install it in the spare slot','Restart into it'],Node:['Download it from the cloud','Check its signature','Keep it for the node updates']};
+const who=o=>o.node=='hub'?'':', node '+esc(o.node.slice(-8));   // the hub's own updates (v0.14.0) are about the hub
 function ago(s){if(s==null||s<0)return'never';if(s<90)return s+' s ago';if(s<5400)return Math.round(s/60)+' min ago';if(s<172800)return(s/3600).toFixed(1)+' h ago';return Math.round(s/86400)+' d ago'}
 function dur(s){if(s==null||s<0)return'?';const d=Math.floor(s/86400),h=Math.floor(s%86400/3600),m=Math.floor(s%3600/60);return(d?d+' d ':'')+(d||h?h+' h ':'')+m+' min'}
 function mins(s){return s<90?Math.round(s)+' s':Math.round(s/60)+' min'}
@@ -125,13 +127,13 @@ function stepsOf(o,live){
 function opHtml(o,live,d){
  const st=stepsOf(o,live),done=st.filter(x=>x.st>=2).length,run=st.find(x=>x.st==1),fail=st.find(x=>x.st==3);
  const I=['○','●','✓','✗','!'],cls=live?'':o.ok?(st.some(x=>x.st==0)?'':' ok'):' bad';
- let h='<div class="op'+cls+'"><h3>'+esc(o.what)+', node '+esc(o.node.slice(-8))+'</h3><div class=small>';
+ let h='<div class="op'+cls+'"><h3>'+esc(o.what)+who(o)+'</h3><div class=small>';
  if(live)h+='Running for '+secs(o.startS*1000)+(run?' · step '+(st.indexOf(run)+1)+' of '+st.length+': '+esc(run.n):'')+' · '+done+' confirmed';
  else h+=(o.ok?'':'<b style="color:#c9573b">Failed</b> · ')+'Ended '+ago(o.endS)+' after '+secs((o.startS-o.endS)*1000)+': '+esc(o.result);
  h+='</div><ol class=steps>';
  st.forEach(x=>{
   let extra='';
-  if(x.st==1&&x.n=='Send the firmware'&&o.total){const p=o.bytes/o.total,r=o.xferMs?o.bytes/o.xferMs:0,left=r?(o.total-o.bytes)/r:0;
+  if(x.st==1&&(x.n=='Send the firmware'||x.n=='Download it from the cloud')&&o.total){const p=o.bytes/o.total,r=o.xferMs?o.bytes/o.xferMs:0,left=r?(o.total-o.bytes)/r:0;
    extra='<div class=bar><i style="width:'+(100*p).toFixed(1)+'%"></i></div><div class=d>'+Math.floor(100*p)+'% · '+kb(o.bytes)+' of '+kb(o.total)+(r?' · '+(r/1.024).toFixed(2)+' KB/s · about '+secs(left)+' left':'')+'</div>'}
   h+='<li class=s'+x.st+'><span class=i>'+I[x.st]+'</span><div>'+esc(x.n)+(x.d?'<div class=d>'+esc(x.d)+'</div>':x.st==1&&!extra?'<div class=d>working on it…</div>':'')+extra+'</div><span class=t>'+(x.st&&x.ms?secs(x.ms):'')+'</span></li>'});
  return h+'</ol>'+(fail&&!live?'<div class=small>The record of each step is in the event records below (module UPDATE).</div>':'')+'</div>';
@@ -142,7 +144,7 @@ function opPanel(d){
  else if(o&&o.active)h+='<div class="op idle"><b>Checking node '+esc(o.node.slice(-8))+'</b> <span class=small>(a routine check: its steps go to Serial Monitor)</span></div>';
  if(u&&!(o&&o.active&&o.loud&&o.startS<=u.startS)){
   const wait=u.steps.length&&u.steps[u.steps.length-1].st==0,fresh=u.endS<3600||!u.ok||wait;
-  h+='<details'+(fresh?' open':'')+'><summary class=small>Last update, link or recovery: '+esc(u.what)+', node '+esc(u.node.slice(-8))+', '+(wait?'waiting to confirm':u.ok?'done':'failed')+' '+ago(u.endS)+'</summary>'+opHtml(u,false,d)+'</details>';
+  h+='<details'+(fresh?' open':'')+'><summary class=small>Last update, link or recovery: '+esc(u.what)+who(u)+', '+(wait?'waiting to confirm':u.ok?'done':'failed')+' '+ago(u.endS)+'</summary>'+opHtml(u,false,d)+'</details>';
  }
  if(c&&!c.active)h+='<details><summary class=small>Last routine check: node '+esc(c.node.slice(-8))+', '+ago(c.endS)+': '+esc(c.result)+'</summary>'+opHtml(c,false,d)+'</details>';
  return h||'<div class="op idle small">No node check, link or update since the hub started. Each node is checked when it is first heard and then once a day. When this hub carries newer node firmware, the update starts by itself and shows here step by step.</div>';
@@ -272,7 +274,9 @@ function evaluate(d){
  if(d.uptimeS>120&&all===0&&b.scanning)add(2,'Bluetooth','Hears nothing at all, from any device','The radio isn\'t receiving: check the antenna setting (USE_EXTERNAL_ANTENNA) and restart the hub.');
  if(d.uptimeS>120&&!radio.length)add(s.on?-1:1,'Bluetooth','No node heard yet',s.on?'Fine if the hub\'s own sensors are all you have.':'Power a node near the hub and press its reset button.');
  // hub
- if(!E.bundled)add(1,'Hub','This hub build carries no node firmware, so it can\'t update nodes','Use the GitHub build, or bundle it with tools/make_node_fw_h.py.');
+ if(!E.bundled)add(radio.some(n=>n.conn)?1:-1,'Hub','No node firmware yet, so nodes are checked but not updated','Install a release on the cloud dashboard (Updates), or upload node-fw.bin on /update.');
+ if(!h.fwKey)add(-1,'Hub','Built without the release key: no updates from the cloud','Use the GitHub build: it builds the key in.');
+ if(h.cfw&&h.cfw.err)add(h.cfw.fails>=3?2:1,'Hub','Update from the cloud: '+h.cfw.err,h.cfw.st);
  if(h.heapBlock<20480)add(2,'Hub','Largest free memory block '+kb(h.heapBlock)+': too small for a secure upload','Restart the hub and download a snapshot if it comes back.');
  else if(h.heapMin<50000)add(1,'Hub','Free memory dipped to '+kb(h.heapMin)+' (uploads need about 50 KB)','Watch it; a steady fall means a leak worth reporting.');
  if(/crash|watchdog|brownout/.test(h.reset))add(1,'Hub','Last restart: '+h.reset,h.reset=='brownout'?'The power supply sagged: try another USB cable or charger.':'Download a snapshot and report it.');
@@ -329,7 +333,9 @@ function render(d){
  const h=d.hub,s=h.sens,w=d.wifi,b=d.ble,c=d.cloud;
  $('hub').innerHTML=kv([['Firmware',esc(h.fw)+(h.trial?' (on trial)':'')],['Slot',esc(h.slot)+', '+kb(h.sketch)+' of '+kb(h.slotSize)],
   ['Uptime',dur(d.uptimeS)],['Last restart',esc(h.reset)],['Free memory',kb(h.heap)+' (lowest '+kb(h.heapMin)+', largest block '+kb(h.heapBlock)+')'],
-  ['Node firmware carried',h.nodeFw?esc(h.nodeFw)+' ('+kb(h.nodeFwLen)+')':'none'],h.note?['Last update',esc(h.note)]:null,
+  ['Node firmware',h.nodeFw?esc(h.nodeFw)+' ('+kb(h.nodeFwLen)+', '+esc(h.nodeFwFrom)+')':'none yet'],
+  ['Release key',h.fwKey?'<span class=mono>'+esc(h.fwKey)+'</span>':dot(false,true)+'none built in: no updates from the cloud'],
+  ['Cloud updates',h.cfw?esc(h.cfw.st)+(h.cfw.tag?' <span class=small>(release '+esc(h.cfw.tag)+')</span>':''):'?'],h.note?['Last update',esc(h.note)]:null,
   h.crash?['Crash on record',esc(h.crash)+' <span class=small>('+(h.crashMine?'this firmware':'another build')+')</span>']:null,
   ['Clock',c.clock?new Date(d.epoch*1000).toLocaleString():dot(false)+'not set yet (no internet time)']]);
  $('sens').innerHTML=s.on?kv([['Address',esc(s.mac)+' (shown as a node)'],['Fitted','capacitive probe'+(s.dht?', DHT11':'')+(s.ldr?', photoresistor':'')+(s.i2c?', I2C bus':'')],

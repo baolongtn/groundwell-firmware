@@ -10,7 +10,15 @@
   LTR390 / VEML7700 / GL5539 light, LTR390 UV                                                air + light history, once a minute
 ```
 
-**Versions:** node firmware v0.13.5 (XIAO and the Nano ESP32 test node), hub firmware v0.13.7 (the hub updates its nodes for you, section 6; diagnostics, event records and health checks, section 5; sensors on the hub, section 4b), cloud v0.9 (one new column, added automatically on first use; no migration step). The node reads light from the GL5539 photoresistor by default; set `LIGHT_SENSOR` to `LIGHT_I2C` in the node sketch for I2C sensors (section 1b).
+**Versions:** node firmware v0.13.5 (XIAO and the Nano ESP32 test node), hub firmware v0.14.0 (updates from anywhere, from the cloud dashboard, section 6; the hub updates its nodes for you, section 6; diagnostics, event records and health checks, section 5; sensors on the hub, section 4b), cloud v0.9 (one new column, added automatically on first use; no migration step). The node reads light from the GL5539 photoresistor by default; set `LIGHT_SENSOR` to `LIGHT_I2C` in the node sketch for I2C sensors (section 1b).
+
+**New in v0.14.0 (hub, cloud, build): updates from anywhere**
+- **Install from the cloud dashboard.** Admin view > **Hub and updates** shows the hub's firmware, the node firmware it carries, each node's version and the newest release. **Install** asks the hub for it; the hub picks it up in its next upload (within a minute), from any network. Section 6.
+- **Signed releases.** Every build signs the hub image and the node firmware with the GROUNDWELL release key (ECDSA P-256), and builds the key's public half into the hub. The hub installs only what that key signed, whatever the cloud or the network between hands it. The key lives only in a GitHub secret.
+- **A release on every version bump.** A push to `main` that changes the hub's or the node's version publishes a GitHub release: `GroundwellHub.ino.bin`, `node-fw.bin` and `release.json`. The cloud serves the newest one.
+- **The node firmware is no longer inside the hub.** It comes as a signed `node-fw.bin` that the hub keeps in its spare update slot, fetched with a release or uploaded on `/update`. The hub image is about 137 KB smaller, so there is room again.
+- **Watch it on /diag.** A hub update from the cloud runs as a checklist like a node update (download, signature, install, restart), and the page stays live while it downloads.
+- **One-time setup:** make the release key and add it as a GitHub secret before the release is merged; then install 0.14.0 on the hub once at home. Section 6.
 
 **New in v0.13.7 (hub): from the first update watched on /diag**
 
@@ -553,11 +561,34 @@ The hourly scoring reads hourly roll-ups only: about 5,000 rows per pot per run,
 
 ## 6. Update over the air
 
-Firmware files come from the GitHub build: every push to `groundwell-firmware` builds both boards. Open the repo > **Actions** > latest run > **Artifacts**, and unzip it.
+Firmware files come from the GitHub build: every push to `groundwell-firmware` builds both boards. Open the repo > **Actions** > latest run > **Artifacts**, and unzip it. Each version bump merged to `main` is also published as a signed release (repo > **Releases**), which the cloud dashboard installs from anywhere (below).
+
+### From anywhere: the cloud dashboard (hub 0.14.0 and later)
+
+1. Open the cloud dashboard and switch to **Admin** (top right).
+2. Under the garden, **Hub and updates** shows the hub's firmware, the node firmware it carries, each node's version and the newest release.
+3. Press **Install** on the release. The hub learns about it in its next upload (within a minute), downloads it, checks the signature and installs it. A hub update restarts the hub onto the new firmware, on trial (below). After the trial passes (about 10 minutes), the hub fetches the release's node firmware and updates each node over Bluetooth, about 3 minutes each.
+4. The card shows each stage and any problem in plain words. `/diag` on the hub shows the same as a checklist, step by step.
+
+- **Only signed firmware goes in.** The hub checks the release key's signature on everything it gets from the cloud or on `/update` as `node-fw.bin`, and refuses anything else, whoever sends it. A failed download or check leaves the hub as it was and tries again in 30 minutes, 3 times per release.
+- **No downgrades from the cloud.** The hub only installs versions newer than its own.
+- **Cancel** stops a release the hub hasn't started on.
+
+**One-time setup (needs the PC once):**
+
+1. **Make the release key.** In Git Bash (it comes with Git for Windows), run `openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256`. It prints the key, from `-----BEGIN PRIVATE KEY-----` to `-----END PRIVATE KEY-----`. (Or `python tools/fw_sign.py keygen`, which does the same.)
+2. **Store it in GitHub, and nowhere else.** groundwell-firmware > **Settings** > **Secrets and variables** > **Actions** > **New repository secret**. Name: `FW_SIGNING_KEY`. Paste the whole key, BEGIN and END lines included. Save, then close Git Bash. Don't save the key to a file.
+3. **Merge the firmware release.** The build on `main` signs it, builds the key's public half into the hub and publishes the GitHub release. If the key was added after the merge: **Actions** > **build** > **Run workflow** on `main` publishes it.
+4. **Install hub 0.14.0 once at home,** on `/update` with `GroundwellHub.ino.bin` from the release. A hub before 0.14.0 can't fetch from the cloud.
+5. **Install that release on the dashboard,** so the hub fetches its node firmware. From then on, every release installs from anywhere.
+
+- **If the key is ever lost or leaked:** make a new one and replace the secret. Hubs only trust the key they were built with, so the next hub update goes through `/update` at home once.
+- **A hub built without the key** (Arduino IDE, or a build before the secret existed) says so on `/diag` and refuses updates from the cloud. `/update` still works.
 
 | File | What it's for |
 |---|---|
-| `GroundwellHub.ino.bin` | Hub update over Wi-Fi (`/update`) |
+| `GroundwellHub.ino.bin` | Hub update over Wi-Fi (`/update`), and in each release |
+| `node-fw.bin` | Node firmware for the hub, signed (releases, and builds with the key): `/update` > Node firmware |
 | `GroundwellHub.ino.merged.bin` | Hub first flash over USB with the web flasher (address 0) |
 | `GroundwellHub-crashtest.bin` | Rollback test: a hub build that crashes 20 s after every boot |
 | `GroundwellNode.ino.zip` | Node update over Bluetooth (nRF Connect) |
@@ -580,7 +611,7 @@ Firmware files come from the GitHub build: every push to `groundwell-firmware` b
 
 ### Nodes: the hub updates them
 
-The hub carries the node firmware inside its own. Update the hub and it brings every node up to the same version over Bluetooth, one node at a time.
+The hub keeps a signed node firmware (`node-fw.bin`) in its spare update slot: from a release installed on the cloud dashboard, or uploaded on `/update` > **Node firmware**. It brings every node up to that version over Bluetooth, one node at a time. (Before v0.14.0 the node firmware was built into the hub.)
 
 - **What happens:** about a minute after the hub starts, it checks each node during one of its bursts (one a minute). A node on older firmware gets the new one: it hands over to its bootloader, the hub sends the file (1 to 2 minutes), and the node restarts with its calibration intact. After that the hub checks each node once a day.
 - **Linking:** a node only accepts updates from the hub it's linked to. A node links to the hub that reaches it in the **10 minutes after its power-up or a reset**; the hub does this on its own. A node linked to another hub, or never linked, shows "press its reset button": press it once and the hub links it within a minute.
@@ -588,7 +619,8 @@ The hub carries the node firmware inside its own. Update the hub and it brings e
 - **Where to watch:** `http://plants.local/diag` shows the update as a checklist, each step confirmed as it goes (section 5). `http://plants.local/update` has a **Nodes** table (firmware and status for each), and the Admin view of the dashboard shows the same on each card. Serial Monitor on the hub prints every step as an `EVR` line.
 - **If an update fails,** the node goes back to its old firmware and the hub tries again later (10 minutes, then longer gaps), with the smaller packet size older bootloaders need. If a node doesn't come back at all, the hub looks for its bootloader and finishes the job. After 4 failures it says "flash it over USB".
 - **Nodes on v0.9.1** only accept connections in their 10-minute window. After the hub is on v0.10, press each one's reset button once; the hub updates it, then links it.
-- **Building the hub yourself:** the GitHub build bundles the node firmware automatically. In Arduino IDE, export the node first (Sketch > Export Compiled Binary), then run `python tools/make_node_fw_h.py node/GroundwellNode/build/<board folder>/GroundwellNode.ino.zip` before compiling the hub. Without that file the hub still checks and links nodes, but doesn't update them.
+- **The spare slot is shared.** A hub update writes it, so the node firmware is fetched again afterwards, and only once the hub's trial has passed: until then the slot holds the old hub firmware to go back to.
+- **Building the hub yourself:** Arduino IDE builds have no release key (they refuse cloud updates) and no node firmware: upload `node-fw.bin` on `/update`, or bundle one into the hub the old way with `python tools/make_node_fw_h.py node/GroundwellNode/build/<board folder>/GroundwellNode.ino.zip` before compiling. A kept `node-fw.bin` that is newer wins.
 
 ### Nodes: from a phone
 
@@ -596,6 +628,7 @@ Still works, for a node the hub can't reach: press its reset button once, then i
 
 ## Verified before release
 
+- **v0.14.0 signed updates:** `tools/fw_sign_test.cpp` builds the hub's `fw_sign.h` against mbedtls and checks what `tools/fw_sign.py` signs: a hub image and a node bundle pass; one flipped bit, one byte short, another version, another key, an altered signature, a changed header hash, a cut-short bundle and a hub signature used for a node bundle are all refused (18 checks; the GitHub build repeats them on every real release it signs). The cloud's routes ran locally (`wrangler dev`) against a throwaway signed release served like GitHub's: Install, the upload reply, both downloads with the ingest key (bad tags, file names and keys refused), fixed lengths and hashes, and the hub's own check on what came through the Worker (16 checks). The dashboard card was checked in Chrome in four states. Not yet run on hardware: the download into the spare slot, the mapped node firmware and a full cloud update.
 - **v0.13.6 hub diagnostics:** `tools/evr_test.cpp` runs the hub's `evr.h`: records are numbered and counted per module and severity; they survive a watchdog reset and a software restart, with the numbering carried on, but not a power cut or a damaged ring; the ring keeps the newest 100 (90 from v0.13.7); a routine check keeps only its result and a missed broadcast stays quiet; an update's steps are dispatched and confirmed in order, with progress records at 25, 50 and 75%; the next check confirms the new version, another node's check doesn't, and an old version marks the update failed; a failed update waits for no confirmation; long text is cut to fit. `tools/node_dfu_test.cpp` checks that a transfer reports its 5 steps, each confirmed with what was seen, that a failed transfer stops at "Send the firmware" unconfirmed, and that a bootloader restart shows as its own step. The diagnostics page script parses and was run in Node with a stand-in page against a live update (step 9 of 13, 47%, time left, waiting steps), a finished one waiting to confirm, and records across a restart (the "Hub restarted here" line, the warnings filter). Not yet run on hardware.
 - **v0.13 node and hub:** the host tests (with new hub packet cases for old packets, a restart, the 255 wrap and a restart with missed readings) and the shared-code check pass, the diagnostics page script parses, and the GitHub build compiles the XIAO node, both Nano ESP32 test-node packages and the hub (with the node firmware inside) against the real board packages. Not yet run on hardware: the QSPI flash command, the DHT11 on D3 and the battery figures above need a bench check ("Running on a battery").
 - **v0.12 hub, compiled against the real ESP32 core** (esp32 3.3.13, board XIAO_ESP32C6, the two-slot size limit): no new warnings (the 6 it prints were in v0.11.1 too). 1,792,555 bytes without the node firmware; with a 160 KB stand-in node firmware bundled, 1,956,469 of 1,966,080 bytes, so a node firmware up to about 169 KB fits. The rollback test build fits too. With a 185 KB stand-in, the GitHub build's fallback leaves the I2C sensors out and lands at about 1,951,000 bytes.
