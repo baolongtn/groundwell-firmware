@@ -10,7 +10,7 @@
   LTR390 / VEML7700 / GL5539 light, LTR390 UV                                                air + light history, once a minute
 ```
 
-**Versions:** node firmware v0.13.5 (XIAO and the Nano ESP32 test node), hub firmware v0.14.0 (updates from anywhere, from the cloud dashboard, section 6; the hub updates its nodes for you, section 6; diagnostics, event records and health checks, section 5; sensors on the hub, section 4b), cloud v0.9 (one new column, added automatically on first use; no migration step). The node reads light from the GL5539 photoresistor by default; set `LIGHT_SENSOR` to `LIGHT_I2C` in the node sketch for I2C sensors (section 1b).
+**Versions:** node firmware v0.13.5 (XIAO and the Nano ESP32 test node), hub firmware v0.14.1 (updates from anywhere, from the cloud dashboard, section 6; the hub updates its nodes for you, section 6; diagnostics, event records and health checks, section 5; sensors on the hub, section 4b), cloud v0.9 (one new column, added automatically on first use; no migration step). The node reads light from the GL5539 photoresistor by default; set `LIGHT_SENSOR` to `LIGHT_I2C` in the node sketch for I2C sensors (section 1b).
 
 **New in v0.14.0 (hub, cloud, build): updates from anywhere**
 - **Install from the cloud dashboard.** Admin view > **Hub and updates** shows the hub's firmware, the node firmware it carries, each node's version and the newest release. **Install** asks the hub for it; the hub picks it up in its next upload (within a minute), from any network. Section 6.

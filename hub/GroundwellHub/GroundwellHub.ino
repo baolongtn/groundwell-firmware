@@ -1,5 +1,6 @@
 /*
-  GROUNDWELL hub v0.14.0
+  GROUNDWELL hub v0.14.1
+  v0.14.1: no functional change. A small test release for the cloud update path (the cloud admin site's rollout and Hub page install).
   Board: Seeed XIAO ESP32-C6, Arduino core "esp32 by Espressif Systems" 3.x (NOT 4.x: it replaced the BLE API),
          board "XIAO_ESP32C6", Tools > Partition Scheme: "Huge APP (3MB No OTA/1MB SPIFFS)".
          The menu only sets the IDE's size check: partitions.csv in this folder replaces the layout with two
@@ -177,9 +178,9 @@ static const size_t FW_PUBKEY_LEN = GW_FW_KEY ? sizeof FW_PUBKEY : 0;
   #define GW_CRASH_TEST 0      // 1 = rollback test build: crashes 20 s after every boot (the GitHub build makes one)
 #endif
 #if GW_CRASH_TEST
-  #define GW_FW_VERSION "0.14.0-crashtest"
+  #define GW_FW_VERSION "0.14.1-crashtest"
 #else
-  #define GW_FW_VERSION "0.14.0"
+  #define GW_FW_VERSION "0.14.1"
 #endif
 static const char *FW_VERSION = GW_FW_VERSION;
 // Optional secrets.h (git-ignored): WIFI_SSID, WIFI_PASS, CLOUD_URL, INGEST_KEY and optionally OTA_PASS.
