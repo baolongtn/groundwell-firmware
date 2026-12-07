@@ -1,5 +1,5 @@
 # Fake GROUNDWELL node (firmware 0.6 / 0.9 serial protocol) on a pseudo-terminal, for testing factory_cal.py on Linux or macOS.
-# Usage: python3 fake_node_pty.py good|fast|bad_probe|v09|hub|hub_off   (hub: a 0.12 hub with its own probe; hub_off: its sensors switched off)   (prints the port; then run factory_cal.py --port <it> --auto 2 --cadence-s 3)
+# Usage: python3 fake_node_pty.py good|fast|bad_probe|v09|hub|hub_off|evt1 (evt1: an EVT1 board for evt1_station.py; READ replies follow a fixed script, see EVT1_SCRIPT)   (hub: a 0.12 hub with its own probe; hub_off: its sensors switched off)   (prints the port; then run factory_cal.py --port <it> --auto 2 --cadence-s 3)
 import os, pty, sys, time, select, random
 scen = sys.argv[1]
 master, slave = pty.openpty()
@@ -7,6 +7,13 @@ import tty; tty.setraw(slave)
 print(os.ttyname(slave), flush=True)
 AIR, WATER = 3115, (2800 if scen == 'bad_probe' else 1450)
 medium, cal, pend, pid, after = 'air', None, {}, 0, 0
+# EVT1 (v0.14): state for SELFTEST / READ / CAL EC / CAL LUX / CAL AIRT / CAL SOILT / CAL SHOW
+ec_k, lux_scale, airt_off, soilt_off, reads = None, 1.0, 0.0, 0.0, 0
+# One tuple per READ, in the order evt1_station.py ec light temp asks (after selftest):
+#   (ec_us, lux_raw, air_c_raw, rh, soil_c_raw)  ec: 1413, 84, 12880 | light: level 2 (5x), dark | temp
+EVT1_SCRIPT = [(1413, 400, 24.62, 33.4, 23.0), (84, 400, 24.62, 33.4, 23.0), (12880, 400, 24.62, 33.4, 23.0),
+               (0, 2000, 24.62, 33.4, 23.0), (0, 0.1, 24.62, 33.4, 23.0), (0, 400, 24.62, 33.4, 23.0)]
+def evt1_mask(): return (1 if cal else 0) | (2 if ec_k else 0) | (4 if lux_scale != 1.0 else 0) | (8 if airt_off else 0) | (16 if soilt_off else 0)
 dt_claim = 400 if scen == 'fast' else 30000 if scen in ('v09', 'hub') else 5000   # v09 and hub: 30 s until FAST
 def w(s): os.write(master, (s + "\r\n").encode())
 def raw(): return (AIR if medium == 'air' else WATER) + random.randint(-2, 2)
@@ -18,13 +25,33 @@ while True:
         while b"\n" in buf:
             line, buf = buf.split(b"\n", 1); cmd = line.decode().strip().upper()
             if scen == 'hub_off': w('ERR hub sensors are off: tick "Sensors wired to this hub" at http://plants.local/setup'); continue
-            if cmd == 'INFO': w(f"INFO fw={'0.12.0' if scen == 'hub' else '0.9.0' if scen == 'v09' else '0.6.0'} mac=AA:BB:CC:DD:1F:C1 " + ("board=hub " if scen == 'hub' else "") + f"interval_ms={dt_claim} light=ldr " + (f"cal=yes air={cal[0]} water={cal[1]} OK" if cal else "cal=no OK"))
+            if cmd == 'INFO': w(f"INFO fw={'0.12.0' if scen == 'hub' else '0.9.0' if scen == 'v09' else '0.14.0-evt1' if scen == 'evt1' else '0.6.0'} mac=AA:BB:CC:DD:1F:C1 " + ("board=hub " if scen == 'hub' else "board=evt1 " if scen == 'evt1' else "") + f"interval_ms={dt_claim} light=ldr " + (f"cal=yes air={cal[0]} water={cal[1]} OK" if cal else "cal=no OK"))
             elif cmd == 'FAST':   # like the real node: the reading already scheduled still comes 30 s after the last one
                 if cal:                # the script re-sends FAST before each check: the second one is the air check
                     after += 1
                     if after >= 2: medium = 'air'
                 if scen in ('v09', 'hub'): fast_next = True; w("FAST interval_ms=5000 for_s=300 OK")
                 else: w("ERR unknown command: FAST")
+            elif scen == 'evt1' and cmd == 'SELFTEST':
+                for ln in ("supply    PASS vdd=3.290 V", "sht40     PASS answers at 0x44", "air       PASS 24.62 C 33.4 %RH", "veml6030  PASS answers at 0x10",
+                           "light     PASS 3.1 lux", "electrode PASS count 3010 in air (expected 1800 to 4000)", "ec pads   PASS open in air: no leakage",
+                           "soil ntc  PASS 23.0 C", "button    PASS reads high (not pressed)"): w("SELFTEST " + ln)
+                w(f"SELFTEST RESULT PASS fails=0 fw=0.14.0-evt1 mask={evt1_mask():02x}")
+            elif scen == 'evt1' and cmd.startswith('READ'):
+                e, lx, ta, rh, ts = EVT1_SCRIPT[min(reads, len(EVT1_SCRIPT) - 1)]; reads += 1
+                w(f"READ n=5 vdd=3.290 cap=3010.0 air_c_raw={ta:.2f} air_c={ta + airt_off:.2f} rh={rh:.2f} lux_raw={lx:.1f} lux={lx * lux_scale:.1f} "
+                  + (f"ec_ohms={int(2000 * 1413 / e)} ec_us={e} " if e else "ec_ohms=open ec_us=0 ") + f"soil_c_raw={ts:.2f} soil_c={ts + soilt_off:.2f} nlux=5 nair=5 nsoil=5 OK")
+            elif scen == 'evt1' and cmd.startswith('CAL EC '):
+                ec_k = 2.8260; w(f"CAL EC PASS k={ec_k:.4f} ohms=2000 temp=25.0 standard={cmd.split()[2]} saved")
+            elif scen == 'evt1' and cmd.startswith('CAL LUX '):
+                ref = float(cmd.split()[2]); lux_scale = ref / 400.0; w(f"CAL LUX PASS scale={lux_scale:.4f} measured=400.0 ref={ref:.1f} saved")
+            elif scen == 'evt1' and cmd.startswith(('CAL AIRT ', 'CAL SOILT ')):
+                soil = cmd.startswith('CAL SOILT'); ref = float(cmd.split()[2]); meas = 23.0 if soil else 24.62
+                if soil: soilt_off = ref - meas
+                else: airt_off = ref - meas
+                w(f"CAL {'SOILT' if soil else 'AIRT'} PASS offset={ref - meas:+.2f} measured={meas:.2f} ref={ref:.2f} saved")
+            elif scen == 'evt1' and cmd == 'CAL SHOW':
+                w(f"CAL SHOW moist={'yes' if cal else 'no'} ec={'yes' if ec_k else 'no'} lux={'yes' if lux_scale != 1.0 else 'no'} mask={evt1_mask():02x} OK")
             elif cmd in ('CAL AIR', 'CAL WATER'):
                 medium = 'air' if cmd == 'CAL AIR' else 'water'; time.sleep(1)
                 v = raw(); pend[medium] = v; w(f"CAL {medium.upper()} mean={v}.0 sd=1.1 n=20 OK")

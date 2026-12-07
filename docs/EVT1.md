@@ -1,0 +1,70 @@
+# EVT1 board: flash, bring up and calibrate
+
+For the GROUNDWELL EVT1 board, rev 0.4 (XIAO nRF52840 Plus, CR2032, SHT40, VEML6030, moisture electrode, soil EC pads, soil NTC, button). Node firmware v0.14.0 or later, built with `GW_BOARD=BOARD_EVT1`. Every limit below is **provisional** until the first boards give real spreads; tighten them from `evt1_log.csv` and say so here.
+
+Status when this was written (2026-12-06): firmware and the station script pass their host tests and compile in CI, but nothing has run on a real EVT1 board yet. Rev 0.4 is not ordered.
+
+## What you need
+
+| Item | For |
+|---|---|
+| USB cable, a computer with Python 3 and `pip install pyserial` | everything (close Arduino Serial Monitor first) |
+| `GroundwellNode-evt1.uf2` from the release or CI artifact | flashing |
+| Two beakers of deionized water, a clean towel | moisture |
+| Conductivity standards: 84, 1413 and 12,880 uS/cm, at room temperature | EC |
+| Reference lux meter, steady lamp, dark box | light |
+| Reference thermometer (0.1 C), still-air spot, small water bath, reference hygrometer or saturated-salt jars (33% MgCl2, 75% NaCl) | temperature, humidity |
+| Optional: Nordic PPK2 on JP1 | sleep current (once, on the first board) |
+
+## Per-board process
+
+1. **Look.** Solder jumper JP2 (24 MHz oscillator option) open, stake clean, no flux residue on the EC pads. Fit the CR2032 last.
+2. **Flash over USB.** Double-tap reset, drop the UF2 on the XIAO drive. The first line on the serial port should say `fw=0.14.0-evt1`. (OTA to EVT1 boards waits until the first signed release that carries an EVT1 image; the hub refuses to put breadboard firmware on a `-evt1` node.)
+3. **Run the station:** `python tools/evt1_station.py --operator YOU`. It walks the stages below and appends one row per stage to `evt1_log.csv`. A single stage can be rerun by name (`evt1_station.py ec`).
+4. **Label** the board with its MAC and the date once every stage says PASS and the final line reads `calibration mask` with bits 07 or more set.
+5. **Radio check.** Put the board next to a hub for 5 minutes: the dashboard shows the node, moisture, EC, soil temperature, air, humidity and lux, and the diag line shows `brd=evt1`.
+
+### Stages
+
+| Stage | What it does | PASS means |
+|---|---|---|
+| `selftest` | Supply, SHT40, air read, VEML6030, light, electrode in air, EC pads open and not shorted, NTC, button. In air, stake dry. | every check PASS (a WARN is allowed, read it) |
+| `moist` | The existing air/water calibration (`factory_cal.py`): `CAL AIR`, `CAL WATER`, verify in water at 95% or more and in air at 5% or less. EVT1 limits: air count 1800 to 4000, water 200 to 3200, span 400 or more. | stored and verified |
+| `ec` | `CAL EC 1413` in the 1413 standard (stores the cell constant K), then verify at 1413, 84 and 12,880 uS/cm with 2% per C compensation. Limits: 3%, 20%, 12%. Stake in to the soil line (the seal band), 2 cm from the beaker walls, no bubbles. Rinse and blot between standards. | all three within limits |
+| `light` | `CAL LUX <ref>` with the board in its case under a steady lamp beside the reference meter (stores a 1-point scale, allowed 0.2 to 8), then verify at a second level 5 to 20 times away (within 10%) and in the dark box (under 1 lx). | scale stored, linearity and dark OK |
+| `temp` | Air and soil temperature against references after 30 idle minutes: within 0.5 C leave alone; up to 1.5 C air or 2.0 C soil stores an offset (`CAL AIRT`, `CAL SOILT`); beyond that the unit fails. Humidity within 3 %RH of the reference. | within limits |
+
+## Calibration policy: what is per unit and why
+
+| Channel | Per-unit step | Why |
+|---|---|---|
+| Soil moisture | Air and water two-point (`CAL AIR`, `CAL WATER`) | Electrode and peak-detector spread is large |
+| Soil EC | Cell constant K at 1413 uS/cm (`CAL EC 1413`) plus verify at 84 and 12,880 | Pad geometry and plating set K; decide per-unit versus one lot constant after the first 10 boards show the spread |
+| Light | 1-point scale through the real case (`CAL LUX`) | The light pipe transmission dominates the error; the part itself is about 10% |
+| Air temperature | Verify; offset only if 0.5 to 1.5 C off | SHT40 is factory calibrated |
+| Soil temperature | Verify; offset only if 0.5 to 2.0 C off | NTC 10k B3380 tolerance plus self-heating |
+| Humidity | Verify only; a miss fails the unit | SHT40 is factory calibrated; a miss means flux, contamination or a damaged part, which a per-unit offset would hide |
+
+Commands on the node (serial, 115200): `SELFTEST`, `READ [n]` (raw and calibrated values), `CAL SHOW`, `CAL AIR`, `CAL WATER`, `CAL EC <uS/cm>`, `CAL LUX <lux>`, `CAL AIRT <C>`, `CAL SOILT <C>`, each of those with `CLEAR`, and `CAL CLEAR ALL`. The calibration mask (CAL SHOW, SELFTEST result, `cm=` in the diag line): bit 1 moisture, 2 EC, 4 light, 8 air offset, 16 soil offset.
+
+## Behaviours worth knowing
+
+- One reading per sensor per wake. Soil EC and soil temperature are sent on every reading, not alternately.
+- The button is polled every 250 ms rather than interrupt driven (the core's GPIO interrupt costs about 11 uA asleep); a press starts a fast-reading window.
+- Light is skipped below 2.55 V supply (the VEML6030 needs 2.5 V). Expect light to drop out first as the coin cell ages.
+- D10 is the oscillator enable and is held low. DHT support is compiled out on EVT1.
+- Moisture count is supply dependent; `MOIST_VDD_SLOPE` is 0 until measured.
+
+## Open items (do on the first boards)
+
+1. PPK2 sleep current at JP1 (target about 5 uA sleeping, 2.8 to 4 years at one reading per 30 min).
+2. Supply sweep 2.0 to 3.3 V of the electrode count in air and in water, then set `MOIST_VDD_SLOPE`.
+3. Electrode versus EC cross-sensitivity at 0.5, 2 and 5.3 MHz (see the feed-level notes).
+4. EC K spread across boards, then pick per-unit or lot constant. Tighten every limit from `evt1_log.csv`.
+5. Light calibration with the real production case, not the bench pipe.
+6. Oscillator-mode firmware (JP2 fitted) is not written.
+7. Hub and cloud for a 30-minute cadence: `NODE_INTERVAL_MS`, `STALE_MS` and offline logic assume 60 s; per-node interval handling is needed before EVT1 nodes run at their real rate.
+
+## Cloud changes (later)
+
+Rebase cloud PR #1 (feed level) onto current main; flag EC as needs-calibration when the cell constant is still the default (diag carries `ecc` and `cm`); upload the calibration mask from the hub; low-battery threshold near 2.6 V with light dropping out near 2.65 V; light and DLI handling at 30-minute sampling; per-node interval and offline handling.
