@@ -64,7 +64,7 @@
     VEML7700 library does not check the chip ID, so it reads it as it is. The current datasheet gives both parts
     0.0042 lux per count (old VEML6030 documents say 0.0036, which would read 14% off). Below 2.55 V supply the
     chip is out of spec, so the node leaves light out of the packet then.
-    Bring-up and calibration, over USB serial (tools/factory_cal.py --board evt1 drives all of it):
+    Bring-up and calibration, over USB serial (tools/evt1_station.py drives all of it):
       SELFTEST             first power-up check: every part answers, readings are plausible, nothing shorted
       READ [n]             n readings (default 5), 1 s apart, averaged: raw and calibrated values on one line
       CAL AIR / CAL WATER  moisture electrode, as on the breadboard build (limits are wider for the EVT1 electrode)
@@ -1373,7 +1373,7 @@ static uint8_t buildBTHome(uint8_t *b, uint8_t pid, bool airOk, float tempC, flo
 // EVT1 soil block (v0.13), added after buildBTHome's objects so the IDs still ascend:
 //         | [56 conductivity uS/cm (u16)] | [58 soil temperature (s8, 0.35 C steps)]
 // The conductivity is the bulk soil reading at the soil's own temperature: the cloud corrects it to 25 C and for
-// moisture. It goes out on alternate readings in place of the UV index, so a full packet is still 26 bytes.
+// moisture. It goes out with every reading.
 __attribute__((unused)) static uint8_t appendSoil(uint8_t *b, uint8_t n, bool ecOk, uint16_t ecUs, bool soilOk, float soilC) {
   if (ecOk) { b[n++] = 0x56; b[n++] = (uint8_t)(ecUs & 0xFF); b[n++] = (uint8_t)(ecUs >> 8); }
   if (soilOk) {
@@ -1844,7 +1844,7 @@ void loop() {
   snprintf(soilTxt, sizeof soilTxt, lastSoilOk ? "  soil %u uS/cm %.1f C" : "  soil %u uS/cm", lastEcUs, lastSoilC);
   Serial.printf("#%u dt=%lums  %s  %s  %s  VDD %.2f V%s\n", packetId, (unsigned long)dt, capTxt, airTxt, luxTxt, vdd, soilTxt);
 #else
-  Serial.printf("#%u dt=%lums  %s  %s  %s  VDD %.2f V\n", packetId, (unsigned long)dt, capTxt, airTxt, luxTxt, vdd);
+  Serial.printf("#%u dt=%lums  %s  %s%s  %s  VDD %.2f V\n", packetId, (unsigned long)dt, capTxt, airTxt, dht1Txt, luxTxt, vdd);
 #endif
 
   // Absolute schedule: the next reading is due REPORT_MS after the last one was due, however long this

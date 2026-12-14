@@ -16,6 +16,20 @@ Status when this was written (2026-12-06): firmware and the station script pass 
 | Reference thermometer (0.1 C), still-air spot, small water bath, reference hygrometer or saturated-salt jars (33% MgCl2, 75% NaCl) | temperature, humidity |
 | Optional: Nordic PPK2 on JP1 | sleep current (once, on the first board) |
 
+## First power-up rules (read before the cable goes in)
+
+1. **Check for shorts first.** With nothing plugged in, meter 3V3 to GND and the USB 5 V to GND at the test points. No near-zero reading.
+2. **USB only, no coin cell, for the first power-up and for every flash.** On the XIAO nRF52840 the BAT pads are charged from USB. If BT1 reaches the XIAO's BAT pads, a CR2032 plugged in with USB attached gets charged, which a primary cell must never be. Confirm in the KiCad schematic how BT1 is wired (BAT pad, or 3V3 behind Q1/D1/D2) before the first cell goes in. Until that is confirmed: cell in only with USB unplugged.
+3. Expect `supply` to read 3.0 to 3.4 V on USB and 2.0 to 3.2 V on a coin cell.
+4. A first-board `electrode` FAIL is more likely a wrong provisional limit than a bad board: read the count, check it is stable, then widen or fix.
+
+## Hub boards (XIAO ESP32-C6 on the same PCB)
+
+Flash the hub build (not the node build). Blank board over USB: `GroundwellHub.ino.merged.bin` at address 0 with Espressif's web flasher in Chrome, with "erase" left unticked if the board already holds settings. A hub already on 0.11.1 or later can take `GroundwellHub.ino.bin` on its `/update` page instead. Then join the `groundwell-setup-XXXX` hotspot to set Wi-Fi, cloud URL, ingest key and update password.
+- The hub's SHT40 (0x44, D4/D5) is read automatically. The VEML6030 is ignored: the hub has no driver for it.
+- SW1 sits on D9 (GPIO 20). The hub's setup button is the XIAO's own BOOT button (GPIO 9), so SW1 does nothing on the hub. The hotspot still opens by itself when no Wi-Fi is saved.
+- The soil queue and upload need no extra setup; the current cloud ignores the new `soil` array until the feed-level cloud change lands.
+
 ## Per-board process
 
 1. **Look.** Solder jumper JP2 (24 MHz oscillator option) open, stake clean, no flux residue on the EC pads. Fit the CR2032 last.
