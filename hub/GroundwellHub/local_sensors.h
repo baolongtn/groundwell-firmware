@@ -488,7 +488,7 @@ static uint8_t buildBTHome(uint8_t *b, uint8_t pid, bool airOk, float tempC, flo
 // EVT1 soil block (v0.13), added after buildBTHome's objects so the IDs still ascend:
 //         | [56 conductivity uS/cm (u16)] | [58 soil temperature (s8, 0.35 C steps)]
 // The conductivity is the bulk soil reading at the soil's own temperature: the cloud corrects it to 25 C and for
-// moisture. It goes out on alternate readings in place of the UV index, so a full packet is still 26 bytes.
+// moisture. It goes out with every reading.
 __attribute__((unused)) static uint8_t appendSoil(uint8_t *b, uint8_t n, bool ecOk, uint16_t ecUs, bool soilOk, float soilC) {
   if (ecOk) { b[n++] = 0x56; b[n++] = (uint8_t)(ecUs & 0xFF); b[n++] = (uint8_t)(ecUs >> 8); }
   if (soilOk) {
