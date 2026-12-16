@@ -356,7 +356,8 @@ The first v0.9.1 flash goes over USB. After that, updates go over Wi-Fi (section
 4. **Select the board** XIAO_ESP32C6, set **Tools > Partition Scheme > Huge APP (3MB No OTA/1MB SPIFFS)**, and **Upload**. The menu only sets the IDE's size check (the Default scheme allows 1.25 MB, too small for the hub). `partitions.csv` in the sketch folder replaces the layout with two 1.875 MB app slots, so the IDE's "Maximum is 3145728 bytes" overstates it: the real limit is 1,966,080 bytes, which the GitHub build checks. Names and calibration already on the hub survive the switch.
    - **No Arduino IDE?** Download the build from GitHub (repo > Actions > latest run > Artifacts) and flash `GroundwellHub.ino.merged.bin` at address 0 with Espressif's web flasher in Chrome.
 5. **Settings:** open Serial Monitor (115200). With `secrets.h`, it prints the hub IP. Without it, it prints `Setup hotspot open`: on your phone, join **groundwell-setup-XXXX** (password `groundwell`) and the setup page opens (or browse to `http://192.168.4.1/setup`). Enter your Wi-Fi, the cloud URL, the ingest key and an **update password**, then Save.
-   - Either way, set the **update password** once at `http://plants.local/setup`. Firmware updates stay off until you do.
+   - Optional: set an **update password** at `http://plants.local/setup` (under More settings). Updates from your own computer (`/update`, the Arduino IDE) stay off until you do; updates from the cloud dashboard work without it.
+   - A hub for a customer is provisioned and set up differently: [HUB_SETUP.md](HUB_SETUP.md).
    - Every 10 s Serial Monitor prints each probe's value and each node's interval, and every minute an `Upload N readings -> HTTP 200` line.
 
 ## 4b. Optional: sensors on the hub

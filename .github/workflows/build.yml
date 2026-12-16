@@ -18,7 +18,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Host tests (link key HMAC, node update protocol, hub web update check, event records, signed releases, packets, hub packet handling, sensor, soil and calibration math, EVT1 station logic)
+      - name: Host tests (link key HMAC, node update protocol, hub web update check, event records, signed releases, packets, hub packet handling, sensor, soil and calibration math, EVT1 station logic, hub provisioning)
         run: |
           sudo apt-get install -y -qq libmbedtls-dev > /dev/null   # the hub's signature check, built against mbedtls
           cmp node/GroundwellNode/gw_hmac.h hub/GroundwellHub/gw_hmac.h || { echo "gw_hmac.h differs between node and hub"; exit 1; }
@@ -40,7 +40,7 @@ jobs:
           g++ -std=c++17 -Wall -Wextra -o /tmp/soilmath soil_math_test.cpp && /tmp/soilmath
           python3 -c "s=open('../node/GroundwellNode/GroundwellNode.ino').read(); a=s.index('// ---- cal math'); b=s.index('// ---- end cal math'); open('node_cal.inc','w').write(s[a:b])"
           g++ -std=c++17 -Wall -Wextra -o /tmp/calmath cal_math_test.cpp && /tmp/calmath
-          pip install pyserial && python3 evt1_station_test.py
+          pip install pyserial && python3 evt1_station_test.py && python3 provision_hub_test.py
 
       - uses: arduino/setup-arduino-cli@v2
 

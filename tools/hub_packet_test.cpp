@@ -1,7 +1,7 @@
 // Host test of the hub's packet handling (v0.12): handlePacket() and its helpers, cut from the hub sketch,
 // against stand-ins for the ESP32 libraries. Covers the packet id wrap (not a restart), real restarts, dropped
 // readings, link-window detection, a probe a node stops sending, readings from the hub's own sensors, the gap
-// ring and the hour window.
+// ring and the hour window, and (v0.15.0) which nodes a provisioned hub sends to the cloud.
 // Run from the tools folder:
 //   python3 hub_packet_test_extract.py && g++ -std=c++17 -Wall -Wno-unused-function -o hubpkt hub_packet_test.cpp && ./hubpkt
 #include <cstdio>
@@ -206,6 +206,49 @@ int main() {
   CHECK(s3.ec == 1005 && s3.soilX100 == INT16_MIN);       // reading 5 had no soil temperature
   CHECK(findSensor(e, 0, false) >= 0 && sensors[findSensor(e, 0, false)].fcal);   // moisture still lands on channel 0
   CHECK(findSensor(e, 1, false) < 0);                     // EC is not mistaken for a second probe
+
+  // 10. Whose nodes (v0.15.0): a provisioned hub sends the cloud only the nodes linked to it.
+  CHECK(!mineEdit("short", true) && mineN == 0);          // only full addresses
+  mineFromText("AA:BB:CC:DD:EE:0F,bad,AA:BB:CC:DD:EE:10,");
+  CHECK(mineN == 2 && mineHas("AA:BB:CC:DD:EE:0F") && mineHas("AA:BB:CC:DD:EE:10"));
+  char mt[MAX_NODES * 18 + 1];
+  mineToText(mt, sizeof mt);
+  CHECK(!strcmp(mt, "AA:BB:CC:DD:EE:0F,AA:BB:CC:DD:EE:10"));
+  CHECK(!mineEdit("AA:BB:CC:DD:EE:0F", true) && mineEdit("AA:BB:CC:DD:EE:0F", false) && mineN == 1 && !mineHas("AA:BB:CC:DD:EE:0F"));
+  for (int k = 0; k < MAX_NODES + 2; k++) { char m[18]; snprintf(m, sizeof m, "AA:BB:CC:DD:FF:%02X", (unsigned)k & 0xFFu); mineEdit(m, true); }
+  CHECK(mineN == MAX_NODES && !mineHas("AA:BB:CC:DD:EE:10") && !mineHas("AA:BB:CC:DD:FF:00") && mineHas("AA:BB:CC:DD:FF:09"));   // oldest drop out
+  mineFromText("AA:BB:CC:DD:EE:0F");
+  mineOnlyMode = true;
+  for (int i = 0; i < MAX_NODES; i++) if (nodes[i].used && strcmp(nodes[i].mac, H)) {   // start from the hub's own sensors only
+    nodes[i].used = false;
+    for (int k = 0; k < MAX_SENSORS; k++) if (sensors[k].used && sensors[k].node == i) sensors[k].used = false;
+  }
+  const char *MINE = "AA:BB:CC:DD:EE:0F", *NEIGH = "AA:BB:CC:DD:EE:1A";
+  int q0 = qCount, cq0 = cCount, sq0 = sCount;
+  for (int k = 1; k <= 3; k++) {
+    fakeMs += 60000; fakeEpoch += 60;
+    BTHomePacket p = pkt((uint8_t)k, true, 0);
+    p.hasTemp = p.hasHum = true; p.tempC = 21; p.humidity = 40; p.hasEC = true; p.ec = 900;
+    handlePacket(MINE, -60, 1, true, p);
+    handlePacket(NEIGH, -80, 1, true, p);
+  }
+  CHECK(qCount == q0 + 3 && cCount == cq0 + 3 && sCount == sq0 + 3);    // only its own node's readings are queued
+  int nn = findNode(NEIGH, false);
+  CHECK(nn >= 0 && nodes[nn].hasAir && !nodeToCloud(nodes[nn]));    // the neighbour still shows on the hub
+  CHECK(nodeToCloud(nodes[findNode(MINE, false)]));
+  int hn = findNode(H, false);
+  CHECK(hn >= 0 && nodeToCloud(nodes[hn]));                           // the hub's own sensors always go up
+  // A neighbour may not take the last two places; its own nodes and the hub's own sensors may.
+  int used = 0;
+  for (int i = 0; i < MAX_NODES; i++) used += nodes[i].used;
+  for (int k = 0; used < MAX_NODES - 2; k++) { char m[18]; snprintf(m, sizeof m, "AA:BB:CC:DD:EE:%02X", (unsigned)(0x40 + k) & 0xFFu); fakeMs += 1000; handlePacket(m, -80, 1, true, pkt(1, true, 0)); used++; }
+  fakeMs += 1000; handlePacket("AA:BB:CC:DD:EE:7F", -80, 1, true, pkt(1, true, 0));
+  CHECK(findNode("AA:BB:CC:DD:EE:7F", false) < 0);
+  mineEdit("AA:BB:CC:DD:EE:7E", true);
+  fakeMs += 1000; handlePacket("AA:BB:CC:DD:EE:7E", -60, 1, true, pkt(1, true, 0));
+  CHECK(findNode("AA:BB:CC:DD:EE:7E", false) >= 0);
+  mineOnlyMode = false;
+  CHECK(nodeToCloud(nodes[nn]));                          // a hub without its own identity sends every node, as before
 
   printf(fails ? "%d FAILURES\n" : "ALL PASS\n", fails);
   return fails ? 1 : 0;

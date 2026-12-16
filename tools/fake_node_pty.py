@@ -1,5 +1,5 @@
 # Fake GROUNDWELL node (firmware 0.6 / 0.9 serial protocol) on a pseudo-terminal, for testing factory_cal.py on Linux or macOS.
-# Usage: python3 fake_node_pty.py good|fast|bad_probe|v09|hub|hub_off|evt1 (evt1: an EVT1 board for evt1_station.py; READ replies follow a fixed script, see EVT1_SCRIPT)   (hub: a 0.12 hub with its own probe; hub_off: its sensors switched off)   (prints the port; then run factory_cal.py --port <it> --auto 2 --cadence-s 3)
+# Usage: python3 fake_node_pty.py good|fast|bad_probe|v09|hub|hub_off|evt1|hub15 (hub15: a 0.15 hub for provision_hub.py, IDENT and PROVISION; evt1: an EVT1 board for evt1_station.py; READ replies follow a fixed script, see EVT1_SCRIPT)   (hub: a 0.12 hub with its own probe; hub_off: its sensors switched off)   (prints the port; then run factory_cal.py --port <it> --auto 2 --cadence-s 3)
 import os, pty, sys, time, select, random
 scen = sys.argv[1]
 master, slave = pty.openpty()
@@ -7,6 +7,8 @@ import tty; tty.setraw(slave)
 print(os.ttyname(slave), flush=True)
 AIR, WATER = 3115, (2800 if scen == 'bad_probe' else 1450)
 medium, cal, pend, pid, after = 'air', None, {}, 0, 0
+ident = None   # hub15: (hub, secret) once provisioned
+import hashlib
 # EVT1 (v0.14): state for SELFTEST / READ / CAL EC / CAL LUX / CAL AIRT / CAL SOILT / CAL SHOW
 ec_k, lux_scale, airt_off, soilt_off, reads = None, 1.0, 0.0, 0.0, 0
 # One tuple per READ, in the order evt1_station.py ec light temp asks (after selftest):
@@ -24,6 +26,19 @@ while True:
         buf += os.read(master, 256)
         while b"\n" in buf:
             line, buf = buf.split(b"\n", 1); cmd = line.decode().strip().upper()
+            if scen == 'hub15':     # hub 0.15: identity commands, case kept for the secret (like the real hub)
+                orig = line.decode().strip()
+                if orig.upper() == 'IDENT':
+                    fp = hashlib.sha256(ident[1].encode()).hexdigest()[:16] if ident else 'none'
+                    hid = ident[0] if ident else 'hub-4b64'
+                    w(f"IDENT hub={hid} provisioned={1 if ident else 0} secret_sha={fp} ap=groundwell-{'setup-4B64' if not ident else hid.upper()} fw=0.15.0 mine={'-' if ident else 'all'} OK")
+                elif orig.upper().startswith('PROVISION '):
+                    parts = orig.split()
+                    if len(parts) == 3 and 20 <= len(parts[2]) <= 100:
+                        ident = (parts[1].lower(), parts[2]); w(f"PROVISION OK hub={ident[0]}: restarting")
+                    else: w("PROVISION FAIL reason=bad_format")
+                else: w("ERR hub sensors are off")
+                continue
             if scen == 'hub_off': w('ERR hub sensors are off: tick "Sensors wired to this hub" at http://plants.local/setup'); continue
             if cmd == 'INFO': w(f"INFO fw={'0.12.0' if scen == 'hub' else '0.9.0' if scen == 'v09' else '0.14.0-evt1' if scen == 'evt1' else '0.6.0'} mac=AA:BB:CC:DD:1F:C1 " + ("board=hub " if scen == 'hub' else "board=evt1 " if scen == 'evt1' else "") + f"interval_ms={dt_claim} light=ldr " + (f"cal=yes air={cal[0]} water={cal[1]} OK" if cal else "cal=no OK"))
             elif cmd == 'FAST':   # like the real node: the reading already scheduled still comes 30 s after the last one

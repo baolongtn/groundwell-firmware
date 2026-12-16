@@ -25,9 +25,9 @@ Status when this was written (2026-12-06): firmware and the station script pass 
 
 ## Hub boards (XIAO ESP32-C6 on the same PCB)
 
-Flash the hub build (not the node build). Blank board over USB: `GroundwellHub.ino.merged.bin` at address 0 with Espressif's web flasher in Chrome, with "erase" left unticked if the board already holds settings. A hub already on 0.11.1 or later can take `GroundwellHub.ino.bin` on its `/update` page instead. Then join the `groundwell-setup-XXXX` hotspot to set Wi-Fi, cloud URL, ingest key and update password.
+Flash the hub build (not the node build); for a hub going to a customer, provision it too ([HUB_SETUP.md](HUB_SETUP.md)). Blank board over USB: `GroundwellHub.ino.merged.bin` at address 0 with Espressif's web flasher in Chrome, with "erase" left unticked if the board already holds settings. A hub already on 0.11.1 or later can take `GroundwellHub.ino.bin` on its `/update` page instead. Then join the `groundwell-setup-XXXX` hotspot to set Wi-Fi, cloud URL, ingest key and update password.
 - The hub's SHT40 (0x44, D4/D5) is read automatically. The VEML6030 is ignored: the hub has no driver for it.
-- SW1 sits on D9 (GPIO 20). The hub's setup button is the XIAO's own BOOT button (GPIO 9), so SW1 does nothing on the hub. The hotspot still opens by itself when no Wi-Fi is saved.
+- SW1 (D9) opens the setup hotspot like the XIAO's BOOT button: hold it 3 s (hub 0.15.0).
 - The soil queue and upload need no extra setup; the current cloud ignores the new `soil` array until the feed-level cloud change lands.
 
 ## Per-board process
