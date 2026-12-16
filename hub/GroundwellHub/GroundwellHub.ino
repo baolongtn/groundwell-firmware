@@ -1,5 +1,17 @@
 /*
-  GROUNDWELL hub v0.14.1
+  GROUNDWELL hub v0.15.0
+  v0.15.0: ready for a customer's first setup (docs/HUB_SETUP.md).
+    - Its own identity: tools/provision_hub.py writes a hub ID and secret from the cloud (Admin > Accounts > Make
+      hubs) at the factory. It uploads as itself, only to the GROUNDWELL cloud, and the customer claims it in the app
+      with the sticker's code. A hub without one keeps the shared ingest key, under its own name: "home" if it was
+      already uploading, else "hub-" and the end of its address (every hub used to upload as "home").
+    - Only its own nodes go to the cloud (provisioned hubs): the ones linked to it. A neighbour's hub hears your nodes
+      too, but no longer puts them in its garden. A new node links by itself in the 10 minutes after it powers up.
+    - Setup page: Wi-Fi only for a provisioned hub (the rest under "More settings"), the update password is
+      optional, the network list comes from a background scan (the page used to stall for a phone), and the
+      page after Save says what to do next. The hotspot of a provisioned hub is named after its serial.
+    - The EVT1 board's case button (SW1, D9) opens the hotspot like BOOT (hold 3 s).
+    - EVT1 soil: EC and soil temperature go to the cloud ("soil" in each upload).
   v0.14.1: no functional change. A small test release for the cloud update path (the cloud admin site's rollout and Hub page install).
   Board: Seeed XIAO ESP32-C6, Arduino core "esp32 by Espressif Systems" 3.x (NOT 4.x: it replaced the BLE API),
          board "XIAO_ESP32C6", Tools > Partition Scheme: "Huge APP (3MB No OTA/1MB SPIFFS)".
@@ -131,6 +143,9 @@
 #include <esp_core_dump.h>
 #include <esp_app_desc.h>
 #include <time.h>
+#include <esp_mac.h>
+#include <mbedtls/sha256.h>
+#include <mbedtls/md.h>
 #include "bthome.h"
 #if __has_include("pages_gz.h")
   #include "pages_gz.h"                // page.h and diag_page.h gzipped (tools/make_pages_gz.py; the GitHub build makes it)
@@ -178,9 +193,9 @@ static const size_t FW_PUBKEY_LEN = GW_FW_KEY ? sizeof FW_PUBKEY : 0;
   #define GW_CRASH_TEST 0      // 1 = rollback test build: crashes 20 s after every boot (the GitHub build makes one)
 #endif
 #if GW_CRASH_TEST
-  #define GW_FW_VERSION "0.14.1-crashtest"
+  #define GW_FW_VERSION "0.15.0-crashtest"
 #else
-  #define GW_FW_VERSION "0.14.1"
+  #define GW_FW_VERSION "0.15.0"
 #endif
 static const char *FW_VERSION = GW_FW_VERSION;
 // Optional secrets.h (git-ignored): WIFI_SSID, WIFI_PASS, CLOUD_URL, INGEST_KEY and optionally OTA_PASS.
@@ -203,10 +218,11 @@ static const char *FW_VERSION = GW_FW_VERSION;
 #ifndef OTA_PASS
   #define OTA_PASS ""
 #endif
-#define DEFAULT_CLOUD_URL "https://groundwell.groundwell.workers.dev/api/ingest"   // pre-filled on the setup page
-#define SETUP_AP_PASS "groundwell"              // setup hotspot password (8+ characters). A product needs one per unit, on its label.
+#define DEFAULT_CLOUD_URL "https://groundwell.groundwell.workers.dev/api/ingest"   // pre-filled on the setup page; a provisioned hub always uses it
+#define APP_URL     "https://app.groundwellgrows.com"   // where a customer claims the hub (the sticker's QR opens APP_URL/claim)
+#define SETUP_AP_PASS "groundwell"              // setup hotspot password of a hub without its own identity; a provisioned hub uses apPass()
 #define HOSTNAME    "plants"
-#define HUB_ID      "home"                      // name of this hub in the cloud
+#define HUB_ID      "home"                      // cloud name of a hub that was already uploading before 0.15.0 (see hubId)
 #define USE_EXTERNAL_ANTENNA 0                  // 1 if a U.FL antenna is plugged into the XIAO
 #define ADMIN_PIN   ""                          // "" = Admin view open to anyone on your Wi-Fi; set digits to require a PIN
 #ifndef HUB_SENSORS_DEFAULT
@@ -235,10 +251,11 @@ static const uint8_t  TRIAL_CRASHES    = 3;                  // crashes on trial
 static const uint32_t WATCHDOG_MS      = 60000;              // the main loop must come round within this, or the hub resets
 static const uint32_t SCAN_CLEAR_MS    = 10000;              // empty the Bluetooth library's list of devices heard this often (v0.12.1)
 static const int      SETUP_BTN_PIN    = BOOT_PIN;           // the BOOT button (GPIO 9 on the ESP32-C6)
+static const int      SETUP_BTN2_PIN   = D9;                 // the case button (SW1) on the EVT1 board; free and pulled up on a bare XIAO
 // ========================================================
 
 // LIVE_LEN: the dashboard plots the last hour, 60 points at one reading per 60 s (120 at 30 s); 180 leaves room (v0.12.1, was 720).
-static const int MAX_NODES = 8, MAX_SENSORS = 16, LIVE_LEN = 180, DAY_LEN = 288, QUEUE_LEN = 3000, CLIM_LEN = 600, LIGHT_LEN = 600;
+static const int MAX_NODES = 8, MAX_SENSORS = 16, LIVE_LEN = 180, DAY_LEN = 288, QUEUE_LEN = 3000, CLIM_LEN = 600, LIGHT_LEN = 600, SOIL_LEN = 300;
 static const int H_SLOTS = 12, DT_LEN = 16;               // health window: 12 x 5 min = the last hour; last 16 reading gaps
 static const uint32_t H_SLOT_MS = 5UL * 60 * 1000;
 static const char *KIND[] = {"Capacitive", "Rod", "Probe 3", "Probe 4"};
@@ -256,6 +273,10 @@ struct Node {
   float volt, tempC, rh, lux, uv;
   bool hasAir, hasLux, hasUV;
   uint32_t airAt, climQueuedAt, luxAt, lightQueuedAt, uvAt;
+  uint16_t ec;                   // EVT1 boards (v0.13): bulk soil EC, uS/cm, and soil temperature
+  float soilC;
+  bool hasEC, hasSoilT;
+  uint32_t ecAt, soilQueuedAt;
   uint8_t batt;
   uint32_t lastFreshAt, ivlMs;   // time between new packets (smoothed): should be NODE_INTERVAL_MS
   // node updates (v0.10)
@@ -337,6 +358,14 @@ ClimRec climQ[CLIM_LEN];
 int cHead = 0, cCount = 0;
 LightRec lightQ[LIGHT_LEN];
 int lHead = 0, lCount = 0;
+struct SoilRec {         // one queued soil EC reading for the cloud (EVT1 boards)
+  uint32_t ts;
+  uint8_t node;
+  uint16_t ec;           // uS/cm, at the soil's own temperature
+  int16_t soilX100;      // soil temperature x100, or INT16_MIN when the node didn't send one
+};
+SoilRec soilQ[SOIL_LEN];
+int sHead = 0, sCount = 0;
 uint32_t lastDayPush = 0, lastUpload = 0, lastUploadOk = 0;
 int lastUploadCode = 0;
 uint32_t uploadedTotal = 0;
@@ -356,6 +385,26 @@ BLEScan *scan;
 
 // Settings in the hub's own memory (namespace "gwcfg"): set on /setup, or seeded from secrets.h.
 struct Config { String ssid, pass, url, key, otapw; } cfg;
+// Hub identity (v0.15.0). A factory-provisioned hub (tools/provision_hub.py) holds its own ID and secret from
+// Admin > Accounts > Make hubs; it uploads as "Bearer <id>:<secret>", only to DEFAULT_CLOUD_URL, and only its own
+// nodes (the ones linked to it). The customer claims it in the app with the code on its sticker. A hub without
+// one uploads with the shared ingest key under hubId, as before.
+struct Ident { bool ok; String hub, secret; } ident;
+String hubId;                                  // the name this hub uploads under
+Preferences idPrefs;                           // namespace "gwid": a settings change or reset never touches it
+static String authToken();
+// Cloud connections check the server's certificate against Mozilla's root list, built into the core (v0.15.0;
+// esp32 core 3.3.12 or later, about 70 KB). Before, the hub took any certificate: someone who could intercept its
+// traffic could have read the hub's secret. An older core still builds, without the check.
+#if defined(ESP_ARDUINO_VERSION) && ESP_ARDUINO_VERSION >= ESP_ARDUINO_VERSION_VAL(3, 3, 12)
+  #define TLS_CHECKED 1
+  static void tlsTrust(WiFiClientSecure &tls) { tls.useBuiltinCACertBundle(); }
+#else
+  #define TLS_CHECKED 0
+  #warning "esp32 core older than 3.3.12: the hub won't check the cloud's certificate. Update the core (Boards Manager)."
+  static void tlsTrust(WiFiClientSecure &tls) { tls.setInsecure(); }
+#endif
+static String macTail(bool upper);
 Preferences cfgPrefs, otaPrefs;
 DNSServer dns;
 bool apOn = false, everConnected = false, otaBusy = false, arduinoOtaUp = false, staPaused = false;
@@ -435,6 +484,50 @@ static void applyMode(Sensor &s, bool fc) {
   s.daySum = 0; s.dayN = 0;
 }
 
+// ---------------- whose nodes (v0.15.0) ----------------
+// Any hub hears every node in range. A provisioned hub sends the cloud only the nodes linked to it (its key
+// proved), so a neighbour's hub never puts your plants in their garden. A node links by itself in the 10 minutes
+// after it is powered up or reset, near the hub. A hub without its own identity sends every node, as before.
+// Kept as plain C so tools/hub_packet_test.cpp runs it; mineSet() below saves the list to flash.
+static bool mineOnlyMode = false;                   // set at start: true for a provisioned hub
+static char mineMacs[MAX_NODES][18];
+static int mineN = 0;
+static bool mineHas(const char *mac) { for (int i = 0; i < mineN; i++) if (!strcmp(mineMacs[i], mac)) return true; return false; }
+static bool mineEdit(const char *mac, bool on) {    // true if the list changed; the oldest drops out when it is full
+  int at = -1;
+  for (int i = 0; i < mineN; i++) if (!strcmp(mineMacs[i], mac)) at = i;
+  if (on == (at >= 0) || strlen(mac) != 17) return false;
+  if (on) {
+    if (mineN == MAX_NODES) { memmove(mineMacs[0], mineMacs[1], sizeof mineMacs[0] * (MAX_NODES - 1)); mineN--; }
+    snprintf(mineMacs[mineN++], sizeof mineMacs[0], "%s", mac);
+  } else {
+    memmove(mineMacs[at], mineMacs[at + 1], sizeof mineMacs[0] * (mineN - at - 1));
+    mineN--;
+  }
+  return true;
+}
+static void mineFromText(const char *t) {           // "MAC,MAC,..." as kept in flash
+  mineN = 0;
+  char m[18];
+  while (*t && mineN < MAX_NODES) {
+    size_t k = strcspn(t, ",");
+    if (k == 17) { memcpy(m, t, 17); m[17] = 0; mineEdit(m, true); }
+    t += k + (t[k] == ',');
+  }
+}
+static void mineToText(char *out, size_t n) {
+  out[0] = 0;
+  for (int i = 0; i < mineN; i++) { size_t l = strlen(out); snprintf(out + l, n - l, "%s%s", i ? "," : "", mineMacs[i]); }
+}
+static bool nodeToCloud(const Node &n) { return n.local || !mineOnlyMode || mineHas(n.mac); }
+// A neighbour's node may not take the last two places, so this hub can still hear (and link) a new node of its own.
+static bool nodeMayTakeSlot(const char *mac) {
+  if (!mineOnlyMode || mineHas(mac)) return true;
+  int used = 0;
+  for (int i = 0; i < MAX_NODES; i++) used += nodes[i].used;
+  return used < MAX_NODES - 2;
+}
+
 static int findNode(const char *mac, bool create) {
   for (int i = 0; i < MAX_NODES; i++) if (nodes[i].used && !strcmp(nodes[i].mac, mac)) return i;
   if (!create) return -1;
@@ -473,10 +566,10 @@ static void enqueue(uint8_t node, uint8_t ch, uint16_t raw) {
 // ---------------- BLE ----------------
 // local = a reading from the hub's own sensors (v0.12): same path, but it isn't Bluetooth traffic.
 static void handlePacket(const char *mac, int rssi, uint8_t addrType, bool connectable, const BTHomePacket &p, bool local = false) {
-  if (p.nCounts == 0 && !p.hasMoist) return;
+  if (p.nCounts == 0 && !p.hasMoist && !(local && p.hasTemp)) return;   // the hub board's air sensor sends no probe (v0.15.0)
   if (!local) { advHeard++; advTotal++; }
   xSemaphoreTake(lock, portMAX_DELAY);
-  int ni = findNode(mac, true);
+  int ni = findNode(mac, local || nodeMayTakeSlot(mac));
   if (ni >= 0) {
     Node &n = nodes[ni];
     uint32_t nowMs = millis();
@@ -547,16 +640,31 @@ static void handlePacket(const char *mac, int rssi, uint8_t addrType, bool conne
         if (n.dtN < DT_LEN) n.dtN++;
       }
       n.lastFreshAt = nowMs;
+      bool toCloud = nodeToCloud(n);                    // v0.15.0: a provisioned hub sends only its own nodes
       if (p.hasVolt) n.volt = p.volt;
       if (p.hasBatt) n.batt = p.batt;
       if (p.hasUV) { n.uv = p.uv; n.hasUV = true; n.uvAt = millis(); }
+      if (p.hasSoilT) { n.soilC = p.soilC; n.hasSoilT = true; }
+      if (p.hasEC) {
+        n.ec = p.ec;
+        n.hasEC = true;
+        n.ecAt = millis();
+        time_t now = time(nullptr);
+        if (toCloud && now > 1700000000 && (n.soilQueuedAt == 0 || millis() - n.soilQueuedAt >= CLIMATE_MS)) {
+          int idx = (sHead + sCount) % SOIL_LEN;
+          if (sCount == SOIL_LEN) { sHead = (sHead + 1) % SOIL_LEN; sCount--; }
+          soilQ[idx] = {(uint32_t)now, (uint8_t)ni, p.ec, p.hasSoilT ? (int16_t)lroundf(p.soilC * 100) : (int16_t)INT16_MIN};
+          sCount++;
+          n.soilQueuedAt = millis();
+        }
+      }
       if (p.hasTemp && p.hasHum) {
         n.tempC = p.tempC;
         n.rh = p.humidity;
         n.hasAir = true;
         n.airAt = millis();
         time_t now = time(nullptr);
-        if (now > 1700000000 && (n.climQueuedAt == 0 || millis() - n.climQueuedAt >= CLIMATE_MS)) {
+        if (toCloud && now > 1700000000 && (n.climQueuedAt == 0 || millis() - n.climQueuedAt >= CLIMATE_MS)) {
           int idx = (cHead + cCount) % CLIM_LEN;
           if (cCount == CLIM_LEN) { cHead = (cHead + 1) % CLIM_LEN; cCount--; }
           climQ[idx] = {(uint32_t)now, (uint8_t)ni, (int16_t)lroundf(n.tempC * 100), (uint16_t)lroundf(n.rh * 100)};
@@ -569,7 +677,7 @@ static void handlePacket(const char *mac, int rssi, uint8_t addrType, bool conne
         n.hasLux = true;
         n.luxAt = millis();
         time_t now = time(nullptr);
-        if (now > 1700000000 && (n.lightQueuedAt == 0 || millis() - n.lightQueuedAt >= CLIMATE_MS)) {
+        if (toCloud && now > 1700000000 && (n.lightQueuedAt == 0 || millis() - n.lightQueuedAt >= CLIMATE_MS)) {
           int idx = (lHead + lCount) % LIGHT_LEN;
           if (lCount == LIGHT_LEN) { lHead = (lHead + 1) % LIGHT_LEN; lCount--; }
           lightQ[idx] = {(uint32_t)now, (uint8_t)ni, n.lux};
@@ -596,7 +704,7 @@ static void handlePacket(const char *mac, int rssi, uint8_t addrType, bool conne
         if (s.liveCount < LIVE_LEN) s.liveCount++;
         s.daySum += s.raw;
         s.dayN++;
-        enqueue(ni, c, s.raw);
+        if (toCloud) enqueue(ni, c, s.raw);
       }
       // A probe this node no longer sends (the rod probe, after a node update to 0.12): drop its card and
       // stop listing it in the upload. Its readings already queued still go to the cloud.
@@ -665,19 +773,20 @@ static void uploadBatch() {
 
   // Snapshot up to 240 readings plus the sensor names/calibration, then release the lock.
   String body;
-  int n, nc, nl;
+  int n, nc, nl, ns;
   xSemaphoreTake(lock, portMAX_DELAY);
   n = qCount < 240 ? qCount : 240;
   nc = cCount < 100 ? cCount : 100;
   nl = lCount < 100 ? lCount : 100;
-  if (n == 0 && nc == 0 && nl == 0) {
+  ns = sCount < 100 ? sCount : 100;
+  if (n == 0 && nc == 0 && nl == 0 && ns == 0) {
     xSemaphoreGive(lock);
     return;                                           // the device list is emptied every 10 s in loop()
   }
   int nSens = 0;
   for (int i = 0; i < MAX_SENSORS; i++) if (sensors[i].used) nSens++;
-  body.reserve(200 + nSens * 220 + n * 44 + nc * 48 + nl * 40);
-  body += "{\"hub\":\"" HUB_ID "\"";
+  body.reserve(200 + nSens * 220 + n * 44 + nc * 48 + nl * 40 + ns * 44);
+  body += "{\"hub\":\""; body += hubId; body += '"';
   fwReport(body);                                   // v0.14.0: versions and update state for the cloud dashboard
   body += ",\"sensors\":[";
   bool first = true;
@@ -685,6 +794,7 @@ static void uploadBatch() {
     Sensor &s = sensors[i];
     if (!s.used) continue;
     Node &nd = nodes[s.node];
+    if (!nodeToCloud(nd)) continue;                  // a neighbour's node: not this hub's to report
     if (!first) body += ',';
     first = false;
     body += "{\"node\":\""; body += nd.mac;
@@ -722,6 +832,14 @@ static void uploadBatch() {
     body += '['; body += l.ts; body += ",\""; body += nodes[l.node].mac; body += "\",";
     body += String(l.lux, 1); body += ']';
   }
+  body += "],\"soil\":[";
+  for (int k = 0; k < ns; k++) {
+    const SoilRec &r = soilQ[(sHead + k) % SOIL_LEN];
+    if (k) body += ',';
+    body += '['; body += r.ts; body += ",\""; body += nodes[r.node].mac; body += "\","; body += r.ec; body += ',';
+    if (r.soilX100 == INT16_MIN) body += "null"; else body += String(r.soilX100 / 100.0f, 2);
+    body += ']';
+  }
   body += "]}";
   xSemaphoreGive(lock);
 
@@ -741,7 +859,7 @@ static void uploadBatch() {
     code = -100;   // not enough memory for a TLS handshake (about 40 kB, largest piece about 17 kB): skip this round instead of crashing
   } else {
     WiFiClientSecure tls;
-    tls.setInsecure();   // TLS-encrypted; server certificate not pinned yet (see README)
+    tlsTrust(tls);       // the cloud's certificate is checked (TLS_CHECKED)
     tls.setHandshakeTimeout(15);
     HTTPClient http;
     http.setTimeout(10000);
@@ -749,7 +867,7 @@ static void uploadBatch() {
     http.setReuse(false);
     if (http.begin(tls, cfg.url)) {
       http.addHeader("Content-Type", "application/json");
-      http.addHeader("Authorization", String("Bearer ") + cfg.key);
+      http.addHeader("Authorization", authToken());
       code = http.POST(body);
       if (code < 0) tls.lastError(tlsErr, sizeof(tlsErr));
       else if (code == 200) reply = http.getString();   // may carry calibration from the cloud dashboard
@@ -790,12 +908,15 @@ static void uploadBatch() {
     int dropL = nl < lCount ? nl : lCount;
     lHead = (lHead + dropL) % LIGHT_LEN;
     lCount -= dropL;
+    int dropS = ns < sCount ? ns : sCount;
+    sHead = (sHead + dropS) % SOIL_LEN;
+    sCount -= dropS;
     xSemaphoreGive(lock);
     uploadedTotal += n;
     lastUploadOk = millis();
   }
-  Serial.printf("Upload %d readings + %d air + %d light -> HTTP %d (queued %d)  heap %u free, %u largest\n",
-                n, nc, nl, code, qCount, (unsigned)freeHeap, (unsigned)maxBlock);
+  Serial.printf("Upload %d readings + %d air + %d light + %d soil EC -> HTTP %d (queued %d)  heap %u free, %u largest\n",
+                n, nc, nl, ns, code, qCount, (unsigned)freeHeap, (unsigned)maxBlock);
   if (code == -100) Serial.println("  skipped: too little free memory for a secure connection");
   else if (code < 0) Serial.printf("  %s%s\n", HTTPClient::errorToString(code).c_str(), tlsErr[0] ? (String(" / TLS: ") + tlsErr).c_str() : "");
   if (reply.length()) applyCloudCfg(reply);
@@ -999,6 +1120,29 @@ static void handleConfig() {
 }
 
 // ---------------- settings in the hub's memory ----------------
+// Remember (or forget) a node as this hub's own, in flash ("mine" in gwcfg).
+static void mineSet(const char *mac, bool on) {
+  char save[MAX_NODES * 18 + 1];
+  xSemaphoreTake(lock, portMAX_DELAY);
+  bool changed = mineEdit(mac, on);
+  mineToText(save, sizeof save);
+  xSemaphoreGive(lock);
+  if (!changed) return;
+  cfgPrefs.putString("mine", save);
+  if (on) evr(M_NODE, S_ACT_LO, "NODE_MINE", "Node %s is linked to this hub: its readings go to the cloud", mac);
+  else    evr(M_NODE, S_ACT_LO, "NODE_NOT_MINE", "Node %s belongs to another hub: shown here, not sent to the cloud", mac);
+}
+
+// The last 4 hex digits of the Wi-Fi address ("4B64"): the hotspot name and a new hub's default cloud name.
+static String macTail(bool upper) {
+  uint8_t m[6] = {0};
+  esp_read_mac(m, ESP_MAC_WIFI_STA);
+  char t[5];
+  snprintf(t, sizeof t, upper ? "%02X%02X" : "%02x%02x", m[4], m[5]);
+  return String(t);
+}
+static String authToken() { return String("Bearer ") + (ident.ok ? ident.hub + ":" + ident.secret : cfg.key); }
+
 static uint32_t fnv1a(const char *s, uint32_t h) { while (*s) { h ^= (uint8_t)*s++; h *= 16777619u; } return h; }
 
 static void loadConfig() {
@@ -1024,6 +1168,24 @@ static void loadConfig() {
   cfg.url   = cfgPrefs.getString("url", "");
   cfg.key   = cfgPrefs.getString("key", "");
   cfg.otapw = cfgPrefs.getString("otapw", "");
+  idPrefs.begin("gwid", false);
+  ident.hub = idPrefs.getString("hub", "");
+  ident.secret = idPrefs.getString("secret", "");
+  ident.ok = ident.hub.length() > 0 && ident.secret.length() >= 20;
+  if (ident.ok) {
+    hubId = ident.hub;
+    cfg.url = DEFAULT_CLOUD_URL;                    // its secret only ever goes to the GROUNDWELL cloud
+  } else {
+    hubId = cfgPrefs.getString("hubid", "");
+    if (!hubId.length()) {
+      // First start on 0.15.0. A hub that was already uploading keeps the old built-in name, so its cloud history
+      // carries on. A new one gets a name from its address, so two hubs never upload as one.
+      hubId = cfg.url.length() ? String(HUB_ID) : "hub-" + macTail(false);
+      cfgPrefs.putString("hubid", hubId);
+    }
+  }
+  mineOnlyMode = ident.ok;
+  mineFromText(cfgPrefs.getString("mine", "").c_str());
   if (cfgPrefs.getBytesLength("nodekey") != sizeof nodeKey) {
     esp_fill_random(nodeKey, sizeof nodeKey);
     cfgPrefs.putBytes("nodekey", nodeKey, sizeof nodeKey);
@@ -1032,15 +1194,91 @@ static void loadConfig() {
 }
 
 // ---------------- setup hotspot ----------------
-static String apName() { String m = WiFi.macAddress(); m.replace(":", ""); return "groundwell-setup-" + m.substring(8); }
+// A provisioned hub's hotspot password: 10 characters from its secret (HMAC-SHA256 with "groundwell-hotspot", in the
+// claim codes' alphabet). The sticker shows it (the cloud's tools/labels.mjs and tools/provision_hub.py work it out the
+// same way from the CSV), so each hub's hotspot has its own password and the secret itself is never printed.
+// ---- hotspot password (host-tested: tools/hotspot_pw_test.cpp) ----
+static void hotspotPass(const char *secret, char out[11]) {
+  static const char ALPHA[] = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+  static const char MSG[] = "groundwell-hotspot";
+  uint8_t h[32];
+  mbedtls_md_hmac(mbedtls_md_info_from_type(MBEDTLS_MD_SHA256), (const uint8_t *)secret, strlen(secret), (const uint8_t *)MSG, strlen(MSG), h);
+  for (int k = 0; k < 10; k++) out[k] = ALPHA[h[k] & 31];
+  out[10] = 0;
+}
+// ---- end hotspot password ----
+static String apPass() {
+  if (!ident.ok) return SETUP_AP_PASS;
+  char pw[11];
+  hotspotPass(ident.secret.c_str(), pw);
+  return String(pw);
+}
+
+static String apName() {                          // the sticker shows the serial, so a provisioned hub's hotspot does too
+  if (ident.ok) { String id = ident.hub; id.toUpperCase(); return "groundwell-" + id; }
+  return "groundwell-setup-" + macTail(true);
+}
+
+// Why the last Wi-Fi join failed (v0.15.0), from the station's disconnect event: the setup page says it in words,
+// and a refused password opens the hotspot after 3 tries instead of after 3 minutes.
+static volatile uint8_t wifiFailReason = 0;
+static volatile uint16_t wifiAuthFails = 0, wifiJoinFails = 0;
+static bool wifiReasonIsAuth(uint8_t r) { return r == 2 || r == 14 || r == 15 || r == 202 || r == 204; }   // auth expired, MIC, 4-way/handshake timeout, auth failed
+static bool wifiReasonIsMissing(uint8_t r) { return r == 201 || (r >= 210 && r <= 212); }               // no access point (or none we may use)
+static const char *wifiFailText(uint8_t r) {
+  if (wifiReasonIsAuth(r)) return "the password was refused (or the signal is very weak). Check the password and try again.";
+  if (wifiReasonIsMissing(r)) return "the network wasn't found. Check the name, that it is a 2.4 GHz network (the hub can't use 5 GHz), and that the hub is in range of the router.";
+  if (r == 203 || r == 205) return "the router didn't let it connect. Try again, or restart the router.";
+  return "the connection failed. Try again; if it keeps failing, restart the router.";
+}
+static void onWifiDisconnect(arduino_event_id_t, arduino_event_info_t info) {
+  uint8_t r = info.wifi_sta_disconnected.reason;
+  wifiFailReason = r;
+  wifiJoinFails = wifiJoinFails + 1;
+  if (wifiReasonIsAuth(r)) wifiAuthFails = wifiAuthFails + 1;
+}
+
+// Wi-Fi networks for the setup page. Scanned in the background (when the hotspot opens, and again each minute
+// while nobody is on it), never while the page loads: a scan takes about 4 s and stops the hotspot's traffic, so a
+// phone waiting for the page used to give up or drop off (v0.15.0).
+static String htmlEsc(const String &s);
+static String scanOpts;
+static uint32_t scanAt = 0;
+static bool scanBusy = false;
+static void scanStart() {
+  if (scanBusy) return;
+  if (WiFi.scanNetworks(true, false, false, 300) != WIFI_SCAN_FAILED) scanBusy = true;
+}
+static void scanPoll() {
+  if (!scanBusy) return;
+  int n = WiFi.scanComplete();
+  if (n == WIFI_SCAN_RUNNING) return;
+  scanBusy = false;
+  if (n >= 0) {
+    String o;
+    int kept = 0;
+    for (int i = 0; i < n && kept < 20; i++) {
+      String id = WiFi.SSID(i);
+      if (!id.length()) continue;
+      String opt = "<option value=\"" + htmlEsc(id) + "\">";
+      if (o.indexOf(opt) >= 0) continue;          // the same network from two access points
+      o += opt;
+      kept++;
+    }
+    scanOpts = o;
+    scanAt = millis() | 1;
+  }
+  WiFi.scanDelete();
+}
 
 static void openSetup(uint32_t forMs, const char *why) {
   if (!apOn) {
-    WiFi.softAP(apName().c_str(), SETUP_AP_PASS);
+    WiFi.softAP(apName().c_str(), apPass().c_str());
     dns.start(53, "*", WiFi.softAPIP());          // every name points at the hub, so phones show the setup page
     apOn = true;
+    scanStart();
     evr(M_WIFI, S_WARN_LO, "HOTSPOT_OPEN", "Setup hotspot open (%s): join \"%s\", then open http://%s/setup", why, apName().c_str(), WiFi.softAPIP().toString().c_str());
-    Serial.printf("  hotspot password: \"%s\"\n", SETUP_AP_PASS);
+    Serial.printf("  hotspot password: \"%s\"%s\n", apPass().c_str(), ident.ok ? " (on the hub's sticker)" : "");
   }
   apIdleSince = 0;
   if (forMs) apCloseAt = (millis() + forMs) | 1;
@@ -1318,32 +1556,46 @@ static bool setupAuthOk() {
 }
 
 static void handleSetupPage(const String &msg, bool isErr) {
-  String opts;
-  int n = WiFi.scanNetworks(false, false, false, 300);
-  for (int i = 0; i < n && i < 20; i++) { String s = WiFi.SSID(i); if (s.length()) { opts += "<option value=\""; opts += htmlEsc(s); opts += "\">"; } }
-  WiFi.scanDelete();
+  if (!scanAt) scanStart();                          // first visit with no list yet: the next load has one
   String b;
+  if (!msg.length() && cfg.ssid.length() && WiFi.status() != WL_CONNECTED && wifiJoinFails) {
+    b += "<p class='msg err'>The hub couldn't join <b>"; b += htmlEsc(cfg.ssid); b += "</b>: "; b += wifiFailText(wifiFailReason); b += "</p>";
+  }
   if (msg.length()) { b += "<p class='msg"; b += isErr ? " err" : ""; b += "'>"; b += msg; b += "</p>"; }
   b += "<form method=post action=/setup>";
-  b += "<label>Wi-Fi network (2.4 GHz)</label><input name=ssid list=nets required maxlength=32 value=\""; b += htmlEsc(cfg.ssid); b += "\"><datalist id=nets>"; b += opts; b += "</datalist>";
+  b += "<label>Wi-Fi network (2.4 GHz)</label><input name=ssid list=nets required maxlength=32 value=\""; b += htmlEsc(cfg.ssid); b += "\"><datalist id=nets>"; b += scanOpts; b += "</datalist>";
+  if (!scanOpts.length()) b += "<div class=note>Looking for networks: type yours, or reload in a few seconds to pick it from a list.</div>";
   b += "<label>Wi-Fi password</label><input name=pass type=password maxlength=63 placeholder=\""; b += cfg.pass.length() ? "saved (leave blank to keep)" : ""; b += "\">";
-  b += "<label>Cloud upload URL</label><input name=url value=\""; b += htmlEsc(cfg.url.length() || cfg.ssid.length() ? cfg.url : String(DEFAULT_CLOUD_URL)); b += "\">";
-  b += "<div class=note>Leave empty to turn cloud upload off.</div>";
-  b += "<label>Ingest key</label><input name=key type=password placeholder=\""; b += cfg.key.length() ? "saved (leave blank to keep)" : "the INGEST_KEY you gave Cloudflare"; b += "\">";
-  b += "<label>Update password</label><input name=otapw type=password minlength=8 placeholder=\""; b += cfg.otapw.length() ? "saved (leave blank to keep)" : "choose one, 8+ characters"; b += "\">";
-  b += "<div class=note>Protects firmware updates and this page on your Wi-Fi. User name: admin.</div>";
+  String idUp = hubId; idUp.toUpperCase();
+  if (ident.ok) {
+    b += "<p class=note>This hub is <b>"; b += htmlEsc(idUp); b += "</b>. It connects to the groundwell app by itself once it is on your Wi-Fi.</p>";
+  }
+  b += "<details><summary>More settings</summary>";
+  if (!ident.ok) {
+    b += "<label>Cloud upload URL</label><input name=url value=\""; b += htmlEsc(cfg.url.length() || cfg.ssid.length() ? cfg.url : String(DEFAULT_CLOUD_URL)); b += "\">";
+    b += "<div class=note>Leave empty to turn cloud upload off.</div>";
+    b += "<label>Ingest key</label><input name=key type=password placeholder=\""; b += cfg.key.length() ? "saved (leave blank to keep)" : "the INGEST_KEY you gave Cloudflare"; b += "\">";
+    b += "<label>Hub name in the cloud</label><input name=hubid maxlength=32 pattern=\"[A-Za-z0-9_.\\-]{1,32}\" value=\""; b += htmlEsc(hubId); b += "\">";
+    b += "<div class=note>Each hub needs its own. Changing it starts a new hub in the cloud (the old name keeps its history).</div>";
+  }
+  b += "<label>Update password (optional)</label><input name=otapw type=password minlength=8 placeholder=\""; b += cfg.otapw.length() ? "saved (leave blank to keep)" : "8+ characters"; b += "\">";
+  b += "<div class=note>Protects this page and updates from your own computer, user name admin. Updates from the app work without it.</div>";
   uint8_t m = cfgPrefs.getUChar("hubsens", HUB_SENSORS_DEFAULT);
   auto chk = [&](const char *name, uint8_t bit, const char *text) {
     b += "<label class=c><input type=checkbox name="; b += name; b += (m & bit) ? " checked" : ""; b += "> "; b += text; b += "</label>";
   };
   b += "<label>Sensors wired to this hub</label>";
+  b += "<div class=note>For a hub built on a breadboard. On a groundwell hub board leave these unticked (its pins are wired differently) and use the box below.</div>";
   chk("s_on", LS_ON, "Capacitive probe on D0, powered from D1 (turns the hub's own sensors on)");
   chk("s_dht", LS_DHT, "DHT11 on D6");
   chk("s_ldr", LS_LDR, "Photoresistor from D7 to D2 (1 kOhm from D2 to GND)");
 #if HUB_I2C_SENSORS
   chk("s_i2c", LS_I2C, "I2C sensors on D4/D5 (SHT40 or AHT20, LTR390; found automatically)");
+  b += "<label>On a groundwell hub board</label>";
+  chk("s_air", LS_AIR, "Read the board's air sensor (SHT40): temperature and humidity of the room");
 #endif
   b += "<div class=note>The hub reads these like a node, every 60 s, and shows them as one more pot. Leave all unticked for a hub without sensors.</div>";
+  b += "</details>";
   b += "<button>Save and restart</button></form>";
   sendPage(isErr ? 400 : 200, b);
 }
@@ -1353,25 +1605,41 @@ static void handleSetupGet() { if (setupAuthOk()) handleSetupPage("", false); }
 static void handleSetupSave() {
   if (!setupAuthOk()) return;
   String ssid = server.arg("ssid"), pass = server.arg("pass"), url = server.arg("url"), key = server.arg("key"), otapw = server.arg("otapw");
-  ssid.trim(); url.trim(); key.trim();
+  String hid = server.arg("hubid");
+  ssid.trim(); url.trim(); key.trim(); hid.trim();
   if (!ssid.length() || ssid.length() > 32) return handleSetupPage("Enter the Wi-Fi network name (up to 32 characters).", true);
   if (pass.length() && (pass.length() < 8 || pass.length() > 63)) return handleSetupPage("Wi-Fi passwords are 8 to 63 characters.", true);
   if (url.length() && !url.startsWith("https://")) return handleSetupPage("The cloud URL must start with https://", true);
   if (otapw.length() && otapw.length() < 8) return handleSetupPage("The update password needs at least 8 characters.", true);
-  if (!otapw.length() && !cfg.otapw.length()) return handleSetupPage("Choose an update password (8+ characters).", true);
+  bool hidOk = hid.length() > 0 && hid.length() <= 32;
+  for (size_t k = 0; k < hid.length(); k++) { char c = hid[k]; if (!isalnum((unsigned char)c) && c != '_' && c != '.' && c != '-') hidOk = false; }
+  if (!ident.ok && server.hasArg("hubid") && !hidOk) return handleSetupPage("The hub name is 1 to 32 letters, digits, dots, dashes or underscores.", true);
   cfgPrefs.putString("ssid", ssid);
   if (pass.length() || ssid != cfg.ssid) cfgPrefs.putString("pass", pass);   // a new network with a blank password = open network
-  cfgPrefs.putString("url", url);
-  if (key.length()) cfgPrefs.putString("key", key);
+  if (!ident.ok) {                                   // a provisioned hub's cloud settings are fixed (see Ident)
+    if (server.hasArg("url")) cfgPrefs.putString("url", url);
+    if (key.length()) cfgPrefs.putString("key", key);
+    if (server.hasArg("hubid")) cfgPrefs.putString("hubid", hid);
+  }
   if (otapw.length()) cfgPrefs.putString("otapw", otapw);
   uint8_t sens = 0;
-  if (server.hasArg("s_on")) {
+  if (server.hasArg("s_air")) sens = LS_ON | LS_I2C | LS_AIR;   // the hub board: its SHT40 only, no probe pins driven
+  else if (server.hasArg("s_on")) {
     sens = LS_ON | (server.hasArg("s_dht") ? LS_DHT : 0) | (server.hasArg("s_ldr") ? LS_LDR : 0) | (server.hasArg("s_i2c") ? LS_I2C : 0);
   }
   cfgPrefs.putUChar("hubsens", sens);
   evr(M_OPS, S_CMD, "SETUP_SAVED", "Settings saved on /setup: restarting to join %s", ssid.c_str());
-  sendPage(200, "<p class=msg>Saved. The hub is restarting and will join <b>" + htmlEsc(ssid) +
-                "</b>. On that network the dashboard is at <a href=http://" HOSTNAME ".local/>http://" HOSTNAME ".local/</a>.</p>");
+  if (ident.ok) {
+    sendPage(200, "<p class=msg>Saved. The hub is restarting and will join <b>" + htmlEsc(ssid) + "</b>. This hotspot closes now.</p>"
+                  "<p><b>Next</b></p><ol><li>Put your phone back on your own Wi-Fi.</li>"
+                  "<li>Scan the QR code on the hub's sticker, or open <a href=" APP_URL ">" APP_URL "</a> and enter the code on the sticker.</li>"
+                  "<li>Power up each sensor next to the hub. It links to this hub by itself within a few minutes.</li></ol>"
+                  "<p class=note>If the hub can't join that network, its hotspot comes back within 3 minutes. Join it again and the page says what went wrong.</p>");
+  } else {
+    sendPage(200, "<p class=msg>Saved. The hub is restarting and will join <b>" + htmlEsc(ssid) +
+                  "</b>. On that network the dashboard is at <a href=http://" HOSTNAME ".local/>http://" HOSTNAME ".local/</a>.</p>"
+                  "<p class=note>If the hub can't join that network, its hotspot comes back within 3 minutes. Join it again and the page says what went wrong.</p>");
+  }
   delay(1500);
   ESP.restart();
 }
@@ -1597,14 +1865,14 @@ static bool cloudFetch(const char *f, uint32_t size, FwSink sink, void *ctx, cha
   if (at < 0) { snprintf(err, en, "the cloud URL doesn't end in /api/ingest"); return false; }
   String url = cfg.url.substring(0, at) + "/api/fw/file?tag=" + cfw.tag + "&f=" + f;
   WiFiClientSecure tls;
-  tls.setInsecure();                               // the release key's signature is what's trusted, not the connection
+  tlsTrust(tls);                                   // checked like uploads: this request carries the hub's secret too
   tls.setHandshakeTimeout(15);
   HTTPClient http;
   http.setTimeout(15000);
   http.setConnectTimeout(10000);
   http.setReuse(false);
   if (!http.begin(tls, url)) { snprintf(err, en, "couldn't start the download"); return false; }
-  http.addHeader("Authorization", String("Bearer ") + cfg.key);
+  http.addHeader("Authorization", authToken());
   int code = http.GET();
   if (code != 200) {
     if (code < 0) snprintf(err, en, "download failed: %s", HTTPClient::errorToString(code).c_str());
@@ -1768,7 +2036,7 @@ static void fwReport(String &b) {
   bool first = true;
   for (int i = 0; i < MAX_NODES; i++) {
     const Node &n = nodes[i];
-    if (!n.used || n.local || !n.connectable) continue;
+    if (!n.used || n.local || !n.connectable || !nodeToCloud(n)) continue;
     if (!first) b += ';';
     first = false;
     b += n.mac; b += '='; b += n.fw[0] ? n.fw : "?";
@@ -2098,7 +2366,7 @@ static uint32_t nodeCheck(int i, const char *mac, uint8_t type, float volt, bool
     if (linked || wrote) {
       opStep("Prove the link key");
       proven = nodeAuth(gw);
-      if (proven) opDone("its proof checks out: it holds this hub's key");
+      if (proven) { opDone("its proof checks out: it holds this hub's key"); mineSet(mac, true); }
     }
     // In its window the node accepts an update without a proof, as from a phone. So a node whose firmware can't
     // finish a link (before 0.13.2 its key and proof arrived cut short) is still brought up to date, and links
@@ -2114,6 +2382,7 @@ static uint32_t nodeCheck(int i, const char *mac, uint8_t type, float volt, bool
         nodeStatus(i, "linking failed: key written, but its proof %s", authWhy);
         opEnd(false, S_WARN_HI, "not linked: key written, but its proof %s; trying again in 2 min", authWhy);
       } else if (linked) {
+        mineSet(mac, false);
         nodeStatus(i, "linked to another hub (proof %s): press its reset button", authWhy);
         opEnd(false, S_WARN_LO, "linked to another hub: press its reset button to link it here");
       } else {
@@ -2130,6 +2399,12 @@ static uint32_t nodeCheck(int i, const char *mac, uint8_t type, float volt, bool
       else opEnd(true, S_ACT_LO, "this hub's link key renewed in its link window (%s)", ver.length() ? ver.c_str() : "?");
       return 40000;
     }
+  }
+  if (nfw.ok && !dfuSameBoard(nfw.ver, ver.c_str())) {   // v0.13: an EVT1 node keeps its own build
+    nodeDisconnect();
+    nodes[i].fails = 0;
+    nodeStatus(i, "%s is built for another board: update it over USB", ver.c_str());
+    return CHECK_EVERY_MS;
   }
   if (!nfw.ok || dfuVersionCompare(nfw.ver, ver.c_str()) <= 0) {
     nodeDisconnect();
@@ -2350,6 +2625,9 @@ static void handleDiagApi() {
   jsonEnd(j, '}'); j += ',';
   j += "\"hub\":{";
   jsonKV(j, "fw", FW_VERSION);
+  jsonKV(j, "id", hubId.c_str());
+  jsonKB(j, "ident", ident.ok);
+  { char mt[MAX_NODES * 18 + 1]; mineToText(mt, sizeof mt); jsonKV(j, "mine", mineOnlyMode ? mt : "all"); }
   jsonKV(j, "slot", run ? run->label : "?");
   jsonKB(j, "trial", trialActive);
   jsonKV(j, "reset", espResetText(esp_reset_reason()));
@@ -2371,6 +2649,7 @@ static void handleDiagApi() {
   jsonKB(j, "crashMine", crashIsMine);
   j += "\"sens\":{";                                // sensors wired to the hub (v0.12)
   jsonKB(j, "on", lsMask & LS_ON);
+  jsonKB(j, "airOnly", lsMask & LS_AIR);
   jsonKB(j, "dht", lsMask & LS_DHT); jsonKB(j, "ldr", lsMask & LS_LDR); jsonKB(j, "i2c", lsMask & LS_I2C);
   jsonKV(j, "mac", localMac);
   jsonKV(j, "air", airSrc);
@@ -2402,7 +2681,8 @@ static void handleDiagApi() {
   jsonKV(j, "downS", ageS(now, wifiDownAt));
   jsonKB(j, "hotspot", apOn);
   jsonKV(j, "hsName", apOn ? apName().c_str() : "");
-  jsonKV(j, "hsClients", apOn ? (long)WiFi.softAPgetStationNum() : 0L);
+  jsonKV(j, "fail", (!WiFi.isConnected() && wifiJoinFails) ? wifiFailText(wifiFailReason) : "");
+  jsonKV(j, "failCode", (long)wifiFailReason);  jsonKV(j, "hsClients", apOn ? (long)WiFi.softAPgetStationNum() : 0L);
   jsonKB(j, "arduinoOta", arduinoOtaUp);
   jsonKB(j, "updatePw", cfg.otapw.length() > 0);
   jsonEnd(j, '}'); j += ',';
@@ -2420,6 +2700,7 @@ static void handleDiagApi() {
   jsonEnd(j, '}'); j += ',';
   j += "\"cloud\":{";
   jsonKB(j, "on", cfg.url.length() > 0);
+  jsonKB(j, "tlsCheck", TLS_CHECKED);
   jsonKV(j, "url", cfg.url.c_str());
   jsonKB(j, "clock", epoch > 1700000000);
   jsonKV(j, "code", (long)lastUploadCode);
@@ -2433,6 +2714,7 @@ static void handleDiagApi() {
   jsonKV(j, "q", (long)qCount); jsonKV(j, "qMax", (long)QUEUE_LEN);
   jsonKV(j, "c", (long)cCount); jsonKV(j, "cMax", (long)CLIM_LEN);
   jsonKV(j, "l", (long)lCount); jsonKV(j, "lMax", (long)LIGHT_LEN);
+  jsonKV(j, "s", (long)sCount); jsonKV(j, "sMax", (long)SOIL_LEN);
   jsonKV(j, "streak", (long)uploadFailStreak);
   // How far behind the cloud is: age of the oldest reading still waiting to be sent.
   jsonKV(j, "oldestS", (qCount && epoch > 1700000000) ? (long)(epoch - queue_[qHead].ts) : (qCount ? -2L : -1L));
@@ -2578,11 +2860,56 @@ static void localInfo() {
   else       Serial.println("cal=no OK");
 }
 
+// Factory provisioning over USB (tools/provision_hub.py), before the case-folding below: the secret is case-sensitive.
+//   PROVISION <hub> <secret>   store this hub's identity from Admin > Accounts > Make hubs, then restart
+//   PROVISION CLEAR            forget it (back to the shared key and hubId)
+//   IDENT                      hub ID, whether provisioned, the secret's fingerprint (never the secret), its nodes
+static bool identCommand(const char *line) {
+  if (!strncasecmp(line, "IDENT", 5) && !line[5]) {
+    char fp[17] = "none";
+    if (ident.ok) {
+      uint8_t h[32];
+      mbedtls_sha256((const uint8_t *)ident.secret.c_str(), ident.secret.length(), h, 0);
+      for (int k = 0; k < 8; k++) snprintf(fp + 2 * k, 3, "%02x", h[k]);
+    }
+    char mt[MAX_NODES * 18 + 1];
+    mineToText(mt, sizeof mt);
+    Serial.printf("IDENT hub=%s provisioned=%d secret_sha=%s ap=%s appw=%s fw=%s mine=%s OK\n", hubId.c_str(), ident.ok ? 1 : 0, fp,
+                  apName().c_str(), apPass().c_str(), FW_VERSION, mineOnlyMode ? (mt[0] ? mt : "-") : "all");
+    return true;
+  }
+  if (strncasecmp(line, "PROVISION ", 10)) return false;
+  const char *a = line + 10;
+  if (!strcasecmp(a, "CLEAR")) {
+    idPrefs.clear();
+    cfgPrefs.remove("mine");
+    Serial.println("PROVISION CLEARED OK: restarting");
+    delay(300);
+    ESP.restart();
+  }
+  char hub[40] = "", secret[112] = "";
+  if (sscanf(a, "%39s %111s", hub, secret) != 2) { Serial.println("PROVISION FAIL reason=usage (PROVISION <hub> <secret>)"); return true; }
+  size_t hl = strlen(hub), sl = strlen(secret);
+  bool ok = hl >= 1 && hl <= 32 && sl >= 20 && sl <= 100;
+  for (char *c = hub; *c; c++) { if (!isalnum((unsigned char)*c) && *c != '_' && *c != '.' && *c != '-') ok = false; *c = tolower((unsigned char)*c); }
+  for (const char *c = secret; *c; c++) if (!isalnum((unsigned char)*c) && *c != '_' && *c != '-') ok = false;
+  if (!ok) { Serial.println("PROVISION FAIL reason=bad_format (hub: 1-32 of A-Z 0-9 . _ -; secret: 20-100 base64url)"); return true; }
+  idPrefs.putString("hub", hub);
+  idPrefs.putString("secret", secret);
+  cfgPrefs.remove("mine");                          // a new identity starts with no nodes of its own
+  bool saved = idPrefs.getString("hub", "") == hub && idPrefs.getString("secret", "") == secret;
+  Serial.printf(saved ? "PROVISION OK hub=%s: restarting\n" : "PROVISION FAIL reason=flash_write hub=%s\n", hub);
+  if (saved) { delay(300); ESP.restart(); }
+  return true;
+}
+
 static void localCommand(char *line) {
+  if (identCommand(line)) return;
   for (char *c = line; *c; c++) if (*c >= 'a' && *c <= 'z') *c -= 32;   // case-insensitive
   if (!line[0]) return;
   if (!(lsMask & LS_ON)) { Serial.println("ERR hub sensors are off: tick \"Sensors wired to this hub\" at http://" HOSTNAME ".local/setup"); return; }
   unsigned a = 0, w = 0;
+  if ((lsMask & LS_AIR) && !strncmp(line, "CAL", 3)) { Serial.println("ERR this hub reads only its board's air sensor: no probe to calibrate"); return; }
   if (!strcmp(line, "INFO")) localInfo();
   else if (!strcmp(line, "CAL AIR"))   { if (measurePoint("AIR", pendAir))     { if (pendWater) finishCal(pendAir, pendWater); } else pendAir = 0; }
   else if (!strcmp(line, "CAL WATER")) { if (measurePoint("WATER", pendWater)) { if (pendAir) finishCal(pendAir, pendWater); } else pendWater = 0; }
@@ -2593,7 +2920,7 @@ static void localCommand(char *line) {
 }
 
 static void serviceLocalSerial() {
-  static char buf[48];
+  static char buf[160];                              // PROVISION carries a 43-character secret
   static uint8_t n = 0;
   while (Serial.available()) {
     char c = (char)Serial.read();
@@ -2602,10 +2929,25 @@ static void serviceLocalSerial() {
   }
 }
 
+// The hub board's own reading (LS_AIR): air and supply only, no moisture object.
+static uint8_t buildAirPacket(uint8_t *b, uint8_t pid, bool airOk, float tempC, float rh) {
+  uint8_t n = 0;
+  b[n++] = 0xD2; b[n++] = 0xFC; b[n++] = 0x40; b[n++] = 0x00; b[n++] = pid;
+  if (airOk) {
+    int16_t t = (int16_t)lroundf(tempC * 100.0f);
+    uint16_t h = (uint16_t)lroundf(rh * 100.0f);
+    b[n++] = 0x02; b[n++] = (uint8_t)(t & 0xFF); b[n++] = (uint8_t)((uint16_t)t >> 8);
+    b[n++] = 0x03; b[n++] = (uint8_t)(h & 0xFF); b[n++] = (uint8_t)(h >> 8);
+  }
+  b[n++] = 0x0C; b[n++] = (uint8_t)(ESP_VDD_MV & 0xFF); b[n++] = (uint8_t)(ESP_VDD_MV >> 8);
+  return n;
+}
+
 static void localReading() {
   static uint8_t pid = 0;
   static AirFilter airF = {false, false, 0, 0, 0, 0};
-  uint16_t cap  = readCapacitive();
+  bool airOnly = lsMask & LS_AIR;
+  uint16_t cap  = airOnly ? 0 : readCapacitive();
   float tempC = 0, rh = 0;
   bool airRead = false, airOk = false;
   if (hasAirSensor()) {
@@ -2621,7 +2963,8 @@ static void localReading() {
 
   // The node's own packet, decoded by the hub's own parser: identical numbers to a Bluetooth node.
   uint8_t svc[31];
-  uint8_t len = buildBTHome(svc, ++pid, airOk, tempC, rh, luxOk, lux, ESP_VDD_MV / 1000.0f, capPct, cap, uvOk, uvi);
+  uint8_t len = airOnly ? buildAirPacket(svc, ++pid, airOk, tempC, rh)
+                        : buildBTHome(svc, ++pid, airOk, tempC, rh, luxOk, lux, ESP_VDD_MV / 1000.0f, capPct, cap, uvOk, uvi);
   BTHomePacket p;
   if (parseBTHome(svc + 2, len - 2, p)) handlePacket(localMac, 0, 0, false, p, true);
   uint32_t now = millis();
@@ -2648,8 +2991,9 @@ static void localReading() {
   if (ltrOk) snprintf(luxTxt, sizeof luxTxt, uvOk ? "light %.0f lux uv %.1f" : "light %.0f lux", lux, uvi);
   else if (lsMask & LS_LDR) snprintf(luxTxt, sizeof luxTxt, "light %.0f lux (adc %u)", lux, ldrAdc);
   else snprintf(luxTxt, sizeof luxTxt, "light: none");
-  if (capPct >= 0) snprintf(capTxt, sizeof capTxt, "capacitive %4u = %5.1f%%", cap, capPct / 100.0f);
-  else             snprintf(capTxt, sizeof capTxt, "capacitive %4u (uncal)", cap);
+  if (airOnly)          snprintf(capTxt, sizeof capTxt, "probe: none");
+  else if (capPct >= 0) snprintf(capTxt, sizeof capTxt, "capacitive %4u = %5.1f%%", cap, capPct / 100.0f);
+  else                  snprintf(capTxt, sizeof capTxt, "capacitive %4u (uncal)", cap);
   Serial.printf("#%u dt=%lums  %s  %s  %s  VDD %.2f V\n", pid, (unsigned long)localLastDt, capTxt, airTxt, luxTxt, ESP_VDD_MV / 1000.0f);
 }
 
@@ -2672,7 +3016,8 @@ static void localStart() {
   a.toUpperCase();
   strlcpy(localMac, a.c_str(), sizeof localMac);
   if (mask & LS_ON) {
-    evr(M_SENS, S_ACT_LO, "SENS_CONFIG", "Sensors wired to this hub: capacitive probe%s%s; air %s, light %s%s; factory calibration %s",
+    if (mask & LS_AIR) evr(M_SENS, S_ACT_LO, "SENS_CONFIG", "Sensors on this hub's board: air from %s, no probe", airSrc);
+    else evr(M_SENS, S_ACT_LO, "SENS_CONFIG", "Sensors wired to this hub: capacitive probe%s%s; air %s, light %s%s; factory calibration %s",
              (mask & LS_DHT) ? ", DHT11" : "", (mask & LS_I2C) ? ", I2C bus" : "",
              airSrc, lightName(), ltrOk ? ", UV ltr390" : "", calOk ? "yes" : "no (run tools/factory_cal.py)");
     if ((mask & LS_I2C) && !shtOk && !ahtOk && !ltrOk) evr(M_SENS, S_WARN_LO, "SENS_NO_I2C", "Sensors wired to this hub: no I2C sensor answered on %s", I2C_PINS);
@@ -2701,6 +3046,7 @@ void setup() {
   trialCheckAtBoot();                              // may switch back to the previous firmware and restart
   loadConfig();
   pinMode(SETUP_BTN_PIN, INPUT_PULLUP);
+  pinMode(SETUP_BTN2_PIN, INPUT_PULLUP);
 
 #if USE_EXTERNAL_ANTENNA
   pinMode(3, OUTPUT); digitalWrite(3, LOW);    // enable the RF switch
@@ -2709,6 +3055,7 @@ void setup() {
 #endif
 
   WiFi.mode(WIFI_STA);
+  WiFi.onEvent(onWifiDisconnect, ARDUINO_EVENT_WIFI_STA_DISCONNECTED);
   WiFi.setHostname(HOSTNAME);
   WiFi.setAutoReconnect(true);
   // Join the strongest access point of the network, every time (v0.13.7). The default fast scan takes the first
@@ -2770,6 +3117,8 @@ void setup() {
 void loop() {
   server.handleClient();
   uint32_t now = millis();
+  scanPoll();
+  if (apOn && !scanBusy && !WiFi.softAPgetStationNum() && (!scanAt || now - scanAt > 60000)) scanStart();
 
   bool connected = WiFi.status() == WL_CONNECTED;
   if (connected && !wasConnected) {
@@ -2779,6 +3128,8 @@ void loop() {
              (int)WiFi.channel(), (int)WiFi.RSSI(), WiFi.BSSIDstr().c_str());
     Serial.printf("Dashboard: http://%s/  (http://%s.local/)\n", WiFi.localIP().toString().c_str(), HOSTNAME);
     everConnected = true;
+    wifiAuthFails = wifiJoinFails = 0;
+    wifiFailReason = 0;
     wifiUps++;
     wifiDownAt = 0;
     startArduinoOta();
@@ -2826,11 +3177,12 @@ void loop() {
   // BOOT button is held for 3 s. Wi-Fi retries pause while a phone is on it (they would knock it off).
   static uint32_t btnSince = 0;
   static bool btnFired = false;
-  if (digitalRead(SETUP_BTN_PIN) == LOW) {
+  if (digitalRead(SETUP_BTN_PIN) == LOW || digitalRead(SETUP_BTN2_PIN) == LOW) {
     if (!btnSince) btnSince = now | 1;
     if (!btnFired && now - btnSince >= 3000) { btnFired = true; openSetup(SETUP_OPEN_MS, "BOOT button"); }
   } else { btnSince = 0; btnFired = false; }
-  if (!apOn && !everConnected && cfg.ssid.length() && now >= SETUP_AFTER_MS) openSetup(0, "saved Wi-Fi not found");
+  if (!apOn && !everConnected && cfg.ssid.length() && (now >= SETUP_AFTER_MS || wifiAuthFails >= 3))
+    openSetup(0, wifiAuthFails >= 3 ? "saved Wi-Fi refused the password" : "saved Wi-Fi not found");
   int apClients = apOn ? WiFi.softAPgetStationNum() : 0;
   if (apOn && apClients && !connected && cfg.ssid.length() && !staPaused) {
     staPaused = true;
