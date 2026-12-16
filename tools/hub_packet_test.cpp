@@ -250,6 +250,22 @@ int main() {
   mineOnlyMode = false;
   CHECK(nodeToCloud(nodes[nn]));                          // a hub without its own identity sends every node, as before
 
+  // 11. The hub board's air sensor (v0.15.0): a local reading with air and no probe counts; a node's does not.
+  {
+    BTHomePacket p; memset(&p, 0, sizeof p);
+    p.hasPid = true; p.pid = 1; p.hasVolt = true; p.volt = 3.3f; p.hasTemp = p.hasHum = true; p.tempC = 22.5f; p.humidity = 41;
+    const char *HA = "11:22:33:44:55:77", *NA = "AA:BB:CC:DD:EE:6A";
+    int cBefore = cCount;
+    fakeMs += 60000; fakeEpoch += 60;
+    handlePacket(HA, 0, 0, false, p, true);
+    handlePacket(NA, -60, 1, true, p);
+    int ha = findNode(HA, false);
+    CHECK(ha >= 0 && nodes[ha].local && nodes[ha].hasAir && fabsf(nodes[ha].tempC - 22.5f) < 0.01f);
+    CHECK(findSensor(ha, 0, false) < 0);                  // no probe card for it
+    CHECK(findNode(NA, false) < 0);                       // a node with no soil reading is still ignored
+    CHECK(cCount == cBefore + 1);                         // its air goes to the cloud
+  }
+
   printf(fails ? "%d FAILURES\n" : "ALL PASS\n", fails);
   return fails ? 1 : 0;
 }

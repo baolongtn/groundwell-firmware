@@ -31,12 +31,14 @@ try:
 except ValueError:
     pass
 check(len(ph.fingerprint(SECRET1)) == 16, "fingerprint is 16 hex")
-idl = f"IDENT hub=gw-0001 provisioned=1 secret_sha={ph.fingerprint(SECRET1)} ap=groundwell-GW-0001 fw=0.15.0 mine=- OK"
+check(ph.hotspot_password(SECRET1) == "QK920QHD3E", "hotspot password vector (same as hotspot_pw_test.cpp and labels.mjs)")
+idl = f"IDENT hub=gw-0001 provisioned=1 secret_sha={ph.fingerprint(SECRET1)} ap=groundwell-GW-0001 appw={ph.hotspot_password(SECRET1)} fw=0.15.0 mine=- OK"
 i = ph.parse_ident(idl)
 check(i["provisioned"] and i["hub"] == "gw-0001" and i["ap"] == "groundwell-GW-0001", "parse IDENT")
 check(ph.check_ident(i, rows[0]) == "", "identity matches")
 check(ph.check_ident(i, rows[1]) == "wrong_hub", "other row")
 check(ph.check_ident(dict(i, secret_sha="0" * 16), rows[0]) == "wrong_secret", "secret mismatch")
+check(ph.check_ident(dict(i, appw="groundwell"), rows[0]) == "wrong_hotspot_password", "hotspot password mismatch")
 check(ph.check_ident(ph.parse_ident("IDENT hub=hub-4b64 provisioned=0 secret_sha=none OK"), rows[0]) == "not_provisioned", "not provisioned")
 check(ph.check_ident(None, rows[0]) == "no_ident_reply" and ph.parse_ident("noise") is None, "no reply")
 
@@ -51,7 +53,7 @@ if os.name != "nt":
         time.sleep(0.5)
         r = run("--next")
         out = r.stdout + r.stderr
-        check(r.returncode == 0 and "PASS  GW-0001" in out and "groundwell-GW-0001" in out, "first hub provisioned: " + out)
+        check(r.returncode == 0 and "PASS  GW-0001" in out and "groundwell-GW-0001" in out and "password QK920QHD3E" in out, "first hub provisioned: " + out)
         r = run("--next")
         out = r.stdout + r.stderr
         check(r.returncode != 0 and "already holds gw-0001" in out, "a provisioned hub is not overwritten without --force: " + out)

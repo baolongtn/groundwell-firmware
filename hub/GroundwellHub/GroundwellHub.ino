@@ -145,6 +145,7 @@
 #include <time.h>
 #include <esp_mac.h>
 #include <mbedtls/sha256.h>
+#include <mbedtls/md.h>
 #include "bthome.h"
 #if __has_include("pages_gz.h")
   #include "pages_gz.h"                // page.h and diag_page.h gzipped (tools/make_pages_gz.py; the GitHub build makes it)
@@ -219,7 +220,7 @@ static const char *FW_VERSION = GW_FW_VERSION;
 #endif
 #define DEFAULT_CLOUD_URL "https://groundwell.groundwell.workers.dev/api/ingest"   // pre-filled on the setup page; a provisioned hub always uses it
 #define APP_URL     "https://app.groundwellgrows.com"   // where a customer claims the hub (the sticker's QR opens APP_URL/claim)
-#define SETUP_AP_PASS "groundwell"              // setup hotspot password (8+ characters). A product needs one per unit, on its label.
+#define SETUP_AP_PASS "groundwell"              // setup hotspot password of a hub without its own identity; a provisioned hub uses apPass()
 #define HOSTNAME    "plants"
 #define HUB_ID      "home"                      // cloud name of a hub that was already uploading before 0.15.0 (see hubId)
 #define USE_EXTERNAL_ANTENNA 0                  // 1 if a U.FL antenna is plugged into the XIAO
@@ -392,6 +393,17 @@ struct Ident { bool ok; String hub, secret; } ident;
 String hubId;                                  // the name this hub uploads under
 Preferences idPrefs;                           // namespace "gwid": a settings change or reset never touches it
 static String authToken();
+// Cloud connections check the server's certificate against Mozilla's root list, built into the core (v0.15.0;
+// esp32 core 3.3.12 or later, about 70 KB). Before, the hub took any certificate: someone who could intercept its
+// traffic could have read the hub's secret. An older core still builds, without the check.
+#if defined(ESP_ARDUINO_VERSION) && ESP_ARDUINO_VERSION >= ESP_ARDUINO_VERSION_VAL(3, 3, 12)
+  #define TLS_CHECKED 1
+  static void tlsTrust(WiFiClientSecure &tls) { tls.useBuiltinCACertBundle(); }
+#else
+  #define TLS_CHECKED 0
+  #warning "esp32 core older than 3.3.12: the hub won't check the cloud's certificate. Update the core (Boards Manager)."
+  static void tlsTrust(WiFiClientSecure &tls) { tls.setInsecure(); }
+#endif
 static String macTail(bool upper);
 Preferences cfgPrefs, otaPrefs;
 DNSServer dns;
@@ -554,7 +566,7 @@ static void enqueue(uint8_t node, uint8_t ch, uint16_t raw) {
 // ---------------- BLE ----------------
 // local = a reading from the hub's own sensors (v0.12): same path, but it isn't Bluetooth traffic.
 static void handlePacket(const char *mac, int rssi, uint8_t addrType, bool connectable, const BTHomePacket &p, bool local = false) {
-  if (p.nCounts == 0 && !p.hasMoist) return;
+  if (p.nCounts == 0 && !p.hasMoist && !(local && p.hasTemp)) return;   // the hub board's air sensor sends no probe (v0.15.0)
   if (!local) { advHeard++; advTotal++; }
   xSemaphoreTake(lock, portMAX_DELAY);
   int ni = findNode(mac, local || nodeMayTakeSlot(mac));
@@ -847,7 +859,7 @@ static void uploadBatch() {
     code = -100;   // not enough memory for a TLS handshake (about 40 kB, largest piece about 17 kB): skip this round instead of crashing
   } else {
     WiFiClientSecure tls;
-    tls.setInsecure();   // TLS-encrypted; server certificate not pinned yet (see README)
+    tlsTrust(tls);       // the cloud's certificate is checked (TLS_CHECKED)
     tls.setHandshakeTimeout(15);
     HTTPClient http;
     http.setTimeout(10000);
@@ -1182,9 +1194,48 @@ static void loadConfig() {
 }
 
 // ---------------- setup hotspot ----------------
+// A provisioned hub's hotspot password: 10 characters from its secret (HMAC-SHA256 with "groundwell-hotspot", in the
+// claim codes' alphabet). The sticker shows it (the cloud's tools/labels.mjs and tools/provision_hub.py work it out the
+// same way from the CSV), so each hub's hotspot has its own password and the secret itself is never printed.
+// ---- hotspot password (host-tested: tools/hotspot_pw_test.cpp) ----
+static void hotspotPass(const char *secret, char out[11]) {
+  static const char ALPHA[] = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+  static const char MSG[] = "groundwell-hotspot";
+  uint8_t h[32];
+  mbedtls_md_hmac(mbedtls_md_info_from_type(MBEDTLS_MD_SHA256), (const uint8_t *)secret, strlen(secret), (const uint8_t *)MSG, strlen(MSG), h);
+  for (int k = 0; k < 10; k++) out[k] = ALPHA[h[k] & 31];
+  out[10] = 0;
+}
+// ---- end hotspot password ----
+static String apPass() {
+  if (!ident.ok) return SETUP_AP_PASS;
+  char pw[11];
+  hotspotPass(ident.secret.c_str(), pw);
+  return String(pw);
+}
+
 static String apName() {                          // the sticker shows the serial, so a provisioned hub's hotspot does too
   if (ident.ok) { String id = ident.hub; id.toUpperCase(); return "groundwell-" + id; }
   return "groundwell-setup-" + macTail(true);
+}
+
+// Why the last Wi-Fi join failed (v0.15.0), from the station's disconnect event: the setup page says it in words,
+// and a refused password opens the hotspot after 3 tries instead of after 3 minutes.
+static volatile uint8_t wifiFailReason = 0;
+static volatile uint16_t wifiAuthFails = 0, wifiJoinFails = 0;
+static bool wifiReasonIsAuth(uint8_t r) { return r == 2 || r == 14 || r == 15 || r == 202 || r == 204; }   // auth expired, MIC, 4-way/handshake timeout, auth failed
+static bool wifiReasonIsMissing(uint8_t r) { return r == 201 || (r >= 210 && r <= 212); }               // no access point (or none we may use)
+static const char *wifiFailText(uint8_t r) {
+  if (wifiReasonIsAuth(r)) return "the password was refused (or the signal is very weak). Check the password and try again.";
+  if (wifiReasonIsMissing(r)) return "the network wasn't found. Check the name, that it is a 2.4 GHz network (the hub can't use 5 GHz), and that the hub is in range of the router.";
+  if (r == 203 || r == 205) return "the router didn't let it connect. Try again, or restart the router.";
+  return "the connection failed. Try again; if it keeps failing, restart the router.";
+}
+static void onWifiDisconnect(arduino_event_id_t, arduino_event_info_t info) {
+  uint8_t r = info.wifi_sta_disconnected.reason;
+  wifiFailReason = r;
+  wifiJoinFails = wifiJoinFails + 1;
+  if (wifiReasonIsAuth(r)) wifiAuthFails = wifiAuthFails + 1;
 }
 
 // Wi-Fi networks for the setup page. Scanned in the background (when the hotspot opens, and again each minute
@@ -1222,12 +1273,12 @@ static void scanPoll() {
 
 static void openSetup(uint32_t forMs, const char *why) {
   if (!apOn) {
-    WiFi.softAP(apName().c_str(), SETUP_AP_PASS);
+    WiFi.softAP(apName().c_str(), apPass().c_str());
     dns.start(53, "*", WiFi.softAPIP());          // every name points at the hub, so phones show the setup page
     apOn = true;
     scanStart();
     evr(M_WIFI, S_WARN_LO, "HOTSPOT_OPEN", "Setup hotspot open (%s): join \"%s\", then open http://%s/setup", why, apName().c_str(), WiFi.softAPIP().toString().c_str());
-    Serial.printf("  hotspot password: \"%s\"\n", SETUP_AP_PASS);
+    Serial.printf("  hotspot password: \"%s\"%s\n", apPass().c_str(), ident.ok ? " (on the hub's sticker)" : "");
   }
   apIdleSince = 0;
   if (forMs) apCloseAt = (millis() + forMs) | 1;
@@ -1507,6 +1558,9 @@ static bool setupAuthOk() {
 static void handleSetupPage(const String &msg, bool isErr) {
   if (!scanAt) scanStart();                          // first visit with no list yet: the next load has one
   String b;
+  if (!msg.length() && cfg.ssid.length() && WiFi.status() != WL_CONNECTED && wifiJoinFails) {
+    b += "<p class='msg err'>The hub couldn't join <b>"; b += htmlEsc(cfg.ssid); b += "</b>: "; b += wifiFailText(wifiFailReason); b += "</p>";
+  }
   if (msg.length()) { b += "<p class='msg"; b += isErr ? " err" : ""; b += "'>"; b += msg; b += "</p>"; }
   b += "<form method=post action=/setup>";
   b += "<label>Wi-Fi network (2.4 GHz)</label><input name=ssid list=nets required maxlength=32 value=\""; b += htmlEsc(cfg.ssid); b += "\"><datalist id=nets>"; b += scanOpts; b += "</datalist>";
@@ -1531,12 +1585,14 @@ static void handleSetupPage(const String &msg, bool isErr) {
     b += "<label class=c><input type=checkbox name="; b += name; b += (m & bit) ? " checked" : ""; b += "> "; b += text; b += "</label>";
   };
   b += "<label>Sensors wired to this hub</label>";
-  b += "<div class=note>For a hub built on a breadboard. On a groundwell hub board leave these unticked: its pins are wired differently.</div>";
+  b += "<div class=note>For a hub built on a breadboard. On a groundwell hub board leave these unticked (its pins are wired differently) and use the box below.</div>";
   chk("s_on", LS_ON, "Capacitive probe on D0, powered from D1 (turns the hub's own sensors on)");
   chk("s_dht", LS_DHT, "DHT11 on D6");
   chk("s_ldr", LS_LDR, "Photoresistor from D7 to D2 (1 kOhm from D2 to GND)");
 #if HUB_I2C_SENSORS
   chk("s_i2c", LS_I2C, "I2C sensors on D4/D5 (SHT40 or AHT20, LTR390; found automatically)");
+  b += "<label>On a groundwell hub board</label>";
+  chk("s_air", LS_AIR, "Read the board's air sensor (SHT40): temperature and humidity of the room");
 #endif
   b += "<div class=note>The hub reads these like a node, every 60 s, and shows them as one more pot. Leave all unticked for a hub without sensors.</div>";
   b += "</details>";
@@ -1567,7 +1623,8 @@ static void handleSetupSave() {
   }
   if (otapw.length()) cfgPrefs.putString("otapw", otapw);
   uint8_t sens = 0;
-  if (server.hasArg("s_on")) {
+  if (server.hasArg("s_air")) sens = LS_ON | LS_I2C | LS_AIR;   // the hub board: its SHT40 only, no probe pins driven
+  else if (server.hasArg("s_on")) {
     sens = LS_ON | (server.hasArg("s_dht") ? LS_DHT : 0) | (server.hasArg("s_ldr") ? LS_LDR : 0) | (server.hasArg("s_i2c") ? LS_I2C : 0);
   }
   cfgPrefs.putUChar("hubsens", sens);
@@ -1577,11 +1634,11 @@ static void handleSetupSave() {
                   "<p><b>Next</b></p><ol><li>Put your phone back on your own Wi-Fi.</li>"
                   "<li>Scan the QR code on the hub's sticker, or open <a href=" APP_URL ">" APP_URL "</a> and enter the code on the sticker.</li>"
                   "<li>Power up each sensor next to the hub. It links to this hub by itself within a few minutes.</li></ol>"
-                  "<p class=note>If the hotspot comes back in 3 minutes, the hub couldn't join that network: check the password, and that it is a 2.4 GHz network.</p>");
+                  "<p class=note>If the hub can't join that network, its hotspot comes back within 3 minutes. Join it again and the page says what went wrong.</p>");
   } else {
     sendPage(200, "<p class=msg>Saved. The hub is restarting and will join <b>" + htmlEsc(ssid) +
                   "</b>. On that network the dashboard is at <a href=http://" HOSTNAME ".local/>http://" HOSTNAME ".local/</a>.</p>"
-                  "<p class=note>If the hotspot comes back in 3 minutes, the hub couldn't join that network: check the password, and that it is a 2.4 GHz network.</p>");
+                  "<p class=note>If the hub can't join that network, its hotspot comes back within 3 minutes. Join it again and the page says what went wrong.</p>");
   }
   delay(1500);
   ESP.restart();
@@ -1808,7 +1865,7 @@ static bool cloudFetch(const char *f, uint32_t size, FwSink sink, void *ctx, cha
   if (at < 0) { snprintf(err, en, "the cloud URL doesn't end in /api/ingest"); return false; }
   String url = cfg.url.substring(0, at) + "/api/fw/file?tag=" + cfw.tag + "&f=" + f;
   WiFiClientSecure tls;
-  tls.setInsecure();                               // the release key's signature is what's trusted, not the connection
+  tlsTrust(tls);                                   // checked like uploads: this request carries the hub's secret too
   tls.setHandshakeTimeout(15);
   HTTPClient http;
   http.setTimeout(15000);
@@ -2592,6 +2649,7 @@ static void handleDiagApi() {
   jsonKB(j, "crashMine", crashIsMine);
   j += "\"sens\":{";                                // sensors wired to the hub (v0.12)
   jsonKB(j, "on", lsMask & LS_ON);
+  jsonKB(j, "airOnly", lsMask & LS_AIR);
   jsonKB(j, "dht", lsMask & LS_DHT); jsonKB(j, "ldr", lsMask & LS_LDR); jsonKB(j, "i2c", lsMask & LS_I2C);
   jsonKV(j, "mac", localMac);
   jsonKV(j, "air", airSrc);
@@ -2623,7 +2681,8 @@ static void handleDiagApi() {
   jsonKV(j, "downS", ageS(now, wifiDownAt));
   jsonKB(j, "hotspot", apOn);
   jsonKV(j, "hsName", apOn ? apName().c_str() : "");
-  jsonKV(j, "hsClients", apOn ? (long)WiFi.softAPgetStationNum() : 0L);
+  jsonKV(j, "fail", (!WiFi.isConnected() && wifiJoinFails) ? wifiFailText(wifiFailReason) : "");
+  jsonKV(j, "failCode", (long)wifiFailReason);  jsonKV(j, "hsClients", apOn ? (long)WiFi.softAPgetStationNum() : 0L);
   jsonKB(j, "arduinoOta", arduinoOtaUp);
   jsonKB(j, "updatePw", cfg.otapw.length() > 0);
   jsonEnd(j, '}'); j += ',';
@@ -2641,6 +2700,7 @@ static void handleDiagApi() {
   jsonEnd(j, '}'); j += ',';
   j += "\"cloud\":{";
   jsonKB(j, "on", cfg.url.length() > 0);
+  jsonKB(j, "tlsCheck", TLS_CHECKED);
   jsonKV(j, "url", cfg.url.c_str());
   jsonKB(j, "clock", epoch > 1700000000);
   jsonKV(j, "code", (long)lastUploadCode);
@@ -2814,8 +2874,8 @@ static bool identCommand(const char *line) {
     }
     char mt[MAX_NODES * 18 + 1];
     mineToText(mt, sizeof mt);
-    Serial.printf("IDENT hub=%s provisioned=%d secret_sha=%s ap=%s fw=%s mine=%s OK\n", hubId.c_str(), ident.ok ? 1 : 0, fp,
-                  apName().c_str(), FW_VERSION, mineOnlyMode ? (mt[0] ? mt : "-") : "all");
+    Serial.printf("IDENT hub=%s provisioned=%d secret_sha=%s ap=%s appw=%s fw=%s mine=%s OK\n", hubId.c_str(), ident.ok ? 1 : 0, fp,
+                  apName().c_str(), apPass().c_str(), FW_VERSION, mineOnlyMode ? (mt[0] ? mt : "-") : "all");
     return true;
   }
   if (strncasecmp(line, "PROVISION ", 10)) return false;
@@ -2849,6 +2909,7 @@ static void localCommand(char *line) {
   if (!line[0]) return;
   if (!(lsMask & LS_ON)) { Serial.println("ERR hub sensors are off: tick \"Sensors wired to this hub\" at http://" HOSTNAME ".local/setup"); return; }
   unsigned a = 0, w = 0;
+  if ((lsMask & LS_AIR) && !strncmp(line, "CAL", 3)) { Serial.println("ERR this hub reads only its board's air sensor: no probe to calibrate"); return; }
   if (!strcmp(line, "INFO")) localInfo();
   else if (!strcmp(line, "CAL AIR"))   { if (measurePoint("AIR", pendAir))     { if (pendWater) finishCal(pendAir, pendWater); } else pendAir = 0; }
   else if (!strcmp(line, "CAL WATER")) { if (measurePoint("WATER", pendWater)) { if (pendAir) finishCal(pendAir, pendWater); } else pendWater = 0; }
@@ -2868,10 +2929,25 @@ static void serviceLocalSerial() {
   }
 }
 
+// The hub board's own reading (LS_AIR): air and supply only, no moisture object.
+static uint8_t buildAirPacket(uint8_t *b, uint8_t pid, bool airOk, float tempC, float rh) {
+  uint8_t n = 0;
+  b[n++] = 0xD2; b[n++] = 0xFC; b[n++] = 0x40; b[n++] = 0x00; b[n++] = pid;
+  if (airOk) {
+    int16_t t = (int16_t)lroundf(tempC * 100.0f);
+    uint16_t h = (uint16_t)lroundf(rh * 100.0f);
+    b[n++] = 0x02; b[n++] = (uint8_t)(t & 0xFF); b[n++] = (uint8_t)((uint16_t)t >> 8);
+    b[n++] = 0x03; b[n++] = (uint8_t)(h & 0xFF); b[n++] = (uint8_t)(h >> 8);
+  }
+  b[n++] = 0x0C; b[n++] = (uint8_t)(ESP_VDD_MV & 0xFF); b[n++] = (uint8_t)(ESP_VDD_MV >> 8);
+  return n;
+}
+
 static void localReading() {
   static uint8_t pid = 0;
   static AirFilter airF = {false, false, 0, 0, 0, 0};
-  uint16_t cap  = readCapacitive();
+  bool airOnly = lsMask & LS_AIR;
+  uint16_t cap  = airOnly ? 0 : readCapacitive();
   float tempC = 0, rh = 0;
   bool airRead = false, airOk = false;
   if (hasAirSensor()) {
@@ -2887,7 +2963,8 @@ static void localReading() {
 
   // The node's own packet, decoded by the hub's own parser: identical numbers to a Bluetooth node.
   uint8_t svc[31];
-  uint8_t len = buildBTHome(svc, ++pid, airOk, tempC, rh, luxOk, lux, ESP_VDD_MV / 1000.0f, capPct, cap, uvOk, uvi);
+  uint8_t len = airOnly ? buildAirPacket(svc, ++pid, airOk, tempC, rh)
+                        : buildBTHome(svc, ++pid, airOk, tempC, rh, luxOk, lux, ESP_VDD_MV / 1000.0f, capPct, cap, uvOk, uvi);
   BTHomePacket p;
   if (parseBTHome(svc + 2, len - 2, p)) handlePacket(localMac, 0, 0, false, p, true);
   uint32_t now = millis();
@@ -2914,8 +2991,9 @@ static void localReading() {
   if (ltrOk) snprintf(luxTxt, sizeof luxTxt, uvOk ? "light %.0f lux uv %.1f" : "light %.0f lux", lux, uvi);
   else if (lsMask & LS_LDR) snprintf(luxTxt, sizeof luxTxt, "light %.0f lux (adc %u)", lux, ldrAdc);
   else snprintf(luxTxt, sizeof luxTxt, "light: none");
-  if (capPct >= 0) snprintf(capTxt, sizeof capTxt, "capacitive %4u = %5.1f%%", cap, capPct / 100.0f);
-  else             snprintf(capTxt, sizeof capTxt, "capacitive %4u (uncal)", cap);
+  if (airOnly)          snprintf(capTxt, sizeof capTxt, "probe: none");
+  else if (capPct >= 0) snprintf(capTxt, sizeof capTxt, "capacitive %4u = %5.1f%%", cap, capPct / 100.0f);
+  else                  snprintf(capTxt, sizeof capTxt, "capacitive %4u (uncal)", cap);
   Serial.printf("#%u dt=%lums  %s  %s  %s  VDD %.2f V\n", pid, (unsigned long)localLastDt, capTxt, airTxt, luxTxt, ESP_VDD_MV / 1000.0f);
 }
 
@@ -2938,7 +3016,8 @@ static void localStart() {
   a.toUpperCase();
   strlcpy(localMac, a.c_str(), sizeof localMac);
   if (mask & LS_ON) {
-    evr(M_SENS, S_ACT_LO, "SENS_CONFIG", "Sensors wired to this hub: capacitive probe%s%s; air %s, light %s%s; factory calibration %s",
+    if (mask & LS_AIR) evr(M_SENS, S_ACT_LO, "SENS_CONFIG", "Sensors on this hub's board: air from %s, no probe", airSrc);
+    else evr(M_SENS, S_ACT_LO, "SENS_CONFIG", "Sensors wired to this hub: capacitive probe%s%s; air %s, light %s%s; factory calibration %s",
              (mask & LS_DHT) ? ", DHT11" : "", (mask & LS_I2C) ? ", I2C bus" : "",
              airSrc, lightName(), ltrOk ? ", UV ltr390" : "", calOk ? "yes" : "no (run tools/factory_cal.py)");
     if ((mask & LS_I2C) && !shtOk && !ahtOk && !ltrOk) evr(M_SENS, S_WARN_LO, "SENS_NO_I2C", "Sensors wired to this hub: no I2C sensor answered on %s", I2C_PINS);
@@ -2976,6 +3055,7 @@ void setup() {
 #endif
 
   WiFi.mode(WIFI_STA);
+  WiFi.onEvent(onWifiDisconnect, ARDUINO_EVENT_WIFI_STA_DISCONNECTED);
   WiFi.setHostname(HOSTNAME);
   WiFi.setAutoReconnect(true);
   // Join the strongest access point of the network, every time (v0.13.7). The default fast scan takes the first
@@ -3048,6 +3128,8 @@ void loop() {
              (int)WiFi.channel(), (int)WiFi.RSSI(), WiFi.BSSIDstr().c_str());
     Serial.printf("Dashboard: http://%s/  (http://%s.local/)\n", WiFi.localIP().toString().c_str(), HOSTNAME);
     everConnected = true;
+    wifiAuthFails = wifiJoinFails = 0;
+    wifiFailReason = 0;
     wifiUps++;
     wifiDownAt = 0;
     startArduinoOta();
@@ -3099,7 +3181,8 @@ void loop() {
     if (!btnSince) btnSince = now | 1;
     if (!btnFired && now - btnSince >= 3000) { btnFired = true; openSetup(SETUP_OPEN_MS, "BOOT button"); }
   } else { btnSince = 0; btnFired = false; }
-  if (!apOn && !everConnected && cfg.ssid.length() && now >= SETUP_AFTER_MS) openSetup(0, "saved Wi-Fi not found");
+  if (!apOn && !everConnected && cfg.ssid.length() && (now >= SETUP_AFTER_MS || wifiAuthFails >= 3))
+    openSetup(0, wifiAuthFails >= 3 ? "saved Wi-Fi refused the password" : "saved Wi-Fi not found");
   int apClients = apOn ? WiFi.softAPgetStationNum() : 0;
   if (apOn && apClients && !connected && cfg.ssid.length() && !staPaused) {
     staPaused = true;

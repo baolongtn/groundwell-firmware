@@ -18,7 +18,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Host tests (link key HMAC, node update protocol, hub web update check, event records, signed releases, packets, hub packet handling, sensor, soil and calibration math, EVT1 station logic, hub provisioning)
+      - name: Host tests (link key HMAC, node update protocol, hub web update check, event records, signed releases, packets, hub packet handling, sensor, soil and calibration math, EVT1 station logic, hub provisioning and hotspot password)
         run: |
           sudo apt-get install -y -qq libmbedtls-dev > /dev/null   # the hub's signature check, built against mbedtls
           cmp node/GroundwellNode/gw_hmac.h hub/GroundwellHub/gw_hmac.h || { echo "gw_hmac.h differs between node and hub"; exit 1; }
@@ -41,6 +41,8 @@ jobs:
           python3 -c "s=open('../node/GroundwellNode/GroundwellNode.ino').read(); a=s.index('// ---- cal math'); b=s.index('// ---- end cal math'); open('node_cal.inc','w').write(s[a:b])"
           g++ -std=c++17 -Wall -Wextra -o /tmp/calmath cal_math_test.cpp && /tmp/calmath
           pip install pyserial && python3 evt1_station_test.py && python3 provision_hub_test.py
+          python3 -c "s=open('../hub/GroundwellHub/GroundwellHub.ino').read(); a=s.index('// ---- hotspot password'); b=s.index('// ---- end hotspot password'); open('hub_hotspot.inc','w').write(s[a:b])"
+          g++ -std=c++17 -Wall -o /tmp/hotspotpw hotspot_pw_test.cpp -lmbedcrypto && /tmp/hotspotpw
 
       - uses: arduino/setup-arduino-cli@v2
 

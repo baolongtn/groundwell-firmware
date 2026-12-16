@@ -13,12 +13,14 @@ Run:            python provision_hub.py --csv groundwell-hubs-2026-12-15.csv --s
                 python provision_hub.py --csv groundwell-hubs-2026-12-15.csv --next      the first row not in the log yet
 Close Arduino's Serial Monitor and the web flasher first: only one program can hold the port.
 
-After it says PASS, power the hub, join its hotspot "groundwell-GW-0001", and the setup page asks only for Wi-Fi.
+After it says PASS, power the hub, join its hotspot "groundwell-GW-0001" with the password on its sticker (also printed
+here and by labels.mjs), and the setup page asks only for Wi-Fi.
 """
 import argparse
 import csv
 import datetime as dt
 import hashlib
+import hmac
 import os
 import re
 import sys
@@ -36,6 +38,12 @@ SECRET_RE = re.compile(r"^[A-Za-z0-9_-]{20,100}$")
 def fingerprint(secret):
     """What the hub prints as secret_sha: the first 8 bytes of SHA-256, in hex."""
     return hashlib.sha256(secret.encode()).hexdigest()[:16]
+
+
+def hotspot_password(secret):
+    """The provisioned hub's hotspot password (hotspotPass() in the hub sketch, tools/labels.mjs in the cloud)."""
+    h = hmac.new(secret.encode(), b"groundwell-hotspot", hashlib.sha256).digest()
+    return "".join("0123456789ABCDEFGHJKMNPQRSTVWXYZ"[b & 31] for b in h[:10])
 
 
 def load_rows(path):
@@ -88,6 +96,8 @@ def check_ident(d, row):
         return "wrong_hub"
     if d.get("secret_sha") != fingerprint(row["secret"]):
         return "wrong_secret"
+    if d.get("appw") != hotspot_password(row["secret"]):
+        return "wrong_hotspot_password"
     return ""
 
 
@@ -165,7 +175,8 @@ def main():
     why = check_ident(after, row)
     ok = log(args.log, args, row, "FAIL" if why else "PASS", why, mac, (after or {}).get("fw", fw))
     if ok:
-        print(f"Hotspot name: {after.get('ap')}.  Sticker: {row.get('serial', '')}  code {row.get('claim_code', '')}")
+        print(f"Sticker: {row.get('serial', '')}  claim code {row.get('claim_code', '')}  "
+              f"hub Wi-Fi {after.get('ap')}  password {hotspot_password(row['secret'])}")
     sys.exit(0 if ok else 1)
 
 

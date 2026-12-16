@@ -31,7 +31,9 @@ while True:
                 if orig.upper() == 'IDENT':
                     fp = hashlib.sha256(ident[1].encode()).hexdigest()[:16] if ident else 'none'
                     hid = ident[0] if ident else 'hub-4b64'
-                    w(f"IDENT hub={hid} provisioned={1 if ident else 0} secret_sha={fp} ap=groundwell-{'setup-4B64' if not ident else hid.upper()} fw=0.15.0 mine={'-' if ident else 'all'} OK")
+                    import hmac
+                    pw = ''.join('0123456789ABCDEFGHJKMNPQRSTVWXYZ'[b & 31] for b in hmac.new(ident[1].encode(), b'groundwell-hotspot', hashlib.sha256).digest()[:10]) if ident else 'groundwell'
+                    w(f"IDENT hub={hid} provisioned={1 if ident else 0} secret_sha={fp} ap=groundwell-{'setup-4B64' if not ident else hid.upper()} appw={pw} fw=0.15.0 mine={'-' if ident else 'all'} OK")
                 elif orig.upper().startswith('PROVISION '):
                     parts = orig.split()
                     if len(parts) == 3 and 20 <= len(parts[2]) <= 100:

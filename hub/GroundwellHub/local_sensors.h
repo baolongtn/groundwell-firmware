@@ -34,7 +34,7 @@
 #include <math.h>
 
 // What /setup says is wired (saved as one byte, "hubsens")
-enum : uint8_t { LS_ON = 1, LS_DHT = 2, LS_LDR = 4, LS_I2C = 8 };
+enum : uint8_t { LS_ON = 1, LS_DHT = 2, LS_LDR = 4, LS_I2C = 8, LS_AIR = 16 };   // LS_AIR: groundwell hub board, its SHT40 only (v0.15.0)
 
 // ---------------- pins ----------------
 static const int PIN_CAP_AOUT  = A0;   // D0
@@ -507,12 +507,14 @@ static void lsBegin(uint8_t mask) {
   lsPrefs.begin("gwlocal", false);
   loadCal();
   if (!(mask & LS_ON)) return;
-  pinMode(PIN_CAP_POWER, OUTPUT);
-  digitalWrite(PIN_CAP_POWER, LOW);
-  pinMode(PIN_LDR_POWER, OUTPUT);
-  digitalWrite(PIN_LDR_POWER, LOW);
-  analogReadResolution(12);
-  analogSetAttenuation(ADC_11db);                    // 12 dB: 0 to 3.3 V on the ESP32-C6
+  if (!(mask & LS_AIR)) {                            // the hub board wires D1 and D7 to its soil circuit: leave them alone
+    pinMode(PIN_CAP_POWER, OUTPUT);
+    digitalWrite(PIN_CAP_POWER, LOW);
+    pinMode(PIN_LDR_POWER, OUTPUT);
+    digitalWrite(PIN_LDR_POWER, LOW);
+    analogReadResolution(12);
+    analogSetAttenuation(ADC_11db);                  // 12 dB: 0 to 3.3 V on the ESP32-C6
+  }
   if (mask & LS_DHT) dht.begin();
 #if HUB_I2C_SENSORS
   if (mask & LS_I2C) {
