@@ -10,7 +10,7 @@
   LTR390 / VEML7700 / GL5539 light, LTR390 UV                                                air + light history, once a minute
 ```
 
-**Versions:** node firmware v0.14.0 (XIAO and the Nano ESP32 test node; EVT1 board: [EVT1.md](EVT1.md)), hub firmware v0.15.0 (updates from anywhere, from the cloud dashboard, section 6; the hub updates its nodes for you, section 6; diagnostics, event records and health checks, section 5; sensors on the hub, section 4b), cloud v0.9 (one new column, added automatically on first use; no migration step). The node reads light from the GL5539 photoresistor by default; set `LIGHT_SENSOR` to `LIGHT_I2C` in the node sketch for I2C sensors (section 1b).
+**Versions:** node firmware v0.14.0 (XIAO and the Nano ESP32 test node; EVT1 board: [EVT1.md](EVT1.md)), hub firmware v0.15.1 (updates from anywhere, from the cloud dashboard, section 6; the hub updates its nodes for you, section 6; diagnostics, event records and health checks, section 5; sensors on the hub, section 4b), cloud v0.9 (one new column, added automatically on first use; no migration step). The node reads light from the GL5539 photoresistor by default; set `LIGHT_SENSOR` to `LIGHT_I2C` in the node sketch for I2C sensors (section 1b).
 
 **New in v0.14.0 (hub, cloud, build): updates from anywhere**
 - **Install from the cloud dashboard.** Admin view > **Hub and updates** shows the hub's firmware, the node firmware it carries, each node's version and the newest release. **Install** asks the hub for it; the hub picks it up in its next upload (within a minute), from any network. Section 6.
@@ -354,7 +354,7 @@ The first v0.9.1 flash goes over USB. After that, updates go over Wi-Fi (section
    - `ADMIN_PIN`: leave `""` to let anyone on your Wi-Fi open the Admin view, or set digits to require a PIN for it and for calibration changes
    - `SOIL_DRY_PS` / `SOIL_WET_PS`: where bone-dry and freshly drained potting mix land on the probe scale. The defaults (30 and 75) are starting values from typical capacitive-probe data. Replace them with your own lab numbers: a few factory-calibrated probes in your potting mix, bone-dry and then watered and drained, checked on a kitchen scale (design doc test 6).
 4. **Select the board** XIAO_ESP32C6, set **Tools > Partition Scheme > Huge APP (3MB No OTA/1MB SPIFFS)**, and **Upload**. The menu only sets the IDE's size check (the Default scheme allows 1.25 MB, too small for the hub). `partitions.csv` in the sketch folder replaces the layout with two 1.875 MB app slots, so the IDE's "Maximum is 3145728 bytes" overstates it: the real limit is 1,966,080 bytes, which the GitHub build checks. Names and calibration already on the hub survive the switch.
-   - **No Arduino IDE?** Download the build from GitHub (repo > Actions > latest run > Artifacts) and flash `GroundwellHub.ino.merged.bin` at address 0 with Espressif's web flasher in Chrome.
+   - **No Arduino IDE?** Download the build from GitHub (repo > Actions > latest run > Artifacts) and flash `GroundwellHub.ino.merged.bin` at address 0 with Espressif's web flasher in Chrome. This is for a first flash only: `merged.bin` erases the hub's saved settings (Wi-Fi, node link key, identity). Update a hub that is set up on its `/update` page or from the cloud dashboard.
 5. **Settings:** open Serial Monitor (115200). With `secrets.h`, it prints the hub IP. Without it, it prints `Setup hotspot open`: on your phone, join **groundwell-setup-XXXX** (password `groundwell`) and the setup page opens (or browse to `http://192.168.4.1/setup`). Enter your Wi-Fi, the cloud URL, the ingest key and an **update password**, then Save.
    - Optional: set an **update password** at `http://plants.local/setup` (under More settings). Updates from your own computer (`/update`, the Arduino IDE) stay off until you do; updates from the cloud dashboard work without it.
    - A hub for a customer is provisioned and set up differently: [HUB_SETUP.md](HUB_SETUP.md).
@@ -590,7 +590,7 @@ Firmware files come from the GitHub build: every push to `groundwell-firmware` b
 |---|---|
 | `GroundwellHub.ino.bin` | Hub update over Wi-Fi (`/update`), and in each release |
 | `node-fw.bin` | Node firmware for the hub, signed (releases, and builds with the key): `/update` > Node firmware |
-| `GroundwellHub.ino.merged.bin` | Hub first flash over USB with the web flasher (address 0) |
+| `GroundwellHub.ino.merged.bin` | Hub first flash over USB with the web flasher (address 0). Erases the hub's saved settings |
 | `GroundwellHub-crashtest.bin` | Rollback test: a hub build that crashes 20 s after every boot |
 | `GroundwellNode.ino.zip` | Node update over Bluetooth (nRF Connect) |
 | `GroundwellNode.uf2` | Node flash over USB without Arduino IDE: double-tap reset, drag onto the XIAO drive |
