@@ -142,7 +142,7 @@ function allList(ns){
     if(n.lux!=null)v.push('<span>Light <b>'+Number(n.lux).toLocaleString()+'</b> lux</span>');
     if(n.uv!=null)v.push('<span>UV <b>'+n.uv+'</b></span>');
     if(n.soilC!=null)v.push('<span>Soil <b>'+F(n.soilC)+'</b></span>');
-    if(n.ec!=null)v.push('<span>EC <b>'+n.ec+'</b> µS/cm</span>');
+    if(n.ec!=null)v.push('<span>EC <b>'+(n.ec&32767)+'</b> µS/cm'+(n.ec>=32768?' (not calibrated)':'')+'</span>');
     if(n.volt!=null&&!n.local)v.push('<span>Battery <b>'+n.volt+' V</b></span>');
     if(!n.local)v.push('<span>Signal '+n.rssi+' dBm</span>');
     const who=n.local?'This hub':(n.probes||'Sensor '+n.mac.slice(-5));
@@ -171,7 +171,7 @@ function update(d){
     const ch=q('.chip');ch.textContent=stale?'No signal':word(s.pct,s.thr);ch.style.background=stale?'var(--mute)':col;
     q('.raw').textContent=s.fcal?'probe '+(s.raw/100).toFixed(1)+'%':'raw '+s.raw;q('.kind').textContent=s.fcal?'Capacitive probe, factory calibrated':s.kind+' probe';
     q('.unit-l').textContent=s.fcal?'probe %':'raw';
-    q('.air').textContent=(s.air?'Air '+(s.temp*9/5+32).toFixed(1)+' °F ('+s.temp+' °C) · '+s.rh+'% RH':'Air: no reading')+(s.luxOk?' · Light '+Number(s.lux).toLocaleString()+' lux':'')+(s.uv!=null?' · UV '+s.uv:'')+(s.soilC!=null?' · Soil '+(s.soilC*9/5+32).toFixed(1)+' °F':'')+(s.ec!=null?' · EC '+s.ec+' µS/cm':'');
+    q('.air').textContent=(s.air?'Air '+(s.temp*9/5+32).toFixed(1)+' °F ('+s.temp+' °C) · '+s.rh+'% RH':'Air: no reading')+(s.luxOk?' · Light '+Number(s.lux).toLocaleString()+' lux':'')+(s.uv!=null?' · UV '+s.uv:'')+(s.soilC!=null?' · Soil '+(s.soilC*9/5+32).toFixed(1)+' °F':'')+(s.ec!=null?' · EC '+(s.ec&32767)+' µS/cm'+(s.ec>=32768?' (not calibrated)':''):'');
     q('.link').textContent=s.wired?'Wired to this hub · '+ago(s.ageS):'Node '+s.node.slice(-5)+' · '+s.volt+' V · '+s.brssi+' dBm · '+s.loss+'% lost · '+ago(s.ageS)+(s.nst?' · '+s.nst:(s.nfw?' · firmware '+s.nfw:''));
     const open=q('details').open;
     const sc=s.fcal?100:1;

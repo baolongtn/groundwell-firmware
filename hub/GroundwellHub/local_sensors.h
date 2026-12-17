@@ -603,7 +603,7 @@ static bool localFast() { return fastUntil && (int32_t)(fastUntil - millis()) > 
 // ---------------- groundwell hub board: light (v0.15.4) ----------------
 // Vishay VEML6030 at 0x10 (the VEML7700's die). A few registers, no library: gain 1/8 and 100 ms first (0.5376 lux per
 // count), then 25 ms in bright sun or gain 2 in a dim room. Resolutions from Vishay's current VEML7700 note (0.0042 lux
-// per count at gain 2, 800 ms), with its correction above about 1000 lux at low gain. Through the case's light pipe
+// per count at gain 2, 800 ms), linear like node 0.14.1. Through the case's light pipe
 // the reading needs a 1-point scale, like the node's CAL LUX.
 static bool vemlOk = false;
 #if HUB_I2C_SENSORS
@@ -624,9 +624,9 @@ static bool vemlLux(float &lux) {
   if (c > 60000)   { if (!vemlCount(2, 12, 25, c)) return false; res = 2.1504f; }   // 25 ms: up to about 140,000 lux
   else if (c < 200) { if (!vemlCount(1, 0, 100, c)) return false; res = 0.0336f; }  // gain 2: dim rooms
   vemlConf(1);                                                    // shut down between readings
-  float l = c * res;
-  if (res > 0.1f) l = (((6.0135e-13f * l - 9.3924e-9f) * l + 8.1488e-5f) * l + 1.0023f) * l;
-  lux = l;
+  lux = c * res;                                                  // linear, as the datasheet gives it (rev 1.8): the app note's
+                                                                  // 4th-order correction, applied to lux, passes the part's own
+                                                                  // 140,000 lux full scale from about 20,000 lux (same as node 0.14.1)
   return true;
 }
 static bool i2cHere(uint8_t addr) { Wire.beginTransmission(addr); return Wire.endTransmission() == 0; }
