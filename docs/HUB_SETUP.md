@@ -25,6 +25,8 @@ To change Wi-Fi later (new router, moved house): hold the hub's button (BOOT on 
 
 ## Updating a hub that's in use
 
+**Which file goes where.** `GroundwellHub.ino.merged.bin` only ever at `0x0` (it is the bootloader, partition table and app together, and erases the settings). `GroundwellHub.ino.bin` only at `0x10000` (the app alone, settings kept). One row in the web flasher, never both. A merged.bin written at `0x10000` boot-loops the hub, and because it runs past the end of the 4 MB flash it can wrap round and wipe the bootloader too (2026-12-16): after that only a merged.bin at `0x0` brings the hub back. The web flasher's "Failed to leave compressed flash mode" at 100% is harmless: press reset.
+
 Don't flash `merged.bin` onto a hub that's set up: it starts at address 0 and covers the settings area (0x9000 to 0xE000), so it erases the Wi-Fi network, the node link key, sensor names and calibration, and a provisioned hub's identity. Instead:
 - **From the cloud dashboard** (Admin > Hub and updates > Install), once the hub uploads. Signed releases only.
 - **On the hub's `/update` page** with `GroundwellHub.ino.bin`. It needs an update password (setup page, More settings).
