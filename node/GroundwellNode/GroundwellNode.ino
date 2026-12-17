@@ -60,6 +60,11 @@
       OSC_EN              D10, held low: the 24 MHz oscillator option (solder jumper JP2) is not used yet
     Every reading carries soil EC (BTHome 0x56, uS/cm, bulk soil at the soil's own temperature) and soil
     temperature (0x58, 0.35 C steps). The cloud corrects EC to 25 C and for moisture; the node sends what it measures.
+    v0.14.1: light from the raw count at Vishay's corrected 0.0042 lux per count (VEML7700 and VEML6030; the Adafruit
+    library still uses the old 0.0036 and its 4th-order correction). Against the old reading: about 15% higher in a
+    room (under 1,000 lux), lower in bright light, where the old correction ran away (2x at 20,000 lux), and direct
+    sun now reads instead of being dropped (the old value passed 140,000 lux from about 30,000). A CAL LUX already
+    stored was made against the old number: run it again.
     v0.14.1: the EC value says whether the pads are calibrated. Until CAL EC has measured this board's cell
     constant, EC is sent with its top bit set (32768 plus the value at the default 1.0 /cm), so the cloud shows
     "needs calibration" instead of a feed level worked out from a guess. Real values stay under 32768 uS/cm (bulk
@@ -896,12 +901,24 @@ __attribute__((unused)) static float ldrLux(uint16_t adc) {
 // VEML7700 with automatic gain and integration time, so it covers a dim corner (a few lux)
 // through direct sun (~100,000 lux) without saturating; shut down (0.5 uA) between readings.
 // Falls back to the LTR390's ambient light sensor. Returns false if neither is fitted.
+// Vishay corrected the resolution in both datasheets (VEML7700 and VEML6030 rev 1.8, 2024): 0.0042 lux per count at
+// gain 2 and 800 ms, not the 0.0036 that the Adafruit library still uses, so the library's lux reads about 14% low.
+// The library only picks the gain and integration time (its auto range); the lux is worked out here from the raw
+// count, linear, as the datasheet gives it (v0.14.1). The app note's 4th-order "correction" is left out: applied to
+// lux it runs past the part's own 140,000 lux full scale from about 20,000 lux (and adds 7% at 1,000, 48% at
+// 10,000), so it can't be meant that way. Check bright-light linearity against a lux meter on EVT1 instead.
+static const float VEML_RES = 0.0042f;               // lux per count at gain 2, 800 ms (Vishay doc 84366 rev 1.8 / 84286)
+static float vemlLux(uint16_t als, float gain, int itMs) {
+  if (gain <= 0 || itMs <= 0) return -1.0f;
+  return als * VEML_RES * (800.0f / itMs) * (2.0f / gain);   // gain 1/8, 25 ms: 2.1504 lux per count, 140,925 full scale
+}
 static bool readLight(float &lux) {
   float v;
   if (vemlOk) {
     veml.enable(true);
     delay(5);
-    v = veml.readLux(VEML_LUX_AUTO);
+    veml.readLux(VEML_LUX_AUTO);                       // auto range: leaves the gain and time it settled on
+    v = vemlLux(veml.readALS(false), veml.getGainValue(), veml.getIntegrationTimeValue());
     veml.enable(false);
   } else if (!ltrOk || !ltr390Lux(v)) return false;
   if (!finite32(v) || v < 0 || v > 140000) return false;
