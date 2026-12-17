@@ -3,7 +3,9 @@
   v0.15.4: the groundwell hub board reads its own sensors, like a node: moisture electrode (2 MHz from the LEDC on D3),
     soil EC and temperature, SHT40 air, VEML6030 light (a small driver, no library). A hub that was never set up
     finds the board by itself (SHT40 and VEML6030 on the I2C bus) and turns them on; "This hub's own sensors" on the
-    setup page does the same. Calibrate the electrode with CAL AIR / CAL WATER over USB (EVT1 limits); EC uses the
+    setup page does the same. The board's air sensor reads warm (the ESP32 next to it): its temperature takes an
+    offset (setup page, or CAL AIRT <thermometer C> over USB) and its humidity is worked out again at the corrected
+    temperature. Calibrate the electrode with CAL AIR / CAL WATER over USB (EVT1 limits); EC uses the
     default cell constant until calibrated. The hub page shows soil EC and temperature on the cards and an
     "All sensors" list of every node the hub hears, with whether it goes to the app.
   v0.15.3: the setup page lists the Wi-Fi networks the hub found as rows to tap (strongest first, signal bars, a
@@ -1735,6 +1737,9 @@ static void handleSetupPage(const String &msg, bool isErr) {
   chk("s_i2c", LS_I2C, "I2C sensors on D4/D5 (SHT40 or AHT20, LTR390; found automatically)");
   b += "<label>On a groundwell hub board</label>";
   chk("s_air", LS_BOARD, "This hub's own sensors: soil moisture, soil EC and temperature, air, light (found by itself on a groundwell hub board)");
+  b += "<label>This hub's air sensor reads warm by (&deg;F)</label><input name=toff_f type=number step=0.1 min=-9 max=36 value=\"";
+  b += String(-airTOff * 1.8f, 1);
+  b += "\"><div class=note>The hub warms its own air sensor. Put a thermometer next to it for 30 minutes and enter how much warmer the hub reads. Humidity is corrected with it.</div>";
 #endif
   b += "<div class=note>The hub reads these like a node, every 60 s, and shows them as one more pot. Leave all unticked for a hub without sensors.</div>";
   b += "</details>";
@@ -1785,6 +1790,10 @@ static void handleSetupSave() {
   if (otapw.length()) cfgPrefs.putString("otapw", otapw);
   uint8_t sens = 0;
   if (server.hasArg("s_air")) sens = LS_ON | LS_I2C | LS_BOARD;   // the hub board's own sensors
+  if (server.hasArg("toff_f")) {
+    float c = -server.arg("toff_f").toFloat() / 1.8f;
+    if (c >= -20.0f && c <= 5.0f && fabsf(c - airTOff) > 0.01f) { airTOff = c; lsPrefs.putFloat("toff", c); }
+  }
   else if (server.hasArg("s_on")) {
     sens = LS_ON | (server.hasArg("s_dht") ? LS_DHT : 0) | (server.hasArg("s_ldr") ? LS_LDR : 0) | (server.hasArg("s_i2c") ? LS_I2C : 0);
   }
@@ -2858,6 +2867,7 @@ static void handleDiagApi() {
   j += "\"sens\":{";                                // sensors wired to the hub (v0.12)
   jsonKB(j, "on", lsMask & LS_ON);
   jsonKB(j, "board", lsMask & LS_BOARD);
+  jsonKV(j, "airTOff", String(airTOff, 2).c_str());
   jsonKB(j, "dht", lsMask & LS_DHT); jsonKB(j, "ldr", lsMask & LS_LDR); jsonKB(j, "i2c", lsMask & LS_I2C);
   jsonKV(j, "mac", localMac);
   jsonKV(j, "air", airSrc);
@@ -3138,6 +3148,21 @@ static void localCommand(char *line) {
   if (!(lsMask & LS_ON)) { Serial.println("ERR hub sensors are off: tick \"Sensors wired to this hub\" at http://" HOSTNAME ".local/setup"); return; }
   unsigned a = 0, w = 0;
   if (!strcmp(line, "INFO")) localInfo();
+  else if (!strncmp(line, "CAL AIRT", 8)) {           // the hub board's air: CAL AIRT <thermometer C> | CAL AIRT CLEAR
+    const char *a = line + 8;
+    while (*a == ' ') a++;
+    if (!strcmp(a, "CLEAR")) { airTOff = 0; lsPrefs.putFloat("toff", 0); Serial.println("CAL AIRT CLEARED OK"); }
+    else {
+      float ref = atof(a), sum = 0, t, h;
+      int n = 0;
+      for (int k = 0; k < 5; k++) { if (readAir(t, h)) { sum += t; n++; } delay(1000); }
+      float off = n ? ref - sum / n : 0;
+      if (!*a || ref < -10 || ref > 50) Serial.println("CAL AIRT FAIL reason=usage (CAL AIRT <reference C> or CAL AIRT CLEAR)");
+      else if (!n) Serial.println("CAL AIRT FAIL reason=no_air_reading");
+      else if (off < -20 || off > 5) Serial.printf("CAL AIRT FAIL reason=out_of_range offset=%+.2f measured=%.2f ref=%.2f\n", off, sum / n, ref);
+      else { airTOff = off; lsPrefs.putFloat("toff", off); Serial.printf("CAL AIRT PASS offset=%+.2f measured=%.2f ref=%.2f saved\n", off, sum / n, ref); }
+    }
+  }
   else if (!strcmp(line, "CAL AIR"))   { if (measurePoint("AIR", pendAir))     { if (pendWater) finishCal(pendAir, pendWater); } else pendAir = 0; }
   else if (!strcmp(line, "CAL WATER")) { if (measurePoint("WATER", pendWater)) { if (pendAir) finishCal(pendAir, pendWater); } else pendWater = 0; }
   else if (sscanf(line, "CAL SET %u %u", &a, &w) == 2) finishCal((uint16_t)a, (uint16_t)w);
@@ -3188,6 +3213,7 @@ static void localReading() {
     airRead = readAir(tempC, rh);
     if (!airRead) localAirFails = localAirFails + 1;
     airOk = airRead && airFilter(airF, tempC, rh);
+    if (airOk && board) airCorrect(tempC, rh);      // the hub warms its own air sensor (v0.15.4)
   }
   float lux = 0;
   bool luxOk = board ? (vemlOk && vemlLux(lux)) : readLight(lux);

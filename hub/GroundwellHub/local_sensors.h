@@ -643,10 +643,28 @@ static bool vemlLux(float &) { return false; }
 static uint8_t lsDetectBoard() { return 0; }
 #endif
 
+// ---------------- groundwell hub board: air correction (v0.15.4) ----------------
+// The board's SHT40 sits next to the ESP32, which runs Wi-Fi and Bluetooth all the time, so it reads warm and dry
+// (first hub, 2026-12-17: about 92 F and 25 % in a room the nodes read at about 76 F). airTOff (C, negative = it
+// reads warm) is measured once against a thermometer (CAL AIRT, or the setup page). Warming the sensor doesn't
+// change the water in the air, so humidity is worked out again at the corrected temperature (Magnus formula).
+static float airTOff = 0;
+static float esHpa(float t) { return 6.112f * expf(17.62f * t / (243.12f + t)); }
+static void airCorrect(float &tC, float &rh) {
+  if (airTOff == 0) return;
+  float e = rh / 100.0f * esHpa(tC);
+  tC += airTOff;
+  rh = 100.0f * e / esHpa(tC);
+  if (rh > 100.0f) rh = 100.0f;
+  if (rh < 0.0f) rh = 0.0f;
+}
+
 static void lsBegin(uint8_t mask) {
   lsMask = mask;
   lsPrefs.begin("gwlocal", false);
   loadCal();
+  airTOff = lsPrefs.getFloat("toff", 0);
+  if (!(airTOff >= -20.0f && airTOff <= 5.0f)) airTOff = 0;
   if (!(mask & LS_ON)) return;
   if (mask & LS_BOARD) {                             // the hub board: its own circuits on these pins
     pinMode(PIN_B_MOIST_DRV, OUTPUT); digitalWrite(PIN_B_MOIST_DRV, LOW);

@@ -45,6 +45,8 @@ jobs:
           g++ -std=c++17 -Wall -o /tmp/hotspotpw hotspot_pw_test.cpp -lmbedcrypto && /tmp/hotspotpw
           node setup_page_test.mjs
           python3 setup_picker_test.py
+          python3 -c "s=open('../hub/GroundwellHub/local_sensors.h').read(); a=s.index('static float airTOff = 0;'); b=s.index('static void lsBegin('); open('hub_air.inc','w').write(s[a:b])"
+          g++ -std=c++17 -Wall -o /tmp/aircorr air_correct_test.cpp && /tmp/aircorr
 
       - uses: arduino/setup-arduino-cli@v2
 
