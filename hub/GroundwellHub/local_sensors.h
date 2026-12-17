@@ -116,13 +116,28 @@ static const uint16_t NTC_SETTLE_MS   = 10;
 // With D7 high and D6 low the sense node reads Rx / (Rref + Rx); flipped, it reads Rref / (Rref + Rx),
 // where Rx is the soil plus the two 1k resistors. a and b are the mean counts (0..4095 of VDD) in each direction.
 // Returns the soil's resistance in ohms, or a negative number for an open circuit (dry soil, stake out of the pot).
+static float ecOhmsA(float a) { return (a < 4090.0f && a > 0.5f) ? EC_R_REF * a / (4095.0f - a) : -1.0f; }   // with the series 1k's
+static float ecOhmsB(float b) { return (b > 5.0f && b < 4094.5f) ? EC_R_REF * (4095.0f - b) / b : -1.0f; }
 static float ecSoilOhms(float a, float b) {
-  float sum = 0; int n = 0;
-  if (a < 4090.0f && a > 0.5f) { sum += EC_R_REF * a / (4095.0f - a); n++; }
-  if (b > 5.0f && b < 4094.5f) { sum += EC_R_REF * (4095.0f - b) / b; n++; }
+  float ra = ecOhmsA(a), rb = ecOhmsB(b), sum = 0; int n = 0;
+  if (ra > 0) { sum += ra; n++; }
+  if (rb > 0) { sum += rb; n++; }
   if (!n) return -1.0f;
   float r = sum / n - EC_R_SERIES;
   return r < 1.0f ? 1.0f : r;
+}
+// How far the two drive directions disagree, as a fraction of their mean (0 = perfect; -1 = one side unreadable).
+// With a settled sense node and clean pads they agree within about 1%.
+static float ecAsymmetry(float a, float b) {
+  float ra = ecOhmsA(a), rb = ecOhmsB(b);
+  if (ra <= 0 || rb <= 0) return -1.0f;
+  return fabsf(ra - rb) / (0.5f * (ra + rb));
+}
+// What goes in the packet (BTHome 0x56): uS/cm, with the top bit set while the pads still use the default cell
+// constant (no CAL EC yet). The cloud reads a set top bit as "needs calibration". Real values cap at 32767.
+static uint16_t ecWire(uint16_t us, bool calibrated) {
+  uint16_t v = us > 32767 ? 32767 : us;
+  return calibrated ? v : (uint16_t)(v | 0x8000);
 }
 // Bulk soil conductivity at the soil's own temperature, uS/cm: cell constant (1/cm) over the resistance.
 static uint16_t ecMicroSiemens(float ohms, float k) {
