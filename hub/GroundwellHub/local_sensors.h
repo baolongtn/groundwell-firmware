@@ -34,7 +34,10 @@
 #include <math.h>
 
 // What /setup says is wired (saved as one byte, "hubsens")
-enum : uint8_t { LS_ON = 1, LS_DHT = 2, LS_LDR = 4, LS_I2C = 8, LS_AIR = 16 };   // LS_AIR: groundwell hub board, its SHT40 only (v0.15.0)
+enum : uint8_t { LS_ON = 1, LS_DHT = 2, LS_LDR = 4, LS_I2C = 8, LS_BOARD = 16 };
+// LS_BOARD (v0.15.4; 0.15.0 to 0.15.3 called it LS_AIR and read the SHT40 only): the groundwell hub board, the EVT1
+// sensor board with a XIAO ESP32-C6 on it. The hub reads the board's own sensors, like a node: moisture electrode,
+// soil EC and temperature, SHT40 air, VEML6030 light. Found by itself on a hub's first start (lsDetectBoard).
 
 // ---------------- pins ----------------
 static const int PIN_CAP_AOUT  = A0;   // D0
@@ -62,9 +65,9 @@ static const float    LDR_R10_OHMS    = 75000.0f;
 static const float    LDR_GAMMA       = 0.8f;
 static const uint16_t LDR_SETTLE_MS   = 5;
 // Factory calibration limits for the capacitive probe (0..4095 of the 3.3 V rail), same as the node
-static const uint16_t CAL_AIR_MIN   = 2400, CAL_AIR_MAX   = 3900;
-static const uint16_t CAL_WATER_MIN = 300,  CAL_WATER_MAX = 2600;
-static const uint16_t CAL_SPAN_MIN  = 700;
+static uint16_t CAL_AIR_MIN   = 2400, CAL_AIR_MAX   = 3900;     // the hub board's electrode uses the EVT1 limits (lsBegin)
+static uint16_t CAL_WATER_MIN = 300,  CAL_WATER_MAX = 2600;
+static uint16_t CAL_SPAN_MIN  = 700;
 static const float    CAL_SD_MAX    = 15.0f;
 static const uint8_t  CAL_SAMPLES   = 20;
 static const uint16_t CAL_GAP_MS    = 500;
@@ -93,6 +96,96 @@ static uint16_t adcRead(int pin) {
   return (uint16_t)(c > 4095u ? 4095u : c);
 }
 
+// ---------------- groundwell hub board: soil (v0.15.4) ----------------
+// The EVT1 board's pins (see the node sketch): the same circuits, read by the ESP32-C6.
+static const int PIN_B_EC_SENSE = A0, PIN_B_NTC_SENSE = A1, PIN_B_MOIST_ADC = A2;   // D0, D1, D2
+static const int PIN_B_MOIST_DRV = D3, PIN_B_EC_DRV_B = D6, PIN_B_EC_DRV_A = D7, PIN_B_NTC_POWER = D8, PIN_B_OSC_EN = D10;
+static const float    EC_R_REF        = 10000.0f;   // same values as the node sketch
+static const float    EC_R_SERIES     = 2000.0f;
+static const uint8_t  EC_FLIPS        = 32;
+static const uint16_t EC_SETTLE_US    = 20;
+static const float    EC_K_DEFAULT    = 1.0f;       // cell constant until this board's pads are calibrated
+static const float    EC_ALPHA        = 0.02f;
+static const float    NTC_R_TOP       = 10000.0f;
+static const float    NTC_R25         = 10000.0f;
+static const float    NTC_BETA        = 3380.0f;
+static const uint16_t NTC_SETTLE_MS   = 10;
+// Same as the node: soil math
+// ---- soil math (host-tested: tools/soil_math_test.cpp) ----
+// EC divider: EC_DRV_A (D7) -> R6 10k -> EC_SENSE (A0) -> R8 1k -> pad A ~ soil ~ pad B -> R7 1k -> EC_DRV_B (D6).
+// With D7 high and D6 low the sense node reads Rx / (Rref + Rx); flipped, it reads Rref / (Rref + Rx),
+// where Rx is the soil plus the two 1k resistors. a and b are the mean counts (0..4095 of VDD) in each direction.
+// Returns the soil's resistance in ohms, or a negative number for an open circuit (dry soil, stake out of the pot).
+static float ecSoilOhms(float a, float b) {
+  float sum = 0; int n = 0;
+  if (a < 4090.0f && a > 0.5f) { sum += EC_R_REF * a / (4095.0f - a); n++; }
+  if (b > 5.0f && b < 4094.5f) { sum += EC_R_REF * (4095.0f - b) / b; n++; }
+  if (!n) return -1.0f;
+  float r = sum / n - EC_R_SERIES;
+  return r < 1.0f ? 1.0f : r;
+}
+// Bulk soil conductivity at the soil's own temperature, uS/cm: cell constant (1/cm) over the resistance.
+static uint16_t ecMicroSiemens(float ohms, float k) {
+  if (ohms <= 0) return 0;                           // open circuit: nothing conducts
+  float us = k * 1.0e6f / ohms;
+  return (uint16_t)(us > 65535.0f ? 65535 : lroundf(us));
+}
+// Soil NTC: NTC_PWR (D8) -> R5 10k -> NTC_SENSE (A1) -> NTC -> GND. Beta equation, 25 C reference.
+// Returns false for a reading off either end (NTC open or shorted).
+static bool ntcCelsius(float counts, float &tC) {
+  if (counts < 40.0f || counts > 4055.0f) return false;
+  float r = NTC_R_TOP * counts / (4095.0f - counts);
+  tC = 1.0f / (1.0f / 298.15f + logf(r / NTC_R25) / NTC_BETA) - 273.15f;
+  return tC > -40.0f && tC < 85.0f;
+}
+// CAL EC: the cell constant that makes this resistance read a standard solution's conductivity.
+// refUs25 is the standard's value at 25 C (1413 uS/cm for 0.01 M KCl); it reads higher when warmer.
+static float ecCellConstant(float ohms, float refUs25, float tC) {
+  float refT = refUs25 * (1.0f + EC_ALPHA * (tC - 25.0f));
+  return refT * ohms / 1.0e6f;
+}
+// ---- end soil math ----
+// Moisture electrode: a 2 MHz square wave from D3 (the LEDC peripheral, only for the reading) into the electrode,
+// read through the board's peak detector on A2. Lower = wetter, like the node.
+static uint16_t boardElectrode() {
+  if (!ledcAttach(PIN_B_MOIST_DRV, 2000000, 4)) return 0;
+  ledcWrite(PIN_B_MOIST_DRV, 8);                     // 50% duty
+  delay(5);
+  uint16_t v = 0;
+  adcRead(PIN_B_MOIST_ADC);
+  uint32_t acc = 0;
+  for (uint8_t i = 0; i < OVERSAMPLE; i++) acc += adcRead(PIN_B_MOIST_ADC);
+  v = (uint16_t)(acc / OVERSAMPLE);
+  ledcDetach(PIN_B_MOIST_DRV);
+  pinMode(PIN_B_MOIST_DRV, OUTPUT);
+  digitalWrite(PIN_B_MOIST_DRV, LOW);
+  return v;
+}
+// EC pads: alternate polarity, equal time each way (no net DC), both drives low afterwards.
+static float boardSoilOhms() {
+  uint32_t sa = 0, sb = 0;
+  adcRead(PIN_B_EC_SENSE);
+  for (uint8_t i = 0; i < EC_FLIPS; i++) {
+    digitalWrite(PIN_B_EC_DRV_B, LOW);  digitalWrite(PIN_B_EC_DRV_A, HIGH);
+    delayMicroseconds(EC_SETTLE_US);
+    sa += adcRead(PIN_B_EC_SENSE);
+    digitalWrite(PIN_B_EC_DRV_A, LOW);  digitalWrite(PIN_B_EC_DRV_B, HIGH);
+    delayMicroseconds(EC_SETTLE_US);
+    sb += adcRead(PIN_B_EC_SENSE);
+  }
+  digitalWrite(PIN_B_EC_DRV_B, LOW);
+  return ecSoilOhms((float)sa / EC_FLIPS, (float)sb / EC_FLIPS);
+}
+static bool boardSoilTemp(float &tC) {
+  digitalWrite(PIN_B_NTC_POWER, HIGH);
+  delay(NTC_SETTLE_MS);
+  adcRead(PIN_B_NTC_SENSE);
+  uint32_t acc = 0;
+  for (uint8_t i = 0; i < 16; i++) acc += adcRead(PIN_B_NTC_SENSE);
+  digitalWrite(PIN_B_NTC_POWER, LOW);
+  return ntcCelsius((float)acc / 16, tC);
+}
+
 // Same as the node: adc averaging, capacitive probe
 static uint16_t avgRead(int pin, uint8_t n) {
   adcRead(pin);                                      // discard the first sample after switching
@@ -114,6 +207,11 @@ static uint16_t readCapacitive() {
   return v;                                          // 0..4095 of VDD (ratiometric)
 #endif
 }
+
+// On the groundwell hub board the probe is the board's own electrode (v0.15.4). Everything below that reads "the
+// probe", calibration included, goes through hubProbe(); readCapacitive() above stays the node's code word for word.
+static uint16_t hubProbe() { return (lsMask & LS_BOARD) ? boardElectrode() : readCapacitive(); }
+#define readCapacitive hubProbe
 
 // isnan() is unreliable with fast-math; check the float's exponent bits instead (same as the node).
 static bool finite32(float f) {
@@ -502,12 +600,64 @@ __attribute__((unused)) static uint8_t appendSoil(uint8_t *b, uint8_t n, bool ec
 static bool localFast() { return fastUntil && (int32_t)(fastUntil - millis()) > 0; }   // FAST: 5 s readings for 5 minutes
 
 // ---------------- start ----------------
+// ---------------- groundwell hub board: light (v0.15.4) ----------------
+// Vishay VEML6030 at 0x10 (the VEML7700's die). A few registers, no library: gain 1/8 and 100 ms first (0.5376 lux per
+// count), then 25 ms in bright sun or gain 2 in a dim room. Resolutions from Vishay's current VEML7700 note (0.0042 lux
+// per count at gain 2, 800 ms), with its correction above about 1000 lux at low gain. Through the case's light pipe
+// the reading needs a 1-point scale, like the node's CAL LUX.
+static bool vemlOk = false;
+#if HUB_I2C_SENSORS
+static const uint8_t VEML = 0x10;
+static bool vemlConf(uint16_t conf) { uint8_t d[3] = {0x00, (uint8_t)(conf & 0xFF), (uint8_t)(conf >> 8)}; return i2cWrite(VEML, d, 3); }
+static bool vemlCount(uint16_t gainBits, uint16_t itBits, uint16_t itMs, uint16_t &c) {
+  if (!vemlConf((uint16_t)((gainBits << 11) | (itBits << 6)))) return false;   // on (shutdown bit clear), this gain and time
+  delay(itMs + itMs / 4 + 5);
+  uint8_t d[2];
+  if (!regRead(VEML, 0x04, d, 2)) return false;
+  c = (uint16_t)(d[0] | (d[1] << 8));
+  return true;
+}
+static bool vemlLux(float &lux) {
+  uint16_t c;
+  float res = 0.5376f;
+  if (!vemlCount(2, 0, 100, c)) return false;                     // gain 1/8, 100 ms: up to about 35,000 lux
+  if (c > 60000)   { if (!vemlCount(2, 12, 25, c)) return false; res = 2.1504f; }   // 25 ms: up to about 140,000 lux
+  else if (c < 200) { if (!vemlCount(1, 0, 100, c)) return false; res = 0.0336f; }  // gain 2: dim rooms
+  vemlConf(1);                                                    // shut down between readings
+  float l = c * res;
+  if (res > 0.1f) l = (((6.0135e-13f * l - 9.3924e-9f) * l + 8.1488e-5f) * l + 1.0023f) * l;
+  lux = l;
+  return true;
+}
+static bool i2cHere(uint8_t addr) { Wire.beginTransmission(addr); return Wire.endTransmission() == 0; }
+// First start of a hub that was never set up: an SHT40 and a VEML6030 on D4/D5 mean the groundwell hub board.
+static uint8_t lsDetectBoard() {
+  Wire.begin();
+  Wire.setTimeOut(50);
+  bool board = i2cHere(SHT4X) && i2cHere(VEML);
+  Wire.end();
+  return board ? (uint8_t)(LS_ON | LS_I2C | LS_BOARD) : (uint8_t)0;
+}
+#else
+static bool vemlLux(float &) { return false; }
+static uint8_t lsDetectBoard() { return 0; }
+#endif
+
 static void lsBegin(uint8_t mask) {
   lsMask = mask;
   lsPrefs.begin("gwlocal", false);
   loadCal();
   if (!(mask & LS_ON)) return;
-  if (!(mask & LS_AIR)) {                            // the hub board wires D1 and D7 to its soil circuit: leave them alone
+  if (mask & LS_BOARD) {                             // the hub board: its own circuits on these pins
+    pinMode(PIN_B_MOIST_DRV, OUTPUT); digitalWrite(PIN_B_MOIST_DRV, LOW);
+    pinMode(PIN_B_EC_DRV_A, OUTPUT);  digitalWrite(PIN_B_EC_DRV_A, LOW);
+    pinMode(PIN_B_EC_DRV_B, OUTPUT);  digitalWrite(PIN_B_EC_DRV_B, LOW);
+    pinMode(PIN_B_NTC_POWER, OUTPUT); digitalWrite(PIN_B_NTC_POWER, LOW);
+    pinMode(PIN_B_OSC_EN, OUTPUT);    digitalWrite(PIN_B_OSC_EN, LOW);     // the 24 MHz oscillator option stays off
+    analogReadResolution(12);
+    analogSetAttenuation(ADC_11db);
+    CAL_AIR_MIN = 1800; CAL_AIR_MAX = 4000; CAL_WATER_MIN = 200; CAL_WATER_MAX = 3200; CAL_SPAN_MIN = 400;   // EVT1 limits
+  } else {
     pinMode(PIN_CAP_POWER, OUTPUT);
     digitalWrite(PIN_CAP_POWER, LOW);
     pinMode(PIN_LDR_POWER, OUTPUT);
@@ -523,6 +673,7 @@ static void lsBegin(uint8_t mask) {
     shtOk  = sht4xBegin();
     ahtOk  = !shtOk && aht20Begin();
     ltrOk  = ltr390Begin();
+    if (mask & LS_BOARD) { vemlOk = i2cHere(VEML); if (vemlOk) vemlConf(1); }
   }
 #endif
   airSrc = shtOk ? "sht4x" : ahtOk ? "aht20" : (mask & LS_DHT) ? "dht11" : "none";

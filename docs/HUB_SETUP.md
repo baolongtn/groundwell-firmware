@@ -43,12 +43,14 @@ Don't flash `merged.bin` onto a hub that's set up: it starts at address 0 and co
 
 Every hub checks the cloud's certificate against Mozilla's root list (esp32 core 3.3.12 or later; `tlsCheck` in /diag says so). An older core still builds, without the check, and warns at compile time.
 
-On a groundwell hub board, tick only "Read the board's air sensor" under More settings to have the hub report the room's temperature and humidity. The breadboard options drive pins that the board wires to its soil circuit.
+A groundwell hub board reads its own sensors like a node (hub 0.15.4): moisture, soil EC and temperature, air and light. A hub that was never set up finds the board by itself and turns them on; on a hub that was, tick "This hub's own sensors" under More settings. Leave the breadboard options off on the board: they drive pins that the board wires to its soil circuit. Its moisture reads raw until calibrated: `CAL AIR` with the stake in air, then `CAL WATER` with it in water up to the soil line, over USB (or `tools/factory_cal.py`). Its readings go to the app as the hub's own pot.
+
+The hub's own page (`http://<hub address>/`, or `plants.local`) shows every reading: soil EC and temperature on each card, and an "All sensors" list of everything the hub hears, marked "in the app" or "not linked here".
 
 Any hub still shows every node it hears on its own pages. A neighbour's node may not take the last two of the hub's eight places, so a hub can always hear a new node of its own.
 
 ## Not done yet
 
 - **Checked on real phones.** The flow is tested against a simulated hub (`tools/setup_page_test.mjs`), the cloud's two-household test and a headless browser, but not yet on an iPhone and an Android phone. Things to watch: does the camera join the hotspot from the QR, does the sign-in page open by itself, does the phone rejoin after the channel move, does Finish land in the app.
-- **The app doesn't show the hub board's own air reading yet.** The hub uploads it (as its own node, with no probe), and it shows on the hub's pages; the app shows air per pot.
+- **Hub board light and EC are uncalibrated.** Light reads through the case's light pipe with no scale yet; EC uses the default cell constant.
 - **A hub on a mesh with one network name on several channels** may move its hotspot to the channel of a node it then doesn't join; it still connects, after the 30-second test.

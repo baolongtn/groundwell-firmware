@@ -1,5 +1,11 @@
 /*
-  GROUNDWELL hub v0.15.3
+  GROUNDWELL hub v0.15.4
+  v0.15.4: the groundwell hub board reads its own sensors, like a node: moisture electrode (2 MHz from the LEDC on D3),
+    soil EC and temperature, SHT40 air, VEML6030 light (a small driver, no library). A hub that was never set up
+    finds the board by itself (SHT40 and VEML6030 on the I2C bus) and turns them on; "This hub's own sensors" on the
+    setup page does the same. Calibrate the electrode with CAL AIR / CAL WATER over USB (EVT1 limits); EC uses the
+    default cell constant until calibrated. The hub page shows soil EC and temperature on the cards and an
+    "All sensors" list of every node the hub hears, with whether it goes to the app.
   v0.15.3: the setup page lists the Wi-Fi networks the hub found as rows to tap (strongest first, signal bars, a
     lock when it needs a password); the password box appears for the one picked, with the cursor in it. "Other
     network..." for one not listed, "Search again" to scan again (the hotspot steps away for a few seconds).
@@ -206,9 +212,9 @@ static const size_t FW_PUBKEY_LEN = GW_FW_KEY ? sizeof FW_PUBKEY : 0;
   #define GW_CRASH_TEST 0      // 1 = rollback test build: crashes 20 s after every boot (the GitHub build makes one)
 #endif
 #if GW_CRASH_TEST
-  #define GW_FW_VERSION "0.15.3-crashtest"
+  #define GW_FW_VERSION "0.15.4-crashtest"
 #else
-  #define GW_FW_VERSION "0.15.3"
+  #define GW_FW_VERSION "0.15.4"
 #endif
 static const char *FW_VERSION = GW_FW_VERSION;
 // Optional secrets.h (git-ignored): WIFI_SSID, WIFI_PASS, CLOUD_URL, INGEST_KEY and optionally OTA_PASS.
@@ -996,6 +1002,8 @@ static void handleLive() {
     j += ",\"luxOk\":"; j += (nd.hasLux && now - nd.luxAt < 5 * STALE_MS) ? "true" : "false";
     j += ",\"lux\":"; j += String(nd.lux, 0);
     j += ",\"uv\":"; j += (nd.hasUV && now - nd.uvAt < 5 * STALE_MS) ? String(nd.uv, 1) : String("null");
+    j += ",\"ec\":"; j += (nd.hasEC && now - nd.ecAt < 5 * STALE_MS) ? String(nd.ec) : String("null");
+    j += ",\"soilC\":"; j += (nd.hasSoilT && now - nd.ecAt < 5 * STALE_MS) ? String(nd.soilC, 1) : String("null");
     j += ",\"brssi\":"; j += nd.rssi;
     j += ",\"ageS\":"; j += sinceMs(now, nd.lastSeen) / 1000;
     j += ",\"loss\":"; j += tot ? String(100.0f * nd.lost / tot, 1) : String("0");
@@ -1005,6 +1013,36 @@ static void handleLive() {
     if (nd.updating) { j += " ("; j += nd.pct; j += "%)"; }
     j += '"';
     j += '}';
+  }
+  // Every node this hub hears, with or without a moisture probe (v0.15.4): the "All sensors" list on the page.
+  j += "],\"nodes\":[";
+  first = true;
+  for (int i = 0; i < MAX_NODES; i++) {
+    Node &nd = nodes[i];
+    if (!nd.used) continue;
+    if (!first) j += ',';
+    first = false;
+    String probes;
+    for (int k = 0; k < MAX_SENSORS; k++) if (sensors[k].used && sensors[k].node == i) {
+      if (probes.length()) probes += ", ";
+      for (const char *c = sensors[k].name; *c; c++) if (*c != '"' && *c != '\\') probes += *c;
+    }
+    bool fresh = now - nd.lastSeen < 5 * STALE_MS;
+    j += "{\"mac\":\""; j += nd.mac;
+    j += "\",\"probes\":\""; j += probes;
+    j += "\",\"local\":"; j += nd.local ? "true" : "false";
+    j += ",\"cloud\":"; j += (cfg.url.length() && nodeToCloud(nd)) ? "true" : "false";
+    j += ",\"mine\":"; j += (!mineOnlyMode || nd.local || mineHas(nd.mac)) ? "true" : "false";
+    j += ",\"ageS\":"; j += sinceMs(now, nd.lastSeen) / 1000;
+    j += ",\"rssi\":"; j += nd.rssi;
+    j += ",\"volt\":"; j += nd.volt > 0 ? String(nd.volt, 2) : String("null");
+    j += ",\"temp\":"; j += (fresh && nd.hasAir) ? String(nd.tempC, 1) : String("null");
+    j += ",\"rh\":"; j += (fresh && nd.hasAir) ? String(nd.rh, 0) : String("null");
+    j += ",\"lux\":"; j += (fresh && nd.hasLux) ? String(nd.lux, 0) : String("null");
+    j += ",\"uv\":"; j += (fresh && nd.hasUV) ? String(nd.uv, 1) : String("null");
+    j += ",\"ec\":"; j += (fresh && nd.hasEC) ? String(nd.ec) : String("null");
+    j += ",\"soilC\":"; j += (fresh && nd.hasSoilT) ? String(nd.soilC, 1) : String("null");
+    j += ",\"fw\":\""; j += nd.fw; j += "\"}";
   }
   j += "]}";
   xSemaphoreGive(lock);
@@ -1696,7 +1734,7 @@ static void handleSetupPage(const String &msg, bool isErr) {
 #if HUB_I2C_SENSORS
   chk("s_i2c", LS_I2C, "I2C sensors on D4/D5 (SHT40 or AHT20, LTR390; found automatically)");
   b += "<label>On a groundwell hub board</label>";
-  chk("s_air", LS_AIR, "Read the board's air sensor (SHT40): temperature and humidity of the room");
+  chk("s_air", LS_BOARD, "This hub's own sensors: soil moisture, soil EC and temperature, air, light (found by itself on a groundwell hub board)");
 #endif
   b += "<div class=note>The hub reads these like a node, every 60 s, and shows them as one more pot. Leave all unticked for a hub without sensors.</div>";
   b += "</details>";
@@ -1746,7 +1784,7 @@ static void handleSetupSave() {
   }
   if (otapw.length()) cfgPrefs.putString("otapw", otapw);
   uint8_t sens = 0;
-  if (server.hasArg("s_air")) sens = LS_ON | LS_I2C | LS_AIR;   // the hub board: its SHT40 only, no probe pins driven
+  if (server.hasArg("s_air")) sens = LS_ON | LS_I2C | LS_BOARD;   // the hub board's own sensors
   else if (server.hasArg("s_on")) {
     sens = LS_ON | (server.hasArg("s_dht") ? LS_DHT : 0) | (server.hasArg("s_ldr") ? LS_LDR : 0) | (server.hasArg("s_i2c") ? LS_I2C : 0);
   }
@@ -2819,7 +2857,7 @@ static void handleDiagApi() {
   jsonKB(j, "crashMine", crashIsMine);
   j += "\"sens\":{";                                // sensors wired to the hub (v0.12)
   jsonKB(j, "on", lsMask & LS_ON);
-  jsonKB(j, "airOnly", lsMask & LS_AIR);
+  jsonKB(j, "board", lsMask & LS_BOARD);
   jsonKB(j, "dht", lsMask & LS_DHT); jsonKB(j, "ldr", lsMask & LS_LDR); jsonKB(j, "i2c", lsMask & LS_I2C);
   jsonKV(j, "mac", localMac);
   jsonKV(j, "air", airSrc);
@@ -3099,7 +3137,6 @@ static void localCommand(char *line) {
   if (!line[0]) return;
   if (!(lsMask & LS_ON)) { Serial.println("ERR hub sensors are off: tick \"Sensors wired to this hub\" at http://" HOSTNAME ".local/setup"); return; }
   unsigned a = 0, w = 0;
-  if ((lsMask & LS_AIR) && !strncmp(line, "CAL", 3)) { Serial.println("ERR this hub reads only its board's air sensor: no probe to calibrate"); return; }
   if (!strcmp(line, "INFO")) localInfo();
   else if (!strcmp(line, "CAL AIR"))   { if (measurePoint("AIR", pendAir))     { if (pendWater) finishCal(pendAir, pendWater); } else pendAir = 0; }
   else if (!strcmp(line, "CAL WATER")) { if (measurePoint("WATER", pendWater)) { if (pendAir) finishCal(pendAir, pendWater); } else pendWater = 0; }
@@ -3119,8 +3156,8 @@ static void serviceLocalSerial() {
   }
 }
 
-// The hub board's own reading (LS_AIR): air and supply only, no moisture object.
-static uint8_t buildAirPacket(uint8_t *b, uint8_t pid, bool airOk, float tempC, float rh) {
+// A reading with no moisture object: the hub board when its electrode isn't fitted (or reads at a rail).
+static uint8_t buildAirPacket(uint8_t *b, uint8_t pid, bool airOk, float tempC, float rh, bool luxOk, float lux) {
   uint8_t n = 0;
   b[n++] = 0xD2; b[n++] = 0xFC; b[n++] = 0x40; b[n++] = 0x00; b[n++] = pid;
   if (airOk) {
@@ -3129,15 +3166,22 @@ static uint8_t buildAirPacket(uint8_t *b, uint8_t pid, bool airOk, float tempC, 
     b[n++] = 0x02; b[n++] = (uint8_t)(t & 0xFF); b[n++] = (uint8_t)((uint16_t)t >> 8);
     b[n++] = 0x03; b[n++] = (uint8_t)(h & 0xFF); b[n++] = (uint8_t)(h >> 8);
   }
+  if (luxOk) {
+    float lx = lux * 100.0f;
+    uint32_t l = lx >= 16777215.0f ? 0xFFFFFFu : (uint32_t)lroundf(lx);
+    b[n++] = 0x05; b[n++] = (uint8_t)(l & 0xFF); b[n++] = (uint8_t)(l >> 8); b[n++] = (uint8_t)(l >> 16);
+  }
   b[n++] = 0x0C; b[n++] = (uint8_t)(ESP_VDD_MV & 0xFF); b[n++] = (uint8_t)(ESP_VDD_MV >> 8);
   return n;
 }
+static uint16_t localProbe() { return hubProbe(); }
 
 static void localReading() {
   static uint8_t pid = 0;
   static AirFilter airF = {false, false, 0, 0, 0, 0};
-  bool airOnly = lsMask & LS_AIR;
-  uint16_t cap  = airOnly ? 0 : readCapacitive();
+  bool board = lsMask & LS_BOARD;
+  uint16_t cap  = localProbe();
+  bool probeOk = !board || (cap > 50 && cap < 4050);   // an electrode that isn't fitted reads at a rail
   float tempC = 0, rh = 0;
   bool airRead = false, airOk = false;
   if (hasAirSensor()) {
@@ -3146,15 +3190,20 @@ static void localReading() {
     airOk = airRead && airFilter(airF, tempC, rh);
   }
   float lux = 0;
-  bool luxOk = readLight(lux);
+  bool luxOk = board ? (vemlOk && vemlLux(lux)) : readLight(lux);
   float uvi = 0;
-  bool uvOk = readUV(uvi);
+  bool uvOk = !board && readUV(uvi);
+  float soilC = 0, ohms = -1;
+  bool soilOk = board && boardSoilTemp(soilC);
+  if (board) ohms = boardSoilOhms();
+  uint16_t ecUs = ecMicroSiemens(ohms, EC_K_DEFAULT);
   int32_t capPct = calOk ? (int32_t)probeScaleX100(cap) : -1;
 
   // The node's own packet, decoded by the hub's own parser: identical numbers to a Bluetooth node.
   uint8_t svc[31];
-  uint8_t len = airOnly ? buildAirPacket(svc, ++pid, airOk, tempC, rh)
-                        : buildBTHome(svc, ++pid, airOk, tempC, rh, luxOk, lux, ESP_VDD_MV / 1000.0f, capPct, cap, uvOk, uvi);
+  uint8_t len = probeOk ? buildBTHome(svc, ++pid, airOk, tempC, rh, luxOk, lux, ESP_VDD_MV / 1000.0f, capPct, cap, uvOk, uvi)
+                        : buildAirPacket(svc, ++pid, airOk, tempC, rh, luxOk, lux);
+  if (board) len = appendSoil(svc, len, true, ecUs, soilOk, soilC);   // EC 0 = open: dry soil or out of the pot
   BTHomePacket p;
   if (parseBTHome(svc + 2, len - 2, p)) handlePacket(localMac, 0, 0, false, p, true);
   uint32_t now = millis();
@@ -3174,17 +3223,19 @@ static void localReading() {
   xSemaphoreGive(lock);
 
   // Same line as a node prints, so tools/factory_cal.py reads the hub the same way.
-  char airTxt[48], luxTxt[48], capTxt[32];
+  char airTxt[48], luxTxt[48], capTxt[32], soilTxt[48] = "";
+  if (board) snprintf(soilTxt, sizeof soilTxt, soilOk ? "  soil %.1f C ec %u uS/cm" : "  soil: no temp, ec %u uS/cm", soilOk ? soilC : (float)ecUs, ecUs);
   if (airOk)        snprintf(airTxt, sizeof airTxt, "air %.1f C %.0f%%RH", tempC, rh);
   else if (airRead) snprintf(airTxt, sizeof airTxt, "air: %.1f C %.0f%%RH held (jump)", tempC, rh);
   else              snprintf(airTxt, sizeof airTxt, hasAirSensor() ? "air: %s read failed" : "air: none", airSrc);
-  if (ltrOk) snprintf(luxTxt, sizeof luxTxt, uvOk ? "light %.0f lux uv %.1f" : "light %.0f lux", lux, uvi);
+  if (board) snprintf(luxTxt, sizeof luxTxt, luxOk ? "light %.0f lux" : "light: none", lux);
+  else if (ltrOk) snprintf(luxTxt, sizeof luxTxt, uvOk ? "light %.0f lux uv %.1f" : "light %.0f lux", lux, uvi);
   else if (lsMask & LS_LDR) snprintf(luxTxt, sizeof luxTxt, "light %.0f lux (adc %u)", lux, ldrAdc);
   else snprintf(luxTxt, sizeof luxTxt, "light: none");
-  if (airOnly)          snprintf(capTxt, sizeof capTxt, "probe: none");
+  if (!probeOk)         snprintf(capTxt, sizeof capTxt, "electrode: none (%u)", cap);
   else if (capPct >= 0) snprintf(capTxt, sizeof capTxt, "capacitive %4u = %5.1f%%", cap, capPct / 100.0f);
   else                  snprintf(capTxt, sizeof capTxt, "capacitive %4u (uncal)", cap);
-  Serial.printf("#%u dt=%lums  %s  %s  %s  VDD %.2f V\n", pid, (unsigned long)localLastDt, capTxt, airTxt, luxTxt, ESP_VDD_MV / 1000.0f);
+  Serial.printf("#%u dt=%lums  %s  %s  %s%s  VDD %.2f V\n", pid, (unsigned long)localLastDt, capTxt, airTxt, luxTxt, soilTxt, ESP_VDD_MV / 1000.0f);
 }
 
 static void localTask(void *) {
@@ -3200,13 +3251,17 @@ static void localTask(void *) {
 }
 
 static void localStart() {
-  uint8_t mask = cfgPrefs.getUChar("hubsens", HUB_SENSORS_DEFAULT);
+  // A hub that was never set up looks for the groundwell hub board (v0.15.4): its sensors are on by themselves.
+  bool fresh = !cfgPrefs.isKey("hubsens");
+  uint8_t mask = fresh ? lsDetectBoard() : cfgPrefs.getUChar("hubsens", HUB_SENSORS_DEFAULT);
+  if (fresh && mask) cfgPrefs.putUChar("hubsens", mask);
   lsBegin(mask);
   String a = BLEDevice::getAddress().toString().c_str();
   a.toUpperCase();
   strlcpy(localMac, a.c_str(), sizeof localMac);
   if (mask & LS_ON) {
-    if (mask & LS_AIR) evr(M_SENS, S_ACT_LO, "SENS_CONFIG", "Sensors on this hub's board: air from %s, no probe", airSrc);
+    if (mask & LS_BOARD) evr(M_SENS, S_ACT_LO, "SENS_CONFIG", "Sensors on this hub's board%s: electrode, soil EC and temperature, air %s, light %s; calibration %s",
+                             fresh ? " (found by itself)" : "", airSrc, vemlOk ? "veml6030" : "none", calOk ? "yes" : "no (CAL AIR / CAL WATER)");
     else evr(M_SENS, S_ACT_LO, "SENS_CONFIG", "Sensors wired to this hub: capacitive probe%s%s; air %s, light %s%s; factory calibration %s",
              (mask & LS_DHT) ? ", DHT11" : "", (mask & LS_I2C) ? ", I2C bus" : "",
              airSrc, lightName(), ltrOk ? ", UV ltr390" : "", calOk ? "yes" : "no (run tools/factory_cal.py)");
