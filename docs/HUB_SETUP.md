@@ -1,27 +1,34 @@
 # Hub: factory provisioning and a customer's first setup
 
-Hub firmware 0.15.0 or later. Two parts: what happens once per hub before it ships, and what the customer does.
+Hub firmware 0.15.1 or later. Two parts: what happens once per hub before it ships, and what the customer does: **open the box, plug in, scan**.
 
 ## At the factory (once per hub)
 
 1. **Make the hubs in the cloud.** app.groundwellgrows.com, Admin > Accounts > Make hubs: a count and a start serial (`GW-0001`). It downloads a CSV with each hub's serial, hub ID, secret and claim code. **That file holds the only copy of the secrets.** Keep it private and delete it once every hub in it is provisioned.
-2. **Print the stickers.** In the cloud repo: `node tools/labels.mjs groundwell-hubs-YYYY-MM-DD.csv`, then print the labels page. Each label has the serial, a QR code to the claim page, the claim code, and the hub's Wi-Fi hotspot name and password (worked out from the secret; the hub works out the same one). The secret itself is never on a label.
-3. **Flash the hub** over USB: `GroundwellHub.ino.merged.bin` at address 0 with Espressif's web flasher (Chrome), or the Arduino IDE. Close the flasher afterwards.
-4. **Provision it:** `python tools/provision_hub.py --csv groundwell-hubs-YYYY-MM-DD.csv --next` (or `--serial GW-0001`). It writes the hub ID and secret into the hub's flash, restarts it and checks the hub's answer. `PASS GW-0001` means done, and it prints the hotspot password to compare with the sticker. The run is logged to `provision_log.csv` (no secrets in it).
+2. **Print the stickers.** In the cloud repo: `node tools/labels.mjs groundwell-hubs-YYYY-MM-DD.csv`, then print the labels page. Each label has one QR code, which joins a phone to the hub's setup hotspot (a standard Wi-Fi QR; the iPhone and Android cameras both read it), the serial, and in plain text the hotspot's name and password and the claim code for the app. The hotspot password is worked out from the secret, and the hub works out the same one; the secret itself is never on a label.
+3. **Flash the hub** over USB: `GroundwellHub.ino.merged.bin` at address 0 with Espressif's web flasher (Chrome), or the Arduino IDE. Close the flasher afterwards. Flash first, provision second: a merged.bin flash erases everything the hub has saved, its identity included.
+4. **Provision it:** `python tools/provision_hub.py --csv groundwell-hubs-YYYY-MM-DD.csv --next` (or `--serial GW-0001`). It writes the hub ID, the secret and the claim code into the hub's flash, restarts it and checks the hub's answer. `PASS GW-0001` means done, and it prints the hotspot password to compare with the sticker. The run is logged to `provision_log.csv` (no secrets in it).
 5. **Stick the label** with the same serial on the hub and the box.
 
 A provisioned hub keeps its identity through settings changes and firmware updates. `PROVISION CLEAR` over USB removes it.
 
 ## The customer's first setup
 
-1. **Plug the hub in.** It opens a Wi-Fi hotspot named after the serial on its sticker, `groundwell-GW-0001`, with the password printed on the sticker.
-2. **Join it on a phone.** The setup page opens by itself. If it doesn't: turn mobile data off, stay connected when the phone says "no internet", and open `http://192.168.4.1/setup`.
-3. **Pick the home Wi-Fi and enter its password.** It must be a 2.4 GHz network. Save. The hub restarts and joins it; the hotspot closes.
-   - If the hub can't join (wrong password, a 5 GHz-only network, out of range), its hotspot comes back: after 3 refused passwords, or within 3 minutes. Join it again; the setup page says in words what went wrong.
-4. **Claim the hub.** Back on the home Wi-Fi, scan the sticker's QR code (or open app.groundwellgrows.com and enter the code on the sticker). Sign in or make an account; the hub joins the customer's garden.
+1. **Plug the hub in.** It opens its setup hotspot, `groundwell-GW-0001`.
+2. **Scan the sticker's QR with the phone's camera** and tap Join. No password to type. The setup page opens by itself (the phone's "sign in to network" page). If it doesn't: stay connected when the phone says "no internet" and open `http://192.168.4.1/setup`.
+3. **Pick the home Wi-Fi and enter its password.** The hub tries it straight away, with its hotspot still up, and the page says "Connected" or why not (password refused, network not found or 5 GHz only, router refused). Fix it and try again on the spot. The phone may drop off the hotspot for a few seconds while the hub moves it to the home network's channel; it rejoins by itself.
+4. **Tap Finish setup.** The hotspot closes, the phone goes back to its own Wi-Fi, and the page opens the app with the hub's code already filled in. Sign in or make an account; the hub joins the customer's garden.
+   - If that page closed first (an iPhone closes the "sign in to network" page when the hotspot goes away), open app.groundwellgrows.com on the home Wi-Fi: it shows "Found GW-0001 on your Wi-Fi. Add it?" This works for an hour after setup, while the hub is unclaimed, and only if the phone reaches the internet over IPv4 like the hub. Otherwise, enter the code printed on the sticker.
 5. **Power up each sensor next to the hub.** In the 10 minutes after it powers up, a node links to the hub by itself. From then on its readings go to the app. A node that was powered up earlier: press its reset button near the hub.
 
-To change Wi-Fi later (new router, moved house): hold the hub's button (BOOT on the XIAO, or the case button on the EVT1 board) for 3 seconds. The hotspot opens for 15 minutes.
+To change Wi-Fi later (new router, moved house): hold the hub's button (BOOT on the XIAO, or the case button on the EVT1 board) for 3 seconds. The hotspot opens for 15 minutes; scan the sticker again.
+
+## Updating a hub that's in use
+
+Don't flash `merged.bin` onto a hub that's set up: it starts at address 0 and covers the settings area (0x9000 to 0xE000), so it erases the Wi-Fi network, the node link key, sensor names and calibration, and a provisioned hub's identity. Instead:
+- **From the cloud dashboard** (Admin > Hub and updates > Install), once the hub uploads. Signed releases only.
+- **On the hub's `/update` page** with `GroundwellHub.ino.bin`. It needs an update password (setup page, More settings).
+- After a `merged.bin` flash, set the hub up again, and provision it again if it had an identity (same CSV row, `--force`).
 
 ## What a provisioned hub does differently
 
@@ -31,8 +38,8 @@ To change Wi-Fi later (new router, moved house): hold the hub's button (BOOT on 
 | Cloud login | its own secret | the shared ingest key |
 | Cloud URL | fixed to the GROUNDWELL cloud | set on the setup page |
 | Nodes sent to the cloud | only the ones linked to it | every node it hears |
-| Setup page | Wi-Fi only (rest under More settings) | Wi-Fi, cloud URL, key, hub name |
-| Hotspot | `groundwell-GW-0001`, password on the sticker | `groundwell-setup-4B64`, password `groundwell` |
+| Setup page | Wi-Fi only (rest under More settings); Finish opens the app with its code | Wi-Fi, cloud URL, key, hub name; Finish opens the hub's own dashboard |
+| Hotspot | `groundwell-GW-0001`, password on the sticker (and in its QR) | `groundwell-setup-4B64`, password `groundwell` |
 
 Every hub checks the cloud's certificate against Mozilla's root list (esp32 core 3.3.12 or later; `tlsCheck` in /diag says so). An older core still builds, without the check, and warns at compile time.
 
@@ -42,5 +49,6 @@ Any hub still shows every node it hears on its own pages. A neighbour's node may
 
 ## Not done yet
 
+- **Checked on real phones.** The flow is tested against a simulated hub (`tools/setup_page_test.mjs`), the cloud's two-household test and a headless browser, but not yet on an iPhone and an Android phone. Things to watch: does the camera join the hotspot from the QR, does the sign-in page open by itself, does the phone rejoin after the channel move, does Finish land in the app.
 - **The app doesn't show the hub board's own air reading yet.** The hub uploads it (as its own node, with no probe), and it shows on the hub's pages; the app shows air per pot.
-- **None of this has run on a provisioned hub yet.** First check on hardware: provision one hub, set it up from a phone, claim it, link a node, and confirm `tlsCheck: true` with uploads still answered 200.
+- **A hub on a mesh with one network name on several channels** may move its hotspot to the channel of a node it then doesn't join; it still connects, after the 30-second test.

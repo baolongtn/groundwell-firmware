@@ -33,11 +33,11 @@ while True:
                     hid = ident[0] if ident else 'hub-4b64'
                     import hmac
                     pw = ''.join('0123456789ABCDEFGHJKMNPQRSTVWXYZ'[b & 31] for b in hmac.new(ident[1].encode(), b'groundwell-hotspot', hashlib.sha256).digest()[:10]) if ident else 'groundwell'
-                    w(f"IDENT hub={hid} provisioned={1 if ident else 0} secret_sha={fp} ap=groundwell-{'setup-4B64' if not ident else hid.upper()} appw={pw} fw=0.15.0 mine={'-' if ident else 'all'} OK")
+                    w(f"IDENT hub={hid} provisioned={1 if ident else 0} secret_sha={fp} ap=groundwell-{'setup-4B64' if not ident else hid.upper()} appw={pw} claim={1 if ident and ident[2] else 0} fw=0.15.1 mine={'-' if ident else 'all'} OK")
                 elif orig.upper().startswith('PROVISION '):
                     parts = orig.split()
-                    if len(parts) == 3 and 20 <= len(parts[2]) <= 100:
-                        ident = (parts[1].lower(), parts[2]); w(f"PROVISION OK hub={ident[0]}: restarting")
+                    if len(parts) in (3, 4) and 20 <= len(parts[2]) <= 100 and (len(parts) == 3 or len(parts[3]) == 10):
+                        ident = (parts[1].lower(), parts[2], parts[3] if len(parts) == 4 else ''); w(f"PROVISION OK hub={ident[0]}: restarting")
                     else: w("PROVISION FAIL reason=bad_format")
                 else: w("ERR hub sensors are off")
                 continue

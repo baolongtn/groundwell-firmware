@@ -1,5 +1,9 @@
 /*
-  GROUNDWELL hub v0.15.0
+  GROUNDWELL hub v0.15.1
+  v0.15.1: open the box, plug in, scan. The sticker's QR joins the phone to the hub's hotspot (no password to type),
+    the setup page opens by itself, and the hub tries the home Wi-Fi with its hotspot still up: the page says
+    "Connected" or why not, on the spot. "Finish setup" closes the hotspot and opens the app with the sticker's code
+    (PROVISION now stores it). If that page closes first, the app finds the hub by itself (cloud: nearby claim).
   v0.15.0: ready for a customer's first setup (docs/HUB_SETUP.md).
     - Its own identity: tools/provision_hub.py writes a hub ID and secret from the cloud (Admin > Accounts > Make
       hubs) at the factory. It uploads as itself, only to the GROUNDWELL cloud, and the customer claims it in the app
@@ -193,9 +197,9 @@ static const size_t FW_PUBKEY_LEN = GW_FW_KEY ? sizeof FW_PUBKEY : 0;
   #define GW_CRASH_TEST 0      // 1 = rollback test build: crashes 20 s after every boot (the GitHub build makes one)
 #endif
 #if GW_CRASH_TEST
-  #define GW_FW_VERSION "0.15.0-crashtest"
+  #define GW_FW_VERSION "0.15.1-crashtest"
 #else
-  #define GW_FW_VERSION "0.15.0"
+  #define GW_FW_VERSION "0.15.1"
 #endif
 static const char *FW_VERSION = GW_FW_VERSION;
 // Optional secrets.h (git-ignored): WIFI_SSID, WIFI_PASS, CLOUD_URL, INGEST_KEY and optionally OTA_PASS.
@@ -389,7 +393,7 @@ struct Config { String ssid, pass, url, key, otapw; } cfg;
 // Admin > Accounts > Make hubs; it uploads as "Bearer <id>:<secret>", only to DEFAULT_CLOUD_URL, and only its own
 // nodes (the ones linked to it). The customer claims it in the app with the code on its sticker. A hub without
 // one uploads with the shared ingest key under hubId, as before.
-struct Ident { bool ok; String hub, secret; } ident;
+struct Ident { bool ok; String hub, secret, claim; } ident;   // claim: the sticker's code, for the hand-off to the app (v0.15.1)
 String hubId;                                  // the name this hub uploads under
 Preferences idPrefs;                           // namespace "gwid": a settings change or reset never touches it
 static String authToken();
@@ -1171,6 +1175,7 @@ static void loadConfig() {
   idPrefs.begin("gwid", false);
   ident.hub = idPrefs.getString("hub", "");
   ident.secret = idPrefs.getString("secret", "");
+  ident.claim = idPrefs.getString("claim", "");
   ident.ok = ident.hub.length() > 0 && ident.secret.length() >= 20;
   if (ident.ok) {
     hubId = ident.hub;
@@ -1243,6 +1248,9 @@ static void onWifiDisconnect(arduino_event_id_t, arduino_event_info_t info) {
 // phone waiting for the page used to give up or drop off (v0.15.0).
 static String htmlEsc(const String &s);
 static String scanOpts;
+static String scanSsid[20];                         // with their channels: the hotspot moves to the home network's channel (v0.15.1)
+static uint8_t scanChan[20];
+static int scanN = 0;
 static uint32_t scanAt = 0;
 static bool scanBusy = false;
 static void scanStart() {
@@ -1257,23 +1265,38 @@ static void scanPoll() {
   if (n >= 0) {
     String o;
     int kept = 0;
-    for (int i = 0; i < n && kept < 20; i++) {
+    for (int i = 0; i < n && kept < 20; i++) {    // strongest first: the scan sorts by signal
       String id = WiFi.SSID(i);
       if (!id.length()) continue;
       String opt = "<option value=\"" + htmlEsc(id) + "\">";
       if (o.indexOf(opt) >= 0) continue;          // the same network from two access points
       o += opt;
+      scanSsid[kept] = id;
+      scanChan[kept] = (uint8_t)WiFi.channel(i);
       kept++;
     }
     scanOpts = o;
+    scanN = kept;
     scanAt = millis() | 1;
   }
   WiFi.scanDelete();
 }
 
+// Joining the home Wi-Fi from the setup page (v0.15.1): the hub tries it with its hotspot still up and the page shows
+// the result, so a wrong password is fixed on the spot instead of after a restart and a 3-minute wait. The radio can
+// only be on one channel, so the hotspot first moves to the home network's channel (the phone drops off for a few
+// seconds and rejoins by itself). "Finish setup" then closes the hotspot and the page opens the app with the
+// sticker's code, once the phone is back on its own Wi-Fi.
+enum : uint8_t { SETUP_IDLE, SETUP_TESTING, SETUP_OK, SETUP_FAIL };
+static uint8_t setupSt = SETUP_IDLE;
+static uint32_t setupStAt = 0, setupBeginAt = 0, setupFinishAt = 0;
+static bool setupNeedRestart = false;
+static uint8_t apChan = 1;
+static const uint32_t SETUP_TEST_MS = 30000;
+
 static void openSetup(uint32_t forMs, const char *why) {
   if (!apOn) {
-    WiFi.softAP(apName().c_str(), apPass().c_str());
+    WiFi.softAP(apName().c_str(), apPass().c_str(), apChan);
     dns.start(53, "*", WiFi.softAPIP());          // every name points at the hub, so phones show the setup page
     apOn = true;
     scanStart();
@@ -1294,6 +1317,23 @@ static void closeSetup() {
 }
 
 static bool fromHotspot() { return apOn && server.client().localIP() == WiFi.softAPIP(); }
+
+static void setupTestStart() {
+  int ch = 0;
+  for (int i = 0; i < scanN; i++) if (scanSsid[i] == cfg.ssid) { ch = scanChan[i]; break; }
+  if (apOn && ch >= 1 && ch <= 13 && ch != apChan) {
+    apChan = (uint8_t)ch;
+    WiFi.softAP(apName().c_str(), apPass().c_str(), apChan);
+  }
+  staPaused = false;
+  wifiAuthFails = wifiJoinFails = 0;
+  wifiFailReason = 0;
+  WiFi.setAutoReconnect(true);
+  WiFi.disconnect(false);
+  WiFi.begin(cfg.ssid.c_str(), cfg.pass.c_str());
+  setupStAt = millis() | 1;
+  evr(M_WIFI, S_ACT_LO, "SETUP_WIFI_TRY", "Setup page: trying %s (channel %d) with the hotspot up", cfg.ssid.c_str(), ch);
+}
 
 // ---------------- crash reports (v0.12.1) ----------------
 // The ESP32 writes a crash dump to the "coredump" partition on every crash (core setting). At start, summarise
@@ -1602,6 +1642,21 @@ static void handleSetupPage(const String &msg, bool isErr) {
 
 static void handleSetupGet() { if (setupAuthOk()) handleSetupPage("", false); }
 
+// The page after Save on the hotspot: waits for the Wi-Fi test, then "Finish setup" closes the hotspot and, once the
+// phone is back on the internet (an icon from the app loads), opens the app with the sticker's code.
+static const char SETUP_JS[] PROGMEM = R"JS(<script>
+var A=")JS" APP_URL R"JS(",W=document.getElementById('w'),S=W.getAttribute('data-s');
+function e(t){var d=document.createElement('div');d.textContent=t;return d.innerHTML}
+function poll(){fetch('/setup/status',{cache:'no-store'}).then(function(r){return r.json()}).then(function(j){
+if(j.st=='ok')ok();else if(j.st=='fail')bad(j);else setTimeout(poll,1500)}).catch(function(){setTimeout(poll,2000)})}
+function ok(){W.innerHTML="<p class=msg>Connected to <b>"+e(S)+"</b>.</p><button id=f>Finish setup</button><p class=note>The hub closes this hotspot and your phone goes back to your own Wi-Fi.</p>";document.getElementById('f').onclick=fin}
+function bad(j){W.innerHTML="<p class='msg err'>Couldn't join <b>"+e(S)+"</b>: "+e(j.msg)+"</p><p><a href=/setup>Try again</a></p>"}
+function fin(){document.getElementById('f').disabled=true;fetch('/setup/finish',{method:'POST'}).then(function(r){return r.json()}).then(function(j){
+W.innerHTML="<p class=msg>Done. Your phone is going back to your own Wi-Fi.</p><p class=note>If this page closes, open "+e(A.replace('https://',''))+": it finds your hub. Or enter the code on the sticker.</p>";
+var t=0;(function wait(){t++;var i=new Image();i.onload=function(){location.href=j.next};i.onerror=function(){if(t<60)setTimeout(wait,1500)};i.src=A+'/art/brand/icon-192.png?t='+Date.now()})()})}
+poll();
+</script>)JS";
+
 static void handleSetupSave() {
   if (!setupAuthOk()) return;
   String ssid = server.arg("ssid"), pass = server.arg("pass"), url = server.arg("url"), key = server.arg("key"), otapw = server.arg("otapw");
@@ -1614,12 +1669,14 @@ static void handleSetupSave() {
   bool hidOk = hid.length() > 0 && hid.length() <= 32;
   for (size_t k = 0; k < hid.length(); k++) { char c = hid[k]; if (!isalnum((unsigned char)c) && c != '_' && c != '.' && c != '-') hidOk = false; }
   if (!ident.ok && server.hasArg("hubid") && !hidOk) return handleSetupPage("The hub name is 1 to 32 letters, digits, dots, dashes or underscores.", true);
+  bool restartFor = false;                           // settings only read at start
   cfgPrefs.putString("ssid", ssid);
-  if (pass.length() || ssid != cfg.ssid) cfgPrefs.putString("pass", pass);   // a new network with a blank password = open network
+  if (pass.length() || ssid != cfg.ssid) { cfgPrefs.putString("pass", pass); cfg.pass = pass; }   // a new network with a blank password = open network
+  cfg.ssid = ssid;
   if (!ident.ok) {                                   // a provisioned hub's cloud settings are fixed (see Ident)
-    if (server.hasArg("url")) cfgPrefs.putString("url", url);
-    if (key.length()) cfgPrefs.putString("key", key);
-    if (server.hasArg("hubid")) cfgPrefs.putString("hubid", hid);
+    if (server.hasArg("url") && url != cfg.url) { cfgPrefs.putString("url", url); restartFor = true; }
+    if (key.length()) { cfgPrefs.putString("key", key); restartFor = true; }
+    if (server.hasArg("hubid") && hid != hubId) { cfgPrefs.putString("hubid", hid); restartFor = true; }
   }
   if (otapw.length()) cfgPrefs.putString("otapw", otapw);
   uint8_t sens = 0;
@@ -1627,7 +1684,20 @@ static void handleSetupSave() {
   else if (server.hasArg("s_on")) {
     sens = LS_ON | (server.hasArg("s_dht") ? LS_DHT : 0) | (server.hasArg("s_ldr") ? LS_LDR : 0) | (server.hasArg("s_i2c") ? LS_I2C : 0);
   }
+  if (sens != cfgPrefs.getUChar("hubsens", HUB_SENSORS_DEFAULT)) restartFor = true;
   cfgPrefs.putUChar("hubsens", sens);
+  if (fromHotspot()) {                               // v0.15.1: try the network now, with the hotspot up, and show the result
+    evr(M_OPS, S_CMD, "SETUP_SAVED", "Settings saved on /setup: trying %s", ssid.c_str());
+    setupNeedRestart = restartFor;
+    setupSt = SETUP_TESTING;
+    setupStAt = 0;
+    setupBeginAt = (millis() + 800) | 1;             // after this page is on its way: moving the hotspot drops the phone
+    String b = "<div id=w data-s=\""; b += htmlEsc(ssid); b += "\"><p class=msg>Connecting to <b>"; b += htmlEsc(ssid);
+    b += "</b>. This takes up to 30 seconds. Your phone may drop off this hotspot for a moment; it comes back by itself.</p></div>";
+    b += FPSTR(SETUP_JS);
+    sendPage(200, b);
+    return;
+  }
   evr(M_OPS, S_CMD, "SETUP_SAVED", "Settings saved on /setup: restarting to join %s", ssid.c_str());
   if (ident.ok) {
     sendPage(200, "<p class=msg>Saved. The hub is restarting and will join <b>" + htmlEsc(ssid) + "</b>. This hotspot closes now.</p>"
@@ -1642,6 +1712,29 @@ static void handleSetupSave() {
   }
   delay(1500);
   ESP.restart();
+}
+
+static void handleSetupStatus() {
+  if (!fromHotspot() && !setupAuthOk()) return;
+  String j = "{\"st\":\"";
+  j += setupSt == SETUP_TESTING ? "testing" : setupSt == SETUP_OK ? "ok" : setupSt == SETUP_FAIL ? "fail" : "idle";
+  j += "\",\"ssid\":\""; for (size_t k = 0; k < cfg.ssid.length(); k++) { char c = cfg.ssid[k]; if (c != '"' && c != '\\' && (uint8_t)c >= 32) j += c; }
+  j += "\",\"ip\":\""; j += WiFi.isConnected() ? WiFi.localIP().toString() : String();
+  j += "\",\"msg\":\""; j += setupSt == SETUP_FAIL ? (wifiJoinFails ? wifiFailText(wifiFailReason) : "the network didn't answer. Check the name, and that the hub is in range of the router.") : "";
+  j += "\"}";
+  server.sendHeader("Cache-Control", "no-store");
+  server.send(200, "application/json", j);
+}
+
+static void handleSetupFinish() {
+  if (!fromHotspot() && !setupAuthOk()) return;
+  if (setupSt != SETUP_OK) { server.send(409, "application/json", "{\"ok\":false}"); return; }
+  String next;
+  if (ident.ok) next = ident.claim.length() == 10 ? String(APP_URL "/claim?c=") + ident.claim : String(APP_URL "/");
+  else next = "http://" + WiFi.localIP().toString() + "/";
+  setupFinishAt = (millis() + 2500) | 1;             // after this answer is out
+  evr(M_OPS, S_CMD, "SETUP_FINISHED", "Setup finished from the hotspot%s", setupNeedRestart ? ": restarting for the new settings" : ": hotspot closing");
+  server.send(200, "application/json", "{\"ok\":true,\"next\":\"" + next + "\"}");
 }
 
 static bool updateAuthOk() {
@@ -2874,8 +2967,8 @@ static bool identCommand(const char *line) {
     }
     char mt[MAX_NODES * 18 + 1];
     mineToText(mt, sizeof mt);
-    Serial.printf("IDENT hub=%s provisioned=%d secret_sha=%s ap=%s appw=%s fw=%s mine=%s OK\n", hubId.c_str(), ident.ok ? 1 : 0, fp,
-                  apName().c_str(), apPass().c_str(), FW_VERSION, mineOnlyMode ? (mt[0] ? mt : "-") : "all");
+    Serial.printf("IDENT hub=%s provisioned=%d secret_sha=%s ap=%s appw=%s claim=%d fw=%s mine=%s OK\n", hubId.c_str(), ident.ok ? 1 : 0, fp,
+                  apName().c_str(), apPass().c_str(), ident.claim.length() == 10 ? 1 : 0, FW_VERSION, mineOnlyMode ? (mt[0] ? mt : "-") : "all");
     return true;
   }
   if (strncasecmp(line, "PROVISION ", 10)) return false;
@@ -2887,15 +2980,20 @@ static bool identCommand(const char *line) {
     delay(300);
     ESP.restart();
   }
-  char hub[40] = "", secret[112] = "";
-  if (sscanf(a, "%39s %111s", hub, secret) != 2) { Serial.println("PROVISION FAIL reason=usage (PROVISION <hub> <secret>)"); return true; }
+  char hub[40] = "", secret[112] = "", claim[24] = "";
+  if (sscanf(a, "%39s %111s %23s", hub, secret, claim) < 2) { Serial.println("PROVISION FAIL reason=usage (PROVISION <hub> <secret> [claim code])"); return true; }
+  String cl;                                        // "K7M2Q-9XH4T" -> "K7M2Q9XH4T", as the cloud cleans it
+  for (char *c = claim; *c; c++) if (isalnum((unsigned char)*c)) cl += (char)toupper((unsigned char)*c);
+  cl.replace("O", "0"); cl.replace("I", "1"); cl.replace("L", "1");
   size_t hl = strlen(hub), sl = strlen(secret);
   bool ok = hl >= 1 && hl <= 32 && sl >= 20 && sl <= 100;
   for (char *c = hub; *c; c++) { if (!isalnum((unsigned char)*c) && *c != '_' && *c != '.' && *c != '-') ok = false; *c = tolower((unsigned char)*c); }
   for (const char *c = secret; *c; c++) if (!isalnum((unsigned char)*c) && *c != '_' && *c != '-') ok = false;
-  if (!ok) { Serial.println("PROVISION FAIL reason=bad_format (hub: 1-32 of A-Z 0-9 . _ -; secret: 20-100 base64url)"); return true; }
+  if (claim[0] && cl.length() != 10) ok = false;
+  if (!ok) { Serial.println("PROVISION FAIL reason=bad_format (hub: 1-32 of A-Z 0-9 . _ -; secret: 20-100 base64url; claim code: 10 characters)"); return true; }
   idPrefs.putString("hub", hub);
   idPrefs.putString("secret", secret);
+  if (cl.length()) idPrefs.putString("claim", cl); else idPrefs.remove("claim");
   cfgPrefs.remove("mine");                          // a new identity starts with no nodes of its own
   bool saved = idPrefs.getString("hub", "") == hub && idPrefs.getString("secret", "") == secret;
   Serial.printf(saved ? "PROVISION OK hub=%s: restarting\n" : "PROVISION FAIL reason=flash_write hub=%s\n", hub);
@@ -3086,6 +3184,8 @@ void setup() {
   server.on("/api/admin", HTTP_POST, handleAdmin);
   server.on("/setup", HTTP_GET, handleSetupGet);
   server.on("/setup", HTTP_POST, handleSetupSave);
+  server.on("/setup/status", HTTP_GET, handleSetupStatus);
+  server.on("/setup/finish", HTTP_POST, handleSetupFinish);
   server.on("/diag", HTTP_GET, handleDiagPage);
   server.on("/api/diag", HTTP_GET, handleDiagApi);
   server.on("/api/diag/check", HTTP_POST, handleDiagCheck);
@@ -3183,8 +3283,26 @@ void loop() {
   } else { btnSince = 0; btnFired = false; }
   if (!apOn && !everConnected && cfg.ssid.length() && (now >= SETUP_AFTER_MS || wifiAuthFails >= 3))
     openSetup(0, wifiAuthFails >= 3 ? "saved Wi-Fi refused the password" : "saved Wi-Fi not found");
+  if (setupBeginAt && (int32_t)(now - setupBeginAt) >= 0) { setupBeginAt = 0; setupTestStart(); }
+  if (setupSt == SETUP_TESTING && setupStAt) {
+    if (connected) {
+      setupSt = SETUP_OK;
+      apCloseAt = (now + 600000) | 1;                // the hotspot stays 10 minutes for "Finish setup"
+      evr(M_WIFI, S_ACT_HI, "SETUP_WIFI_OK", "Setup page: joined %s", cfg.ssid.c_str());
+    } else if (now - setupStAt > SETUP_TEST_MS || wifiAuthFails >= 2) {
+      setupSt = SETUP_FAIL;
+      WiFi.disconnect(false);
+      evr(M_WIFI, S_WARN_LO, "SETUP_WIFI_FAIL", "Setup page: couldn't join %s (reason %u)", cfg.ssid.c_str(), (unsigned)wifiFailReason);
+    }
+  }
+  if (setupFinishAt && (int32_t)(now - setupFinishAt) >= 0) {
+    setupFinishAt = 0;
+    setupSt = SETUP_IDLE;
+    if (setupNeedRestart) { delay(200); ESP.restart(); }
+    closeSetup();
+  }
   int apClients = apOn ? WiFi.softAPgetStationNum() : 0;
-  if (apOn && apClients && !connected && cfg.ssid.length() && !staPaused) {
+  if (apOn && apClients && !connected && cfg.ssid.length() && !staPaused && setupSt != SETUP_TESTING) {
     staPaused = true;
     WiFi.setAutoReconnect(false);
     WiFi.disconnect();

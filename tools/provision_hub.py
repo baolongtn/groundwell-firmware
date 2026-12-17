@@ -4,9 +4,8 @@ GROUNDWELL hub provisioning (hub firmware 0.15.0+). One hub at a time, over USB,
 
 Gives the hub its own identity from the cloud: Admin > Accounts > Make hubs downloads a CSV
 (serial, hub, secret, claim_code, claim_url). This writes one row's hub ID and secret into the hub's flash,
-restarts it, and checks the answer. The secret never leaves this computer except into the hub; the log keeps the
-serial and the secret's fingerprint only. The claim code goes on the sticker (node tools/labels.mjs in the cloud
-repo prints them), not into the hub.
+and the claim code (so the hub's setup page can hand the customer straight to the app), restarts it, and checks the answer. The secret never leaves this computer except into the hub; the log keeps the
+serial and the secret's fingerprint only. Stickers come from the same CSV (node tools/labels.mjs in the cloud repo).
 
 Setup (once):   pip install pyserial
 Run:            python provision_hub.py --csv groundwell-hubs-2026-12-15.csv --serial GW-0001
@@ -44,6 +43,12 @@ def hotspot_password(secret):
     """The provisioned hub's hotspot password (hotspotPass() in the hub sketch, tools/labels.mjs in the cloud)."""
     h = hmac.new(secret.encode(), b"groundwell-hotspot", hashlib.sha256).digest()
     return "".join("0123456789ABCDEFGHJKMNPQRSTVWXYZ"[b & 31] for b in h[:10])
+
+
+def clean_claim(code):
+    """'K7M2Q-9XH4T' -> 'K7M2Q9XH4T' (as the hub and the cloud clean it), or '' if it isn't a claim code."""
+    c = re.sub(r"[^A-Z0-9]", "", (code or "").upper()).replace("O", "0").replace("I", "1").replace("L", "1")
+    return c if re.fullmatch(r"[0-9A-HJKMNP-TV-Z]{10}", c) else ""
 
 
 def load_rows(path):
@@ -98,6 +103,8 @@ def check_ident(d, row):
         return "wrong_secret"
     if d.get("appw") != hotspot_password(row["secret"]):
         return "wrong_hotspot_password"
+    if clean_claim(row.get("claim_code")) and d.get("claim") != "1":
+        return "claim_code_not_stored"
     return ""
 
 
@@ -163,7 +170,7 @@ def main():
             sys.exit(f"This hub is already {before['hub']}. Nothing to do (use --force to write it again).")
         sys.exit(f"This hub already holds {before['hub']}. Use --force to replace it, and retire that one in the cloud.")
     print(f"Writing {row.get('serial') or row['hub']} into the hub on {port} (firmware {fw}) ...")
-    reply = node.command(f"PROVISION {row['hub']} {row['secret']}", r"^PROVISION (OK|FAIL)", 6)
+    reply = node.command(f"PROVISION {row['hub']} {row['secret']} {clean_claim(row.get('claim_code'))}".rstrip(), r"^PROVISION (OK|FAIL)", 6)
     node.close()
     if not reply or "OK" not in reply:
         return sys.exit(0 if log(args.log, args, row, "FAIL", fc.kv(reply, "reason") or "no_reply", mac, fw) else 1)
