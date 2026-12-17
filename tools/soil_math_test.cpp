@@ -62,6 +62,17 @@ int main() {
   CHECK(NEAR(k20, 0.9004f, 0.0005f));
   CHECK(NEAR(ecMicroSiemens(708.0f, k20) / (1.0f + EC_ALPHA * (20.0f - 25.0f)), 1413.0f, 2.0f));
 
+  // v0.14.1: the two directions agree for a clean divider, and the wire value flags an uncalibrated board
+  divider(5000.0f, a, b);
+  CHECK(NEAR(ecAsymmetry(a, b), 0.0f, 0.002f));
+  CHECK(NEAR(ecAsymmetry(a * 1.02f, b), 0.0f, 0.2f) && ecAsymmetry(a * 1.02f, b) > 0.005f);   // a 2% error in one direction shows
+  CHECK(ecAsymmetry(4095.0f, b) < 0);                            // one side unreadable
+  CHECK(ecWire(1413, true) == 1413);
+  CHECK(ecWire(1413, false) == (1413 | 0x8000));
+  CHECK(ecWire(0, false) == 0x8000);                             // open circuit, not calibrated: still flagged
+  CHECK(ecWire(40000, true) == 32767);                           // capped below the flag
+  CHECK(ecWire(40000, false) == 0xFFFF);
+
   printf(fails ? "%d FAILURES\n" : "ALL PASS\n", fails);
   return fails ? 1 : 0;
 }

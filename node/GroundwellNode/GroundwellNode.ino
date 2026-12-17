@@ -1,5 +1,5 @@
 /*
-  GROUNDWELL sensor node v0.14.0  (capacitive soil probe + air temperature/humidity + light + UV, one board;
+  GROUNDWELL sensor node v0.14.1  (capacitive soil probe + air temperature/humidity + light + UV, one board;
                                    on the EVT1 board, soil EC and soil temperature too, no UV)
   Board:  Seeed XIAO nRF52840 (plain or Sense)
           Arduino IDE: Boards Manager URL
@@ -60,6 +60,12 @@
       OSC_EN              D10, held low: the 24 MHz oscillator option (solder jumper JP2) is not used yet
     Every reading carries soil EC (BTHome 0x56, uS/cm, bulk soil at the soil's own temperature) and soil
     temperature (0x58, 0.35 C steps). The cloud corrects EC to 25 C and for moisture; the node sends what it measures.
+    v0.14.1: the EC value says whether the pads are calibrated. Until CAL EC has measured this board's cell
+    constant, EC is sent with its top bit set (32768 plus the value at the default 1.0 /cm), so the cloud shows
+    "needs calibration" instead of a feed level worked out from a guess. Real values stay under 32768 uS/cm (bulk
+    soil never comes close; sea water is about 50,000 in solution, far less in soil). READ also prints ec_asym:
+    how far the two drive directions disagree. Over a few percent means the sense node isn't settling or a pad
+    is fouled; check EC_SETTLE_US and the pads before trusting the numbers.
     The light sensor is a Vishay VEML6030 behind a light pipe. Its registers match the VEML7700, and the Adafruit
     VEML7700 library does not check the chip ID, so it reads it as it is. The current datasheet gives both parts
     0.0042 lux per count (old VEML6030 documents say 0.0036, which would read 14% off). Below 2.55 V supply the
@@ -77,7 +83,7 @@
       CAL CLEAR ALL        erase every calibration of this board (CAL EC CLEAR, CAL LUX CLEAR, ... erase one)
     There is no per-unit humidity command on purpose: the SHT40 is factory calibrated, so a humidity error means a
     bad part or board (flux residue, damage), and the fixture script fails the unit instead of hiding it.
-    EVT1 builds report their version as "0.14.0-evt1", and the hub never updates a node built for another
+    EVT1 builds report their version as "0.14.1-evt1", and the hub never updates a node built for another
     board with its own bundled firmware: flash EVT1 boards over USB or from nRF Connect.
   Diagnostics (v0.11): a read-only characteristic reports uptime, why it last restarted, readings sent,
   air-sensor read failures, sensors, calibration, link, update window, radio power, interval, connections
@@ -172,7 +178,7 @@
       I2C sensors  (LIGHT_I2C) SDA -> A4, SCL -> A5
 */
 
-static const char *FW_VERSION = "0.14.0";      // EVT1 builds report "0.14.0-evt1" (see fwText)
+static const char *FW_VERSION = "0.14.1";      // EVT1 builds report "0.14.1-evt1" (see fwText)
 
 // ---------------- board choice (v0.13) ----------------
 #define BOARD_PROTO    1                         // XIAO with a v2.0 capacitive probe and breakout sensors (wiring above)
@@ -545,13 +551,28 @@ static bool airFilter(AirFilter &f, float t, float h) {
 // With D7 high and D6 low the sense node reads Rx / (Rref + Rx); flipped, it reads Rref / (Rref + Rx),
 // where Rx is the soil plus the two 1k resistors. a and b are the mean counts (0..4095 of VDD) in each direction.
 // Returns the soil's resistance in ohms, or a negative number for an open circuit (dry soil, stake out of the pot).
+static float ecOhmsA(float a) { return (a < 4090.0f && a > 0.5f) ? EC_R_REF * a / (4095.0f - a) : -1.0f; }   // with the series 1k's
+static float ecOhmsB(float b) { return (b > 5.0f && b < 4094.5f) ? EC_R_REF * (4095.0f - b) / b : -1.0f; }
 static float ecSoilOhms(float a, float b) {
-  float sum = 0; int n = 0;
-  if (a < 4090.0f && a > 0.5f) { sum += EC_R_REF * a / (4095.0f - a); n++; }
-  if (b > 5.0f && b < 4094.5f) { sum += EC_R_REF * (4095.0f - b) / b; n++; }
+  float ra = ecOhmsA(a), rb = ecOhmsB(b), sum = 0; int n = 0;
+  if (ra > 0) { sum += ra; n++; }
+  if (rb > 0) { sum += rb; n++; }
   if (!n) return -1.0f;
   float r = sum / n - EC_R_SERIES;
   return r < 1.0f ? 1.0f : r;
+}
+// How far the two drive directions disagree, as a fraction of their mean (0 = perfect; -1 = one side unreadable).
+// With a settled sense node and clean pads they agree within about 1%.
+static float ecAsymmetry(float a, float b) {
+  float ra = ecOhmsA(a), rb = ecOhmsB(b);
+  if (ra <= 0 || rb <= 0) return -1.0f;
+  return fabsf(ra - rb) / (0.5f * (ra + rb));
+}
+// What goes in the packet (BTHome 0x56): uS/cm, with the top bit set while the pads still use the default cell
+// constant (no CAL EC yet). The cloud reads a set top bit as "needs calibration". Real values cap at 32767.
+static uint16_t ecWire(uint16_t us, bool calibrated) {
+  uint16_t v = us > 32767 ? 32767 : us;
+  return calibrated ? v : (uint16_t)(v | 0x8000);
 }
 // Bulk soil conductivity at the soil's own temperature, uS/cm: cell constant (1/cm) over the resistance.
 static uint16_t ecMicroSiemens(float ohms, float k) {
@@ -959,7 +980,7 @@ static uint16_t readElectrode() {
 
 // EC pads: drive one way, sample, flip, sample, EC_FLIPS times, so the pads see no net DC (no plating, no drift).
 // Both drive pins end low: no current flows between readings.
-static float readSoilOhms() {
+static float readSoilOhms(float *ma = nullptr, float *mb = nullptr) {
   uint32_t sa = 0, sb = 0;
   adcRead(PIN_EC_SENSE);                             // connect the ADC to the sense pin first
   for (uint8_t i = 0; i < EC_FLIPS; i++) {
@@ -971,6 +992,8 @@ static float readSoilOhms() {
     sb += adcRead(PIN_EC_SENSE);
   }
   digitalWrite(PIN_EC_DRV_B, LOW);
+  if (ma) *ma = (float)sa / EC_FLIPS;
+  if (mb) *mb = (float)sb / EC_FLIPS;
   return ecSoilOhms((float)sa / EC_FLIPS, (float)sb / EC_FLIPS);
 }
 
@@ -1119,14 +1142,15 @@ static void calShow() {
 static void readCommand(unsigned n) {
   if (n < 1) n = 5;
   if (n > 30) n = 30;
-  double sVdd = 0, sCap = 0, sLux = 0, sAir = 0, sRh = 0, sOhm = 0, sSoil = 0;
-  unsigned nVdd = 0, nCap = 0, nLux = 0, nAir = 0, nOhm = 0, nSoil = 0;
+  double sVdd = 0, sCap = 0, sLux = 0, sAir = 0, sRh = 0, sOhm = 0, sSoil = 0, sAsym = 0;
+  unsigned nVdd = 0, nCap = 0, nLux = 0, nAir = 0, nOhm = 0, nSoil = 0, nAsym = 0;
   for (unsigned i = 0; i < n; i++) {
     float v = readVDD();                         sVdd += v; nVdd++;
     sCap += readCapacitive();                    nCap++;
     float lx;     if (v >= LIGHT_MIN_VDD && readLight(lx)) { sLux += lx; nLux++; }
     float t, h;   if (readAir(t, h)) { sAir += t; sRh += h; nAir++; }
-    float o = readSoilOhms();                    if (o > 0) { sOhm += o; nOhm++; }
+    float ea, eb, o = readSoilOhms(&ea, &eb);    if (o > 0) { sOhm += o; nOhm++; }
+    float as = ecAsymmetry(ea, eb);              if (as >= 0) { sAsym += as; nAsym++; }
     float st;     if (readSoilTemp(st)) { sSoil += st; nSoil++; }
     if (i + 1 < n) delay(1000);
   }
@@ -1138,6 +1162,7 @@ static void readCommand(unsigned n) {
   if (nLux)  Serial.printf(" lux_raw=%.1f lux=%.1f", sLux / nLux, sLux / nLux * luxScale);
   if (nOhm)  { float o = (float)(sOhm / nOhm); snprintf(f, sizeof f, "%.0f", o); Serial.printf(" ec_ohms=%s ec_us=%u", f, ecMicroSiemens(o, ecK)); }
   else       Serial.print(" ec_ohms=open ec_us=0");
+  if (nAsym) Serial.printf(" ec_asym=%.1f%%", 100.0 * sAsym / nAsym);
   if (nSoil) Serial.printf(" soil_c_raw=%.2f soil_c=%.2f", sSoil / nSoil, sSoil / nSoil + soilTOff);
   Serial.printf(" nlux=%u nair=%u nsoil=%u OK\n", nLux, nAir, nSoil);
 }
@@ -1815,7 +1840,7 @@ void loop() {
     lastEcOk = true;                                 // an open circuit reads 0 uS/cm: dry soil, or the stake is out
     lastSoilOk = soilOk;
     if (soilOk) lastSoilC = soilC;
-    len = appendSoil(svc, len, true, lastEcUs, soilOk, soilC);
+    len = appendSoil(svc, len, true, ecWire(lastEcUs, ecCalOk), soilOk, soilC);   // top bit: not calibrated yet
   }
 #endif
   advertise(svc, len);

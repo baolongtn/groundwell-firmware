@@ -36,7 +36,7 @@ Flash the hub build (not the node build); for a hub going to a customer, provisi
 2. **Flash over USB.** Double-tap reset, drop the UF2 on the XIAO drive. The first line on the serial port should say `fw=0.14.0-evt1`. (OTA to EVT1 boards waits until the first signed release that carries an EVT1 image; the hub refuses to put breadboard firmware on a `-evt1` node.)
 3. **Run the station:** `python tools/evt1_station.py --operator YOU`. It walks the stages below and appends one row per stage to `evt1_log.csv`. A single stage can be rerun by name (`evt1_station.py ec`).
 4. **Label** the board with its MAC and the date once every stage says PASS and the final line reads `calibration mask` with bits 07 or more set.
-5. **Radio check.** Put the board next to a hub for 5 minutes: the dashboard shows the node, moisture, EC, soil temperature, air, humidity and lux, and the diag line shows `brd=evt1`.
+5. **Radio check.** Put the board next to a hub for 5 minutes: the dashboard shows the node, moisture, EC, soil temperature, air, humidity and lux, and the diag line shows `brd=evt1`. Until `CAL EC` has run, node 0.14.1 and later flag EC as not calibrated (top bit of the value) and the Environment tab shows the feed level as "needs calibration".
 
 ### Stages
 
@@ -59,7 +59,7 @@ Flash the hub build (not the node build); for a hub going to a customer, provisi
 | Soil temperature | Verify; offset only if 0.5 to 2.0 C off | NTC 10k B3380 tolerance plus self-heating |
 | Humidity | Verify only; a miss fails the unit | SHT40 is factory calibrated; a miss means flux, contamination or a damaged part, which a per-unit offset would hide |
 
-Commands on the node (serial, 115200): `SELFTEST`, `READ [n]` (raw and calibrated values), `CAL SHOW`, `CAL AIR`, `CAL WATER`, `CAL EC <uS/cm>`, `CAL LUX <lux>`, `CAL AIRT <C>`, `CAL SOILT <C>`, each of those with `CLEAR`, and `CAL CLEAR ALL`. The calibration mask (CAL SHOW, SELFTEST result, `cm=` in the diag line): bit 1 moisture, 2 EC, 4 light, 8 air offset, 16 soil offset.
+Commands on the node (serial, 115200): `SELFTEST`, `READ [n]` (raw and calibrated values; `ec_asym` is how far the two EC drive directions disagree, about 1% on a good board, and over a few percent means the sense node isn't settling or a pad is fouled), `CAL SHOW`, `CAL AIR`, `CAL WATER`, `CAL EC <uS/cm>`, `CAL LUX <lux>`, `CAL AIRT <C>`, `CAL SOILT <C>`, each of those with `CLEAR`, and `CAL CLEAR ALL`. The calibration mask (CAL SHOW, SELFTEST result, `cm=` in the diag line): bit 1 moisture, 2 EC, 4 light, 8 air offset, 16 soil offset.
 
 ## Behaviours worth knowing
 
