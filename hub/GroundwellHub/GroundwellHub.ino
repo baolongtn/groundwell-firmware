@@ -1,5 +1,8 @@
 /*
-  GROUNDWELL hub v0.15.2
+  GROUNDWELL hub v0.15.3
+  v0.15.3: the setup page lists the Wi-Fi networks the hub found as rows to tap (strongest first, signal bars, a
+    lock when it needs a password); the password box appears for the one picked, with the cursor in it. "Other
+    network..." for one not listed, "Search again" to scan again (the hotspot steps away for a few seconds).
   v0.15.2: the setup hotspot didn't go on the air on 0.15.0 and 0.15.1 (first hub tried, 2026-12-16), while the hub
     believed it was open. Those versions started a background Wi-Fi scan the moment the hotspot started, and again
     every minute. Now the hub scans once before it starts the hotspot and never while it is up, checks that the
@@ -203,9 +206,9 @@ static const size_t FW_PUBKEY_LEN = GW_FW_KEY ? sizeof FW_PUBKEY : 0;
   #define GW_CRASH_TEST 0      // 1 = rollback test build: crashes 20 s after every boot (the GitHub build makes one)
 #endif
 #if GW_CRASH_TEST
-  #define GW_FW_VERSION "0.15.2-crashtest"
+  #define GW_FW_VERSION "0.15.3-crashtest"
 #else
-  #define GW_FW_VERSION "0.15.2"
+  #define GW_FW_VERSION "0.15.3"
 #endif
 static const char *FW_VERSION = GW_FW_VERSION;
 // Optional secrets.h (git-ignored): WIFI_SSID, WIFI_PASS, CLOUD_URL, INGEST_KEY and optionally OTA_PASS.
@@ -1256,6 +1259,8 @@ static String htmlEsc(const String &s);
 static String scanOpts;
 static String scanSsid[20];                         // with their channels: the hotspot moves to the home network's channel
 static uint8_t scanChan[20];
+static int8_t scanRssi[20];                         // for the signal bars on the network list (v0.15.3)
+static bool scanLock[20];                           // needs a password
 static int scanN = 0;
 static uint32_t scanAt = 0;
 static void scanNow() {
@@ -1271,6 +1276,8 @@ static void scanNow() {
       o += opt;
       scanSsid[kept] = id;
       scanChan[kept] = (uint8_t)WiFi.channel(i);
+      scanRssi[kept] = (int8_t)WiFi.RSSI(i);
+      scanLock[kept] = WiFi.encryptionType(i) != WIFI_AUTH_OPEN;
       kept++;
     }
     scanOpts = o;
@@ -1574,7 +1581,7 @@ static const char PAGE_HEAD[] PROGMEM =
   "background:#6f8f5e;color:#fff;border:0;border-radius:3px;font-size:1rem}.note{font-size:.85rem;color:#8a7461}"
   ".msg{padding:.6rem .8rem;background:#f3e3d3;border-radius:3px}.err{background:#f6d6cc}a{color:#6f8f5e}"
   "table{border-collapse:collapse}td{padding:.15rem .8rem .15rem 0}.c{font-weight:400;display:flex;gap:.5rem;align-items:flex-start;margin:.35rem 0}"
-  ".c input{width:auto;margin-top:.2rem}</style></head><body><h1>groundwell hub</h1>";
+  ".c input{width:auto;margin-top:.2rem}.nets{border:1px solid #d9c7b5;border-radius:3px;background:#fff;margin-bottom:.5rem}.net{display:flex;align-items:center;gap:.6rem;margin:0;padding:.7rem;border-top:1px solid #f0e4d8;font-weight:400;cursor:pointer}.net:first-child{border-top:0}.net input{width:auto;margin:0}.nm{flex:1;overflow-wrap:anywhere}.sg{display:inline-flex;gap:2px;align-items:flex-end;height:14px}.sg i{display:block;width:4px;background:#e3d5c7}.sg i:nth-child(1){height:4px}.sg i:nth-child(2){height:7px}.sg i:nth-child(3){height:10px}.sg i:nth-child(4){height:14px}.sg i.on{background:#6f8f5e}.lk{width:1.1rem;font-size:.85rem}#oth{margin-bottom:.4rem}[hidden]{display:none!important}.lnk{background:none;color:#6f8f5e;padding:.3rem 0;text-decoration:underline}</style></head><body><h1>groundwell hub</h1>";
 
 static String htmlEsc(const String &s) {
   String o;
@@ -1601,16 +1608,68 @@ static bool setupAuthOk() {
   return false;
 }
 
+// ---- network list (host-tested: tools/setup_picker_test.mjs) ----
+// The networks the hub found as tappable rows (v0.15.3): strongest first, signal bars, a lock when it needs a password,
+// then "Other network..." for one that isn't listed. Plain C so the test can build the same rows.
+static size_t netListHtml(char *out, size_t cap, const char *const *ssid, const int8_t *rssi, const bool *lock, int n, const char *sel) {
+  size_t o = 0;
+  auto put = [&](const char *t) { while (*t && o + 1 < cap) out[o++] = *t++; };
+  auto putEsc = [&](const char *t) {
+    for (; *t; t++) {
+      const char *r = *t == '&' ? "&amp;" : *t == '<' ? "&lt;" : *t == '>' ? "&gt;" : *t == '"' ? "&quot;" : *t == '\'' ? "&#39;" : nullptr;
+      if (r) put(r); else if (o + 1 < cap) out[o++] = *t;
+    }
+  };
+  bool any = false;
+  for (int i = 0; i < n; i++) {
+    int bars = rssi[i] >= -55 ? 4 : rssi[i] >= -67 ? 3 : rssi[i] >= -75 ? 2 : 1;
+    bool on = sel && sel[0] && !strcmp(sel, ssid[i]);
+    any = any || on;
+    put("<label class=net><input type=radio name=ssid required value=\""); putEsc(ssid[i]);
+    put(lock[i] ? "\" data-lock=1" : "\" data-lock=0"); if (on) put(" checked");
+    put("><span class=nm>"); putEsc(ssid[i]); put("</span><span class=sg>");
+    for (int k = 0; k < 4; k++) put(k < bars ? "<i class=on></i>" : "<i></i>");
+    put("</span>"); put(lock[i] ? "<span class=lk>&#128274;</span>" : "<span class=lk></span>"); put("</label>");
+  }
+  put("<label class=net><input type=radio name=ssid required value=\"\" data-lock=1");
+  if (!any && sel && sel[0]) put(" checked");
+  put("><span class=nm>Other network&hellip;</span></label>");
+  out[o] = 0;
+  return o;
+}
+// The rest of the Wi-Fi part of the form: the name box for "Other", the password for the network picked, and the
+// script that shows the password only when the network needs one and puts the cursor in it.
+static const char NETPICK_HTML[] PROGMEM = R"HTML(<div id=pw><label>Password for <b id=pwn>your network</b></label><input name=pass id=pass type=password maxlength=63 autocomplete=off><label class=c><input type=checkbox id=show> Show password</label></div>
+<script>(function(){var f=document.getElementById('wf'),o=document.getElementById('oth'),p=document.getElementById('pw'),pw=document.getElementById('pass'),sv=f.getAttribute('data-saved');
+function cur(){return f.querySelector('input[name=ssid]:checked')}
+function upd(focus){var r=cur();if(!r){p.hidden=true;o.hidden=true;return}var other=r.value=='',lock=r.getAttribute('data-lock')=='1',kept=!other&&sv&&r.value==sv;
+o.hidden=!other;p.hidden=!lock;pw.required=lock&&!kept;pw.placeholder=kept?'saved (leave blank to keep)':'';
+document.getElementById('pwn').textContent=other?'your network':r.value;if(focus){(other?f.ssid_o:pw).focus()}}
+f.addEventListener('change',function(e){if(e.target.name=='ssid')upd(true)});
+document.getElementById('show').onchange=function(){pw.type=this.checked?'text':'password'};upd(false)})()</script>)HTML";
+// ---- end network list ----
+
 static void handleSetupPage(const String &msg, bool isErr) {
   String b;
   if (!msg.length() && cfg.ssid.length() && WiFi.status() != WL_CONNECTED && wifiJoinFails) {
     b += "<p class='msg err'>The hub couldn't join <b>"; b += htmlEsc(cfg.ssid); b += "</b>: "; b += wifiFailText(wifiFailReason); b += "</p>";
   }
   if (msg.length()) { b += "<p class='msg"; b += isErr ? " err" : ""; b += "'>"; b += msg; b += "</p>"; }
-  b += "<form method=post action=/setup>";
-  b += "<label>Wi-Fi network (2.4 GHz)</label><input name=ssid list=nets required maxlength=32 value=\""; b += htmlEsc(cfg.ssid); b += "\"><datalist id=nets>"; b += scanOpts; b += "</datalist>";
-  if (!scanOpts.length()) b += "<div class=note>No networks were found when the hotspot started: type yours.</div>";
-  b += "<label>Wi-Fi password</label><input name=pass type=password maxlength=63 placeholder=\""; b += cfg.pass.length() ? "saved (leave blank to keep)" : ""; b += "\">";
+  b += "<form method=post action=/setup id=wf data-saved=\""; if (cfg.pass.length()) b += htmlEsc(cfg.ssid); b += "\">";
+  b += "<label>Your Wi-Fi network</label><div class=nets>";
+  {
+    const char *names[20];
+    for (int i = 0; i < scanN; i++) names[i] = scanSsid[i].c_str();
+    static char rows[20 * 420 + 200];                // one row is at most about 400 bytes (32-character name, escaped twice)
+    netListHtml(rows, sizeof rows, names, scanRssi, scanLock, scanN, cfg.ssid.c_str());
+    b += rows;
+  }
+  b += "</div>";
+  bool listed = false;
+  for (int i = 0; i < scanN; i++) if (scanSsid[i] == cfg.ssid) listed = true;
+  b += "<div id=oth><input name=ssid_o maxlength=32 placeholder=\"Network name\" value=\""; if (!listed) b += htmlEsc(cfg.ssid); b += "\"></div>";
+  b += "<div class=note>2.4 GHz networks only. Not in the list? Move the hub closer to the router, then Search again below.</div>";
+  b += FPSTR(NETPICK_HTML);
   String idUp = hubId; idUp.toUpperCase();
   if (ident.ok) {
     b += "<p class=note>This hub is <b>"; b += htmlEsc(idUp); b += "</b>. It connects to the groundwell app by itself once it is on your Wi-Fi.</p>";
@@ -1641,7 +1700,8 @@ static void handleSetupPage(const String &msg, bool isErr) {
 #endif
   b += "<div class=note>The hub reads these like a node, every 60 s, and shows them as one more pot. Leave all unticked for a hub without sensors.</div>";
   b += "</details>";
-  b += "<button>Save and restart</button></form>";
+  b += "<button>Connect</button></form>";
+  b += "<form method=post action=/setup/rescan><button class=lnk>Search again for networks</button></form>";
   sendPage(isErr ? 400 : 200, b);
 }
 
@@ -1666,6 +1726,7 @@ static void handleSetupSave() {
   if (!setupAuthOk()) return;
   String ssid = server.arg("ssid"), pass = server.arg("pass"), url = server.arg("url"), key = server.arg("key"), otapw = server.arg("otapw");
   String hid = server.arg("hubid");
+  if (!ssid.length()) ssid = server.arg("ssid_o");   // "Other network..." on the list (v0.15.3)
   ssid.trim(); url.trim(); key.trim(); hid.trim();
   if (!ssid.length() || ssid.length() > 32) return handleSetupPage("Enter the Wi-Fi network name (up to 32 characters).", true);
   if (pass.length() && (pass.length() < 8 || pass.length() > 63)) return handleSetupPage("Wi-Fi passwords are 8 to 63 characters.", true);
@@ -1717,6 +1778,17 @@ static void handleSetupSave() {
   }
   delay(1500);
   ESP.restart();
+}
+
+// "Search again": the hub closes its hotspot, scans with the radio to itself, and opens it again (about 5 s). The phone
+// rejoins by itself (it knows the network), and the page reloads with the new list.
+static uint32_t rescanAt = 0;
+static void handleSetupRescan() {
+  if (!fromHotspot() && !setupAuthOk()) return;
+  rescanAt = (millis() + 800) | 1;
+  sendPage(200, "<p class=msg>Searching for Wi-Fi networks. This hotspot goes away for a few seconds and your phone joins it again by itself.</p>"
+                "<p class=note>If this page doesn't come back, reopen <a href=/setup>http://192.168.4.1/setup</a>.</p>"
+                "<script>setTimeout(function(){location.href='/setup'},9000)</script>");
 }
 
 static void handleSetupStatus() {
@@ -3205,6 +3277,7 @@ void setup() {
   server.on("/setup", HTTP_GET, handleSetupGet);
   server.on("/setup", HTTP_POST, handleSetupSave);
   server.on("/setup/status", HTTP_GET, handleSetupStatus);
+  server.on("/setup/rescan", HTTP_POST, handleSetupRescan);
   server.on("/setup/finish", HTTP_POST, handleSetupFinish);
   server.on("/diag", HTTP_GET, handleDiagPage);
   server.on("/api/diag", HTTP_GET, handleDiagApi);
@@ -3238,6 +3311,13 @@ void loop() {
   server.handleClient();
   uint32_t now = millis();
   if (apRetryAt && !apOn && (int32_t)(now - apRetryAt) >= 0) openSetup(0, "retry");
+  if (rescanAt && (int32_t)(now - rescanAt) >= 0) {
+    rescanAt = 0;
+    uint32_t keep = apCloseAt;
+    closeSetup();
+    openSetup(0, "searching again for networks");    // scans first, then reopens
+    apCloseAt = keep;
+  }
 
   bool connected = WiFi.status() == WL_CONNECTED;
   if (connected && !wasConnected) {
