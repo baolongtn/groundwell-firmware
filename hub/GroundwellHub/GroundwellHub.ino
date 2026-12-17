@@ -1,5 +1,10 @@
 /*
-  GROUNDWELL hub v0.15.1
+  GROUNDWELL hub v0.15.2
+  v0.15.2: the setup hotspot didn't go on the air on 0.15.0 and 0.15.1 (first hub tried, 2026-12-16), while the hub
+    believed it was open. Those versions started a background Wi-Fi scan the moment the hotspot started, and again
+    every minute. Now the hub scans once before it starts the hotspot and never while it is up, checks that the
+    hotspot started (retries every 5 s, HOTSPOT_FAIL in the log), and IDENT adds a RADIO line with the radio's real
+    state. Serial HOTSPOT restarts the hotspot.
   v0.15.1: open the box, plug in, scan. The sticker's QR joins the phone to the hub's hotspot (no password to type),
     the setup page opens by itself, and the hub tries the home Wi-Fi with its hotspot still up: the page says
     "Connected" or why not, on the spot. "Finish setup" closes the hotspot and opens the app with the sticker's code
@@ -126,6 +131,7 @@
 */
 
 #include <WiFi.h>
+#include <esp_wifi.h>
 #include <WebServer.h>
 #include <ESPmDNS.h>
 #include <Preferences.h>
@@ -197,9 +203,9 @@ static const size_t FW_PUBKEY_LEN = GW_FW_KEY ? sizeof FW_PUBKEY : 0;
   #define GW_CRASH_TEST 0      // 1 = rollback test build: crashes 20 s after every boot (the GitHub build makes one)
 #endif
 #if GW_CRASH_TEST
-  #define GW_FW_VERSION "0.15.1-crashtest"
+  #define GW_FW_VERSION "0.15.2-crashtest"
 #else
-  #define GW_FW_VERSION "0.15.1"
+  #define GW_FW_VERSION "0.15.2"
 #endif
 static const char *FW_VERSION = GW_FW_VERSION;
 // Optional secrets.h (git-ignored): WIFI_SSID, WIFI_PASS, CLOUD_URL, INGEST_KEY and optionally OTA_PASS.
@@ -1243,25 +1249,17 @@ static void onWifiDisconnect(arduino_event_id_t, arduino_event_info_t info) {
   if (wifiReasonIsAuth(r)) wifiAuthFails = wifiAuthFails + 1;
 }
 
-// Wi-Fi networks for the setup page. Scanned in the background (when the hotspot opens, and again each minute
-// while nobody is on it), never while the page loads: a scan takes about 4 s and stops the hotspot's traffic, so a
-// phone waiting for the page used to give up or drop off (v0.15.0).
+// Wi-Fi networks for the setup page (v0.15.2). Scanned once, just before the hotspot starts, with the radio to
+// itself (about 2 s), and never while the hotspot is up. 0.15.0 and 0.15.1 scanned in the background from the moment
+// the hotspot started, and on the first hub that tried it (2026-12-16) the hotspot never went on the air.
 static String htmlEsc(const String &s);
 static String scanOpts;
-static String scanSsid[20];                         // with their channels: the hotspot moves to the home network's channel (v0.15.1)
+static String scanSsid[20];                         // with their channels: the hotspot moves to the home network's channel
 static uint8_t scanChan[20];
 static int scanN = 0;
 static uint32_t scanAt = 0;
-static bool scanBusy = false;
-static void scanStart() {
-  if (scanBusy) return;
-  if (WiFi.scanNetworks(true, false, false, 300) != WIFI_SCAN_FAILED) scanBusy = true;
-}
-static void scanPoll() {
-  if (!scanBusy) return;
-  int n = WiFi.scanComplete();
-  if (n == WIFI_SCAN_RUNNING) return;
-  scanBusy = false;
+static void scanNow() {
+  int n = WiFi.scanNetworks(false, false, false, 150);
   if (n >= 0) {
     String o;
     int kept = 0;
@@ -1289,17 +1287,25 @@ static void scanPoll() {
 // sticker's code, once the phone is back on its own Wi-Fi.
 enum : uint8_t { SETUP_IDLE, SETUP_TESTING, SETUP_OK, SETUP_FAIL };
 static uint8_t setupSt = SETUP_IDLE;
-static uint32_t setupStAt = 0, setupBeginAt = 0, setupFinishAt = 0;
+static uint32_t setupStAt = 0, setupBeginAt = 0, setupFinishAt = 0, apRetryAt = 0;
+static uint16_t apStarts = 0, apFails = 0;
 static bool setupNeedRestart = false;
 static uint8_t apChan = 1;
 static const uint32_t SETUP_TEST_MS = 30000;
 
 static void openSetup(uint32_t forMs, const char *why) {
   if (!apOn) {
-    WiFi.softAP(apName().c_str(), apPass().c_str(), apChan);
+    scanNow();                                     // the network list first, while the radio is free (v0.15.2)
+    if (!WiFi.softAP(apName().c_str(), apPass().c_str(), apChan)) {
+      apFails++;
+      apRetryAt = (millis() + 5000) | 1;
+      evr(M_WIFI, S_WARN_HI, "HOTSPOT_FAIL", "The setup hotspot didn't start (%s): trying again in 5 s", why);
+      return;
+    }
+    apRetryAt = 0;
+    apStarts++;
     dns.start(53, "*", WiFi.softAPIP());          // every name points at the hub, so phones show the setup page
     apOn = true;
-    scanStart();
     evr(M_WIFI, S_WARN_LO, "HOTSPOT_OPEN", "Setup hotspot open (%s): join \"%s\", then open http://%s/setup", why, apName().c_str(), WiFi.softAPIP().toString().c_str());
     Serial.printf("  hotspot password: \"%s\"%s\n", apPass().c_str(), ident.ok ? " (on the hub's sticker)" : "");
   }
@@ -1596,7 +1602,6 @@ static bool setupAuthOk() {
 }
 
 static void handleSetupPage(const String &msg, bool isErr) {
-  if (!scanAt) scanStart();                          // first visit with no list yet: the next load has one
   String b;
   if (!msg.length() && cfg.ssid.length() && WiFi.status() != WL_CONNECTED && wifiJoinFails) {
     b += "<p class='msg err'>The hub couldn't join <b>"; b += htmlEsc(cfg.ssid); b += "</b>: "; b += wifiFailText(wifiFailReason); b += "</p>";
@@ -1604,7 +1609,7 @@ static void handleSetupPage(const String &msg, bool isErr) {
   if (msg.length()) { b += "<p class='msg"; b += isErr ? " err" : ""; b += "'>"; b += msg; b += "</p>"; }
   b += "<form method=post action=/setup>";
   b += "<label>Wi-Fi network (2.4 GHz)</label><input name=ssid list=nets required maxlength=32 value=\""; b += htmlEsc(cfg.ssid); b += "\"><datalist id=nets>"; b += scanOpts; b += "</datalist>";
-  if (!scanOpts.length()) b += "<div class=note>Looking for networks: type yours, or reload in a few seconds to pick it from a list.</div>";
+  if (!scanOpts.length()) b += "<div class=note>No networks were found when the hotspot started: type yours.</div>";
   b += "<label>Wi-Fi password</label><input name=pass type=password maxlength=63 placeholder=\""; b += cfg.pass.length() ? "saved (leave blank to keep)" : ""; b += "\">";
   String idUp = hubId; idUp.toUpperCase();
   if (ident.ok) {
@@ -2969,6 +2974,21 @@ static bool identCommand(const char *line) {
     mineToText(mt, sizeof mt);
     Serial.printf("IDENT hub=%s provisioned=%d secret_sha=%s ap=%s appw=%s claim=%d fw=%s mine=%s OK\n", hubId.c_str(), ident.ok ? 1 : 0, fp,
                   apName().c_str(), apPass().c_str(), ident.claim.length() == 10 ? 1 : 0, FW_VERSION, mineOnlyMode ? (mt[0] ? mt : "-") : "all");
+    wifi_mode_t wm = WIFI_MODE_NULL;
+    esp_wifi_get_mode(&wm);
+    wifi_config_t ac;
+    memset(&ac, 0, sizeof ac);
+    bool apCfg = esp_wifi_get_config(WIFI_IF_AP, &ac) == ESP_OK;
+    Serial.printf("RADIO mode=%s hotspot=%s radio_ssid=%s channel=%u clients=%d starts=%u fails=%u networks=%d wifi=%s\n",
+                  wm == WIFI_MODE_APSTA ? "ap+sta" : wm == WIFI_MODE_AP ? "ap" : wm == WIFI_MODE_STA ? "sta" : "off", apOn ? "on" : "off",
+                  apCfg ? (const char *)ac.ap.ssid : "?", apCfg ? ac.ap.channel : 0, apOn ? WiFi.softAPgetStationNum() : 0, apStarts, apFails, scanN,
+                  WiFi.isConnected() ? WiFi.SSID().c_str() : "down");
+    return true;
+  }
+  if (!strcasecmp(line, "HOTSPOT")) {               // close and reopen the setup hotspot (scans first), for testing
+    closeSetup();
+    openSetup(SETUP_OPEN_MS, "HOTSPOT command");
+    Serial.printf("HOTSPOT %s ap=%s OK\n", apOn ? "on" : "failed", apName().c_str());
     return true;
   }
   if (strncasecmp(line, "PROVISION ", 10)) return false;
@@ -3217,8 +3237,7 @@ void setup() {
 void loop() {
   server.handleClient();
   uint32_t now = millis();
-  scanPoll();
-  if (apOn && !scanBusy && !WiFi.softAPgetStationNum() && (!scanAt || now - scanAt > 60000)) scanStart();
+  if (apRetryAt && !apOn && (int32_t)(now - apRetryAt) >= 0) openSetup(0, "retry");
 
   bool connected = WiFi.status() == WL_CONNECTED;
   if (connected && !wasConnected) {
