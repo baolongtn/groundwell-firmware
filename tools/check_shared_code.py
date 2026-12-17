@@ -17,6 +17,7 @@ BLOCKS = [
     ("photoresistor",    "__attribute__((unused)) static float ldrLux(uint16_t adc) {", "#if LIGHT_SENSOR == LIGHT_I2C\n// VEML7700"),
     ("calibration",      "static uint16_t calCheck(const CalData &c)",     "static const char *lightName()"),
     ("BTHome packet",    "static uint8_t buildBTHome(",                    "// ---- end BTHome packet"),
+    ("soil math",        "// ---- soil math (host-tested",                "// ---- end soil math ----"),
 ]
 
 def main():

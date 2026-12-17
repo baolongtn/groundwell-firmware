@@ -40,6 +40,11 @@ main{display:grid;grid-template-columns:repeat(auto-fill,minmax(270px,1fr));gap:
 .empty-msg{grid-column:1/-1;color:var(--mute);text-align:center;padding:30px 0}
 .card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:16px}
 .card.stale{opacity:.6}
+.all{max-width:1100px;margin:0 auto;padding:0 16px 32px}.all h2{font-size:16px;margin:0 0 2px}.all .sub{font-size:12px;color:var(--mute);margin-bottom:10px}
+.nrow{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:10px 14px;margin-bottom:8px}.nrow.stale{opacity:.6}
+.nrow .h{display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap;font-weight:600}.nrow .h small{font-weight:400;color:var(--mute)}
+.vals{display:flex;flex-wrap:wrap;gap:6px 16px;margin-top:6px;font-size:13px;font-variant-numeric:tabular-nums}.vals b{font-weight:600}.vals span{white-space:nowrap}
+.tag{font-size:11px;padding:1px 7px;border-radius:99px;border:1px solid var(--line);color:var(--mute);margin-left:6px;font-weight:400}
 .top{display:flex;justify-content:space-between;align-items:center;gap:8px}
 .nm{display:flex;align-items:center;gap:8px;min-width:0}
 .name{font-weight:600;font-size:16px;cursor:pointer;border-bottom:1px dashed transparent;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
@@ -77,6 +82,7 @@ body.user .adm{display:none!important}
   <div id="chartwrap"><svg id="chart"></svg><div id="tip"></div></div>
 </div></section>
 <main id="grid"><div class="empty-msg">Waiting for the first node broadcast...</div></main>
+<section class="all"><h2>All sensors</h2><div class="sub">Everything this hub hears, newest first. Sensors linked to another hub, or to none, show here too; only this hub's own go to the app.</div><div id="allList"><div class="empty-msg">Nothing heard yet.</div></div></section>
 <script>
 const grid=document.getElementById('grid'),st=document.getElementById('status'),cl=document.getElementById('cloud'),svgC=document.getElementById('chart'),tip=document.getElementById('tip');
 let cfg=[],byId={},chart=null,cards={},range='live',unit='pct',hidden={},geo=null,live=null,mode='user',pin='';
@@ -126,6 +132,23 @@ function makeCard(s){
   });
   return c;
 }
+function allList(ns){
+  const L=document.getElementById('allList');
+  if(!ns.length){L.innerHTML='<div class="empty-msg">Nothing heard yet.</div>';return}
+  const F=c=>(c*9/5+32).toFixed(1)+' °F';
+  L.innerHTML=ns.slice().sort((a,b)=>(b.local-a.local)||(a.ageS-b.ageS)).map(n=>{
+    const v=[];
+    if(n.temp!=null)v.push('<span>Air <b>'+F(n.temp)+'</b> · <b>'+n.rh+'%</b> RH</span>');
+    if(n.lux!=null)v.push('<span>Light <b>'+Number(n.lux).toLocaleString()+'</b> lux</span>');
+    if(n.uv!=null)v.push('<span>UV <b>'+n.uv+'</b></span>');
+    if(n.soilC!=null)v.push('<span>Soil <b>'+F(n.soilC)+'</b></span>');
+    if(n.ec!=null)v.push('<span>EC <b>'+(n.ec&32767)+'</b> µS/cm'+(n.ec>=32768?' (not calibrated)':'')+'</span>');
+    if(n.volt!=null&&!n.local)v.push('<span>Battery <b>'+n.volt+' V</b></span>');
+    if(!n.local)v.push('<span>Signal '+n.rssi+' dBm</span>');
+    const who=n.local?'This hub':(n.probes||'Sensor '+n.mac.slice(-5));
+    const tag=n.local?'':n.cloud?'<span class="tag">in the app</span>':!n.mine?'<span class="tag">not linked here</span>':'<span class="tag">not sent</span>';
+    return '<div class="nrow'+(n.ageS>150?' stale':'')+'"><div class="h"><span>'+esc(who)+tag+'</span><small>'+(n.local?'':n.mac.slice(-5)+' · ')+ago(n.ageS)+(n.fw?' · '+esc(n.fw):'')+'</small></div><div class="vals">'+(v.join('')||'<span>No readings yet</span>')+'</div></div>'}).join('');
+}
 function legend(){
   const L=document.getElementById('legend');
   L.innerHTML=cfg.map(s=>'<span data-i="'+s.id+'" class="'+(hidden[s.id]?'off':'')+'"><i class="sw" style="background:'+SC(s.id)+'"></i>'+esc(s.name)+'</span>').join('');
@@ -148,12 +171,13 @@ function update(d){
     const ch=q('.chip');ch.textContent=stale?'No signal':word(s.pct,s.thr);ch.style.background=stale?'var(--mute)':col;
     q('.raw').textContent=s.fcal?'probe '+(s.raw/100).toFixed(1)+'%':'raw '+s.raw;q('.kind').textContent=s.fcal?'Capacitive probe, factory calibrated':s.kind+' probe';
     q('.unit-l').textContent=s.fcal?'probe %':'raw';
-    q('.air').textContent=(s.air?'Air '+(s.temp*9/5+32).toFixed(1)+' °F ('+s.temp+' °C) · '+s.rh+'% RH':'Air: no reading')+(s.luxOk?' · Light '+Number(s.lux).toLocaleString()+' lux':'')+(s.uv!=null?' · UV '+s.uv:'');
+    q('.air').textContent=(s.air?'Air '+(s.temp*9/5+32).toFixed(1)+' °F ('+s.temp+' °C) · '+s.rh+'% RH':'Air: no reading')+(s.luxOk?' · Light '+Number(s.lux).toLocaleString()+' lux':'')+(s.uv!=null?' · UV '+s.uv:'')+(s.soilC!=null?' · Soil '+(s.soilC*9/5+32).toFixed(1)+' °F':'')+(s.ec!=null?' · EC '+(s.ec&32767)+' µS/cm'+(s.ec>=32768?' (not calibrated)':''):'');
     q('.link').textContent=s.wired?'Wired to this hub · '+ago(s.ageS):'Node '+s.node.slice(-5)+' · '+s.volt+' V · '+s.brssi+' dBm · '+s.loss+'% lost · '+ago(s.ageS)+(s.nst?' · '+s.nst:(s.nfw?' · firmware '+s.nfw:''));
     const open=q('details').open;
     const sc=s.fcal?100:1;
     [['.i-dry',s.dry/sc],['.i-wet',s.wet/sc],['.i-thr',s.thr]].forEach(([k,v])=>{const e=q(k);if(!open||e.value==='')e.value=v});
   });
+  allList(d.nodes||[]);
   st.innerHTML='<span class="dot"></span>Hub '+d.ip+' · Wi-Fi '+d.rssi+' dBm · up '+fmtUp(d.uptime)+' · firmware '+d.fw+(d.trial?' (on trial)':'')+'<span class="adm"> · <a href="/diag">Diagnostics</a> · <a href="/update">Update</a> · <a href="/setup">Settings</a></span>';
   const c=d.cloud;
   if(!c.enabled)cl.innerHTML='<span class="dot warn"></span>Cloud upload off';

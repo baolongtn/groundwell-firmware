@@ -25,6 +25,8 @@ To change Wi-Fi later (new router, moved house): hold the hub's button (BOOT on 
 
 ## Updating a hub that's in use
 
+**Which file goes where.** `GroundwellHub.ino.merged.bin` only ever at `0x0` (it is the bootloader, partition table and app together, and erases the settings). `GroundwellHub.ino.bin` only at `0x10000` (the app alone, settings kept). One row in the web flasher, never both. A merged.bin written at `0x10000` boot-loops the hub, and because it runs past the end of the 4 MB flash it can wrap round and wipe the bootloader too (2026-12-16): after that only a merged.bin at `0x0` brings the hub back. The web flasher's "Failed to leave compressed flash mode" at 100% is harmless: press reset.
+
 Don't flash `merged.bin` onto a hub that's set up: it starts at address 0 and covers the settings area (0x9000 to 0xE000), so it erases the Wi-Fi network, the node link key, sensor names and calibration, and a provisioned hub's identity. Instead:
 - **From the cloud dashboard** (Admin > Hub and updates > Install), once the hub uploads. Signed releases only.
 - **On the hub's `/update` page** with `GroundwellHub.ino.bin`. It needs an update password (setup page, More settings).
@@ -43,12 +45,14 @@ Don't flash `merged.bin` onto a hub that's set up: it starts at address 0 and co
 
 Every hub checks the cloud's certificate against Mozilla's root list (esp32 core 3.3.12 or later; `tlsCheck` in /diag says so). An older core still builds, without the check, and warns at compile time.
 
-On a groundwell hub board, tick only "Read the board's air sensor" under More settings to have the hub report the room's temperature and humidity. The breadboard options drive pins that the board wires to its soil circuit.
+A groundwell hub board reads its own sensors like a node (hub 0.15.4): moisture, soil EC and temperature, air and light. A hub that was never set up finds the board by itself and turns them on; on a hub that was, tick "This hub's own sensors" under More settings. Leave the breadboard options off on the board: they drive pins that the board wires to its soil circuit. Its air sensor reads warm, because the ESP32 next to it is always on: put a thermometer beside the hub for 30 minutes and enter how many °F warmer the hub reads under More settings (or `CAL AIRT <thermometer °C>` over USB). Humidity is corrected with it. Its moisture reads raw until calibrated: `CAL AIR` with the stake in air, then `CAL WATER` with it in water up to the soil line, over USB (or `tools/factory_cal.py`). Its readings go to the app as the hub's own pot.
+
+The hub's own page (`http://<hub address>/`, or `plants.local`) shows every reading: soil EC and temperature on each card, and an "All sensors" list of everything the hub hears, marked "in the app" or "not linked here".
 
 Any hub still shows every node it hears on its own pages. A neighbour's node may not take the last two of the hub's eight places, so a hub can always hear a new node of its own.
 
 ## Not done yet
 
 - **Checked on real phones.** The flow is tested against a simulated hub (`tools/setup_page_test.mjs`), the cloud's two-household test and a headless browser, but not yet on an iPhone and an Android phone. Things to watch: does the camera join the hotspot from the QR, does the sign-in page open by itself, does the phone rejoin after the channel move, does Finish land in the app.
-- **The app doesn't show the hub board's own air reading yet.** The hub uploads it (as its own node, with no probe), and it shows on the hub's pages; the app shows air per pot.
+- **Hub board light and EC are uncalibrated.** Light reads through the case's light pipe with no scale yet; EC uses the default cell constant.
 - **A hub on a mesh with one network name on several channels** may move its hotspot to the channel of a node it then doesn't join; it still connects, after the 30-second test.
