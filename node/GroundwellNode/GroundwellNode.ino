@@ -980,7 +980,8 @@ static uint16_t readElectrode() {
 
 // EC pads: drive one way, sample, flip, sample, EC_FLIPS times, so the pads see no net DC (no plating, no drift).
 // Both drive pins end low: no current flows between readings.
-static float readSoilOhms(float *ma = nullptr, float *mb = nullptr) {
+// (No default arguments here: the Arduino builder's generated prototypes would repeat them and fail to compile.)
+static float readSoilOhmsAB(float &ma, float &mb) {
   uint32_t sa = 0, sb = 0;
   adcRead(PIN_EC_SENSE);                             // connect the ADC to the sense pin first
   for (uint8_t i = 0; i < EC_FLIPS; i++) {
@@ -992,10 +993,11 @@ static float readSoilOhms(float *ma = nullptr, float *mb = nullptr) {
     sb += adcRead(PIN_EC_SENSE);
   }
   digitalWrite(PIN_EC_DRV_B, LOW);
-  if (ma) *ma = (float)sa / EC_FLIPS;
-  if (mb) *mb = (float)sb / EC_FLIPS;
-  return ecSoilOhms((float)sa / EC_FLIPS, (float)sb / EC_FLIPS);
+  ma = (float)sa / EC_FLIPS;
+  mb = (float)sb / EC_FLIPS;
+  return ecSoilOhms(ma, mb);
 }
+static float readSoilOhms() { float a, b; return readSoilOhmsAB(a, b); }
 
 static bool readSoilTemp(float &tC) {
   digitalWrite(PIN_NTC_POWER, HIGH);
@@ -1149,7 +1151,7 @@ static void readCommand(unsigned n) {
     sCap += readCapacitive();                    nCap++;
     float lx;     if (v >= LIGHT_MIN_VDD && readLight(lx)) { sLux += lx; nLux++; }
     float t, h;   if (readAir(t, h)) { sAir += t; sRh += h; nAir++; }
-    float ea, eb, o = readSoilOhms(&ea, &eb);    if (o > 0) { sOhm += o; nOhm++; }
+    float ea, eb, o = readSoilOhmsAB(ea, eb);    if (o > 0) { sOhm += o; nOhm++; }
     float as = ecAsymmetry(ea, eb);              if (as >= 0) { sAsym += as; nAsym++; }
     float st;     if (readSoilTemp(st)) { sSoil += st; nSoil++; }
     if (i + 1 < n) delay(1000);
