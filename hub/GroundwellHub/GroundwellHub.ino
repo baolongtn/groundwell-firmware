@@ -3231,7 +3231,7 @@ static void localReading() {
                         : buildAirPacket(svc, ++pid, airOk, tempC, rh, luxOk, lux);
   // EC 0 = open: dry soil or out of the pot. The top bit says "not calibrated" (the hub board has no CAL EC yet), as
   // node 0.14.1 does until CAL EC, so the cloud shows the feed level as needing setup instead of reading a guess.
-  if (board) len = appendSoil(svc, len, true, (uint16_t)((ecUs > 32767 ? 32767 : ecUs) | 0x8000), soilOk, soilC);
+  if (board) len = appendSoil(svc, len, true, ecWire(ecUs, false), soilOk, soilC);
   BTHomePacket p;
   if (parseBTHome(svc + 2, len - 2, p)) handlePacket(localMac, 0, 0, false, p, true);
   uint32_t now = millis();
