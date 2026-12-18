@@ -1,5 +1,11 @@
 /*
-  GROUNDWELL hub v0.15.4
+  GROUNDWELL hub v0.15.5
+  v0.15.5: hand-over. Moving a pot to another hub on the admin site also moves its node's link, by radio, with no
+    button press. The cloud makes a one-time key and sends it to both hubs ("hand" in the upload reply). The old hub,
+    still linked, proves its own key at the node's next broadcast and writes the one-time key into it (a linked node
+    takes a new key once proven), then stops sending it. The new hub proves the one-time key and writes its own.
+    Neither hub's own key leaves it; the one-time key is useless once replaced. Each hub reports the result in its
+    next upload ("hand"). The old hub must be in Bluetooth range of the node when it happens.
   v0.15.4: the groundwell hub board reads its own sensors, like a node: moisture electrode (2 MHz from the LEDC on D3),
     soil EC and temperature, SHT40 air, VEML6030 light (a small driver, no library). A hub that was never set up
     finds the board by itself (SHT40 and VEML6030 on the I2C bus) and turns them on; "This hub's own sensors" on the
@@ -214,9 +220,9 @@ static const size_t FW_PUBKEY_LEN = GW_FW_KEY ? sizeof FW_PUBKEY : 0;
   #define GW_CRASH_TEST 0      // 1 = rollback test build: crashes 20 s after every boot (the GitHub build makes one)
 #endif
 #if GW_CRASH_TEST
-  #define GW_FW_VERSION "0.15.4-crashtest"
+  #define GW_FW_VERSION "0.15.5-crashtest"
 #else
-  #define GW_FW_VERSION "0.15.4"
+  #define GW_FW_VERSION "0.15.5"
 #endif
 static const char *FW_VERSION = GW_FW_VERSION;
 // Optional secrets.h (git-ignored): WIFI_SSID, WIFI_PASS, CLOUD_URL, INGEST_KEY and optionally OTA_PASS.
@@ -809,6 +815,7 @@ static void uploadBatch() {
   body.reserve(200 + nSens * 220 + n * 44 + nc * 48 + nl * 40 + ns * 44);
   body += "{\"hub\":\""; body += hubId; body += '"';
   fwReport(body);                                   // v0.14.0: versions and update state for the cloud dashboard
+  handReport(body);                                 // v0.15.5: hand-over results
   body += ",\"sensors\":[";
   bool first = true;
   for (int i = 0; i < MAX_SENSORS; i++) {
@@ -941,6 +948,7 @@ static void uploadBatch() {
   if (code == -100) Serial.println("  skipped: too little free memory for a secure connection");
   else if (code < 0) Serial.printf("  %s%s\n", HTTPClient::errorToString(code).c_str(), tlsErr[0] ? (String(" / TLS: ") + tlsErr).c_str() : "");
   if (reply.length()) applyCloudCfg(reply);
+  if (code == 200) { handReported(); applyCloudHand(reply); }
   if (code == 200) cloudFwParse(reply);            // the release asked for on the dashboard, if any (v0.14.0)
 }
 
@@ -1184,6 +1192,89 @@ static void mineSet(const char *mac, bool on) {
   cfgPrefs.putString("mine", save);
   if (on) evr(M_NODE, S_ACT_LO, "NODE_MINE", "Node %s is linked to this hub: its readings go to the cloud", mac);
   else    evr(M_NODE, S_ACT_LO, "NODE_NOT_MINE", "Node %s belongs to another hub: shown here, not sent to the cloud", mac);
+}
+
+// ---------------- hand-over between hubs (v0.15.5) ----------------
+// What the cloud asked for (in RAM: the cloud sends it again with every reply until this hub reports a result).
+// op 'g': give (this hub holds the node: write the one-time key into it); 't': take (prove the one-time key, then
+// write this hub's own key). Results wait here for the next upload: 'g' given, 't' taken, 'f' failed for good.
+struct Hand { bool used; char op; char mac[18]; uint8_t key[16]; uint32_t id; };
+static Hand hands[4];
+struct HandDone { uint32_t id; char res; };
+static HandDone handDone[8];
+static int handDoneN = 0, handDoneSent = 0;
+static Hand *handFor(const char *mac, char op) {
+  for (Hand &h : hands) if (h.used && h.op == op && !strcmp(h.mac, mac)) return &h;
+  return nullptr;
+}
+static void handFinish(Hand *h, char res) {        // under no lock: the node job and the upload both call this
+  xSemaphoreTake(lock, portMAX_DELAY);
+  if (handDoneN < 8) handDone[handDoneN++] = {h->id, res};
+  h->used = false;
+  xSemaphoreGive(lock);
+  evr(M_NODE, res == 'f' ? S_WARN_HI : S_ACT_HI, res == 'g' ? "HAND_GIVEN" : res == 't' ? "HAND_TAKEN" : "HAND_FAILED",
+      res == 'g' ? "Node %s handed to another hub" : res == 't' ? "Node %s taken over from another hub: linked here" : "Node %s hand-over failed", h->mac);
+}
+static bool hexKey(const String &t, uint8_t *k) {
+  if (t.length() != 32) return false;
+  for (int i = 0; i < 16; i++) {
+    char b[3] = {t[2 * i], t[2 * i + 1], 0}, *e;
+    long v = strtol(b, &e, 16);
+    if (*e) return false;
+    k[i] = (uint8_t)v;
+  }
+  return true;
+}
+// "hand":"g|MAC|KEYHEX|ID;t|MAC|KEYHEX|ID" in the upload reply.
+static void applyCloudHand(const String &resp) {
+  int a = resp.indexOf("\"hand\":\"");
+  if (a < 0) return;
+  a += 8;
+  int b = resp.indexOf('"', a);
+  if (b < 0) return;
+  String all = resp.substring(a, b);
+  int start = 0;
+  while (start < (int)all.length()) {
+    int end = all.indexOf(';', start);
+    if (end < 0) end = all.length();
+    String it = all.substring(start, end);
+    start = end + 1;
+    int p1 = it.indexOf('|'), p2 = it.indexOf('|', p1 + 1), p3 = it.indexOf('|', p2 + 1);
+    if (p1 != 1 || p2 < 0 || p3 < 0 || (it[0] != 'g' && it[0] != 't')) continue;
+    String mac = it.substring(2, p2), key = it.substring(p2 + 1, p3);
+    uint32_t id = strtoul(it.substring(p3 + 1).c_str(), nullptr, 10);
+    mac.toUpperCase();
+    Hand h = {true, it[0], "", {0}, id};
+    if (mac.length() != 17 || !id || !hexKey(key, h.key)) continue;
+    strlcpy(h.mac, mac.c_str(), sizeof h.mac);
+    xSemaphoreTake(lock, portMAX_DELAY);
+    bool known = false;
+    for (int k = 0; k < handDoneN; k++) if (handDone[k].id == id) known = true;   // done, waiting to be reported
+    for (Hand &x : hands) if (x.used && x.id == id) known = true;
+    if (!known) for (Hand &x : hands) if (!x.used) {
+      x = h;
+      int ni = findNode(h.mac, false);
+      if (ni >= 0) nodes[ni].nextCheckAt = 0;                                     // at its next broadcast
+      evr(M_NODE, S_CMD, "HAND_ASKED", "Cloud: %s node %s %s another hub", h.op == 'g' ? "give" : "take", h.mac, h.op == 'g' ? "to" : "from");
+      break;
+    }
+    xSemaphoreGive(lock);
+  }
+}
+static void handReport(String &body) {             // under the lock (the upload snapshot)
+  handDoneSent = handDoneN;
+  if (!handDoneN) return;
+  body += ",\"hand\":[";
+  for (int k = 0; k < handDoneN; k++) { if (k) body += ','; body += '['; body += handDone[k].id; body += ",\""; body += handDone[k].res; body += "\"]"; }
+  body += ']';
+}
+static void handReported() {                       // the upload with them was accepted
+  xSemaphoreTake(lock, portMAX_DELAY);
+  int k = handDoneSent < handDoneN ? handDoneSent : handDoneN;
+  memmove(handDone, handDone + k, sizeof(HandDone) * (handDoneN - k));
+  handDoneN -= k;
+  handDoneSent = 0;
+  xSemaphoreGive(lock);
 }
 
 // The last 4 hex digits of the Wi-Fi address ("4B64"): the hotspot name and a new hub's default cloud name.
@@ -2417,14 +2508,16 @@ static uint32_t nodeFailed(int i, const char *why) {
 }
 
 static char authWhy[48] = "";                     // why the last proof failed (v0.12.2), for the status and log
-static bool nodeAuth(BLERemoteService *gw) {       // prove the link key: HMAC over the node's fresh nonce
+static bool nodeAuthWith(BLERemoteService *gw, const uint8_t *key);
+static bool nodeAuth(BLERemoteService *gw) { return nodeAuthWith(gw, nodeKey); }
+static bool nodeAuthWith(BLERemoteService *gw, const uint8_t *key) {   // prove a key: HMAC over the node's fresh nonce
   BLERemoteCharacteristic *cn = gw->getCharacteristic(BLEUUID(GW_NONCE)), *ca = gw->getCharacteristic(BLEUUID(GW_AUTH));
   if (!cn || !ca) { strlcpy(authWhy, "failed: no link service", sizeof authWhy); return false; }
   String n = cn->readValue();
   const uint8_t *raw = cn->readRawData();
   if (n.length() != 16 || !raw) { strlcpy(authWhy, "failed: couldn't read its nonce", sizeof authWhy); return false; }
   uint8_t tag[32];
-  gw_hmac_sha256(nodeKey, sizeof nodeKey, raw, 16, tag);
+  gw_hmac_sha256(key, 16, raw, 16, tag);
   uint32_t t0 = millis();
   bool ok = ca->writeValue(tag, 16, true);
   uint32_t dt = millis() - t0;
@@ -2553,7 +2646,8 @@ static uint32_t nodeCheck(int i, const char *mac, uint8_t type, float volt, bool
     // that refused proof failed every time. Not written again within 15 min of a link, so the next check proves
     // the key and moves on to the update.
     bool wrote = false;
-    if (window && !(nodes[i].linkedAt && millis() - nodes[i].linkedAt < 15UL * 60 * 1000)) {
+    Hand *give = handFor(mac, 'g'), *take = handFor(mac, 't');
+    if (window && !give && !(nodes[i].linkedAt && millis() - nodes[i].linkedAt < 15UL * 60 * 1000)) {
       // A node that already holds a key (every node after a restart, an update's too) gets ours again: part of the
       // check. Only a node with no key is a link of its own, shown as the last link (v0.13.7: the renewal after an
       // update replaced the update on /diag).
@@ -2583,7 +2677,51 @@ static uint32_t nodeCheck(int i, const char *mac, uint8_t type, float volt, bool
     if (linked || wrote) {
       opStep("Prove the link key");
       proven = nodeAuth(gw);
-      if (proven) { opDone("its proof checks out: it holds this hub's key"); mineSet(mac, true); }
+      if (proven) { opDone("its proof checks out: it holds this hub's key"); if (!give) mineSet(mac, true); }
+    }
+    if (proven && give) {                          // v0.15.5: hand it to the other hub (the one-time key from the cloud)
+      opBecome("Hand it to another hub");
+      opStep("Write the hand-over key");
+      BLERemoteCharacteristic *ck = gw->getCharacteristic(BLEUUID(GW_KEY));
+      bool ok = ck && ck->writeValue(give->key, 16, true);
+      nodeDisconnect();
+      if (!ok) { opFail(S_WARN_HI, "refused or the connection dropped"); opEnd(false, S_WARN_HI, "hand-over failed; trying again in 2 min"); nodeStatus(i, "hand-over: key write failed, trying again"); return 120000; }
+      opDone("written: the other hub links it at its next broadcast");
+      mineSet(mac, false);
+      handFinish(give, 'g');
+      nodeStatus(i, "handed to another hub");
+      opEnd(true, S_ACT_HI, "handed to another hub; this hub no longer sends it");
+      return CHECK_EVERY_MS;
+    }
+    if (!proven && linked && take) {               // v0.15.5: the other hub gave it a one-time key: prove it, then ours
+      opBecome("Take it over from another hub");
+      opStep("Prove the hand-over key");
+      bool tk = nodeAuthWith(gw, take->key);
+      if (tk) {
+        opDone("accepted");
+        opStep("Write this hub's link key");
+        BLERemoteCharacteristic *ck = gw->getCharacteristic(BLEUUID(GW_KEY));
+        bool ok = ck && ck->writeValue(nodeKey, sizeof nodeKey, true);
+        if (ok) { opDone("accepted"); opStep("Prove the link key"); ok = nodeAuth(gw); }
+        nodeDisconnect();
+        if (ok) {
+          opDone("its proof checks out: it holds this hub's key");
+          mineSet(mac, true);
+          handFinish(take, 't');
+          nodes[i].linkedAt = millis() | 1;
+          nodeStatus(i, "taken over: linked to this hub");
+          opEnd(true, S_ACT_HI, "taken over from another hub: linked here");
+          return 40000;
+        }
+        opFail(S_WARN_HI, "its proof %s", authWhy);
+        opEnd(false, S_WARN_HI, "hand-over not finished; trying again in 2 min");
+        return 120000;
+      }
+      opFail(S_DIAG, "not yet: the other hub hasn't passed it on (%s)", authWhy);
+      nodeDisconnect();
+      nodeStatus(i, "hand-over: waiting for the other hub");
+      opEnd(false, S_DIAG, "waiting for the other hub to pass it on; trying again in 2 min");
+      return 120000;
     }
     // In its window the node accepts an update without a proof, as from a phone. So a node whose firmware can't
     // finish a link (before 0.13.2 its key and proof arrived cut short) is still brought up to date, and links

@@ -32,6 +32,10 @@ Don't flash `merged.bin` onto a hub that's set up: it starts at address 0 and co
 - **On the hub's `/update` page** with `GroundwellHub.ino.bin`. It needs an update password (setup page, More settings).
 - After a `merged.bin` flash, set the hub up again, and provision it again if it had an identity (same CSV row, `--force`).
 
+## Moving a sensor to another hub (hub 0.15.5)
+
+On the admin site, open the old hub, press **Move…** on the node, pick the new hub and leave "Hand the node over by radio" ticked. The pot's plant, name, settings and history move at once. Then, at the node's next broadcast, the old hub proves its own link and writes a one-time key from the cloud into the node, and the new hub proves that key and writes its own. No button press. Both hubs need 0.15.5 or later, and the old hub must still be within Bluetooth range of the node. The admin page shows the hand-over's progress; if it hasn't finished in 24 hours it expires, and the node's reset button next to the new hub links it the usual way. Neither hub's own key ever leaves it; the one-time key is erased in the cloud once the new hub reports success.
+
 ## What a provisioned hub does differently
 
 | | Provisioned (0.15.0+) | Not provisioned |
