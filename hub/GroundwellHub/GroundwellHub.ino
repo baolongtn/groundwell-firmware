@@ -385,6 +385,8 @@ ClimRec climQ[CLIM_LEN];
 int cHead = 0, cCount = 0;
 LightRec lightQ[LIGHT_LEN];
 int lHead = 0, lCount = 0;
+struct Hand { bool used; char op; char mac[18]; uint8_t key[16]; uint32_t id; };   // a hand-over asked for by the cloud (v0.15.5)
+struct HandDone { uint32_t id; char res; };      // its result, until an upload reports it
 struct SoilRec {         // one queued soil EC reading for the cloud (EVT1 boards)
   uint32_t ts;
   uint8_t node;
@@ -1198,9 +1200,7 @@ static void mineSet(const char *mac, bool on) {
 // What the cloud asked for (in RAM: the cloud sends it again with every reply until this hub reports a result).
 // op 'g': give (this hub holds the node: write the one-time key into it); 't': take (prove the one-time key, then
 // write this hub's own key). Results wait here for the next upload: 'g' given, 't' taken, 'f' failed for good.
-struct Hand { bool used; char op; char mac[18]; uint8_t key[16]; uint32_t id; };
 static Hand hands[4];
-struct HandDone { uint32_t id; char res; };
 static HandDone handDone[8];
 static int handDoneN = 0, handDoneSent = 0;
 static Hand *handFor(const char *mac, char op) {
