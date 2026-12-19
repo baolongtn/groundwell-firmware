@@ -6,6 +6,13 @@
     page's node settings are cleared, while the identity on the sticker, the node links and the board's calibration
     stay (three blinks, then it restarts into setup). Held over 30 s: taken as stuck, nothing happens. Restart and
     reset wait while a firmware update is being written. The hotspot used to open as soon as 3 s passed.
+  v0.15.6: pairing. A node that holds a key is never written to: before, every hub in range wrote its key into every
+    node that restarted, and the last one kept it, so a neighbour's hub could take your sensor. A new node (no key)
+    pairs only while this hub's pairing is open and only if it is close (-65 dBm or stronger). Pairing opens from
+    the app's "Add a sensor" ("pair":seconds in the upload reply; the upload says "pair" back while it is open) or
+    the serial command PAIR [seconds] / PAIR STOP (the factory: tools/provision_hub.py --pair). A hub without its own
+    identity keeps pairing open, as before. The window update (an update without proof in the node's window) is now
+    only for unpaired nodes while pairing is open.
   v0.15.5: hand-over. Moving a pot to another hub on the admin site also moves its node's link, by radio, with no
     button press. The cloud makes a one-time key and sends it to both hubs ("hand" in the upload reply). The old hub,
     still linked, proves its own key at the node's next broadcast and writes the one-time key into it (a linked node
@@ -563,6 +570,19 @@ static bool nodeMayTakeSlot(const char *mac) {
   return used < MAX_NODES - 2;
 }
 
+// ---------------- pairing window (v0.15.6) ----------------
+// A provisioned hub links a node that holds no key only while pairing is open, and only if the node is close by
+// (PAIR_RSSI_MIN). Pairing opens from the app's "Add a sensor" (the cloud sends "pair":seconds in the upload reply,
+// and "pair":0 to close it) or the serial command PAIR (the factory, tools/provision_hub.py --pair). A node that
+// already holds a key is never written to: its own hub proves it, a hand-over moves it, and a 10 s hold of its
+// button (factory reset) frees it. A hub without its own identity (a bench hub) keeps pairing open all the time.
+static const int8_t   PAIR_RSSI_MIN  = -65;          // dBm: within about an arm's length of the hub
+static const uint32_t PAIR_MAX_S     = 900;          // longest window anyone can open
+static uint32_t pairUntil = 0;                       // millis(); 0 = closed
+static bool pairFromCloud = false;                   // opened by the app: the app may also close it
+static uint32_t pairLeftS() { return pairUntil && (int32_t)(pairUntil - millis()) > 0 ? (pairUntil - millis()) / 1000 : 0; }
+static bool pairOpen() { return !mineOnlyMode || pairLeftS() > 0; }
+
 static int findNode(const char *mac, bool create) {
   for (int i = 0; i < MAX_NODES; i++) if (nodes[i].used && !strcmp(nodes[i].mac, mac)) return i;
   if (!create) return -1;
@@ -824,6 +844,7 @@ static void uploadBatch() {
   body += "{\"hub\":\""; body += hubId; body += '"';
   fwReport(body);                                   // v0.14.0: versions and update state for the cloud dashboard
   handReport(body);                                 // v0.15.5: hand-over results
+  if (mineOnlyMode && pairLeftS()) { body += ",\"pair\":"; body += pairLeftS(); }   // v0.15.6: the app shows "your hub is listening"
   body += ",\"sensors\":[";
   bool first = true;
   for (int i = 0; i < MAX_SENSORS; i++) {
@@ -956,7 +977,7 @@ static void uploadBatch() {
   if (code == -100) Serial.println("  skipped: too little free memory for a secure connection");
   else if (code < 0) Serial.printf("  %s%s\n", HTTPClient::errorToString(code).c_str(), tlsErr[0] ? (String(" / TLS: ") + tlsErr).c_str() : "");
   if (reply.length()) applyCloudCfg(reply);
-  if (code == 200) { handReported(); applyCloudHand(reply); }
+  if (code == 200) { handReported(); applyCloudHand(reply); applyCloudPair(reply); }
   if (code == 200) cloudFwParse(reply);            // the release asked for on the dashboard, if any (v0.14.0)
 }
 
@@ -1231,6 +1252,37 @@ static bool hexKey(const String &t, uint8_t *k) {
   }
   return true;
 }
+// Open or close the pairing window. Opening checks again, now, every unlinked node seen in its link window in the
+// last 10 minutes, so a sensor powered up just before "Add a sensor" still links.
+static void pairSet(uint32_t seconds, bool fromCloud, const char *why) {
+  if (seconds > PAIR_MAX_S) seconds = PAIR_MAX_S;
+  bool wasOpen = pairLeftS() > 0;
+  if (!seconds) {
+    if (!wasOpen) return;
+    pairUntil = 0; pairFromCloud = false;
+    evr(M_NODE, S_ACT_LO, "PAIR_CLOSED", "Pairing closed (%s)", why);
+    return;
+  }
+  pairUntil = (millis() + seconds * 1000UL) | 1;
+  pairFromCloud = fromCloud;
+  uint32_t now = millis();
+  xSemaphoreTake(lock, portMAX_DELAY);
+  for (int i = 0; i < MAX_NODES; i++) {
+    Node &n = nodes[i];
+    if (n.used && !n.local && !n.updating && !mineHas(n.mac) && n.windowAt && now - n.windowAt < 600000) n.nextCheckAt = 0;
+  }
+  xSemaphoreGive(lock);
+  if (!wasOpen) evr(M_NODE, S_ACT_HI, "PAIR_OPEN", "Pairing open for %lu s (%s): new sensors next to the hub link now", (unsigned long)seconds, why);
+}
+// "pair":N in the upload reply: the app's "Add a sensor" asked for N more seconds (0: stop). No "pair": nothing asked.
+static void applyCloudPair(const String &resp) {
+  int a = resp.indexOf("\"pair\":");
+  if (a < 0) return;
+  long v = resp.substring(a + 7).toInt();
+  if (v > 0) pairSet((uint32_t)v, true, "Add a sensor in the app");
+  else if (pairFromCloud) pairSet(0, true, "stopped in the app");
+}
+
 // "hand":"g|MAC|KEYHEX|ID;t|MAC|KEYHEX|ID" in the upload reply.
 static void applyCloudHand(const String &resp) {
   int a = resp.indexOf("\"hand\":\"");
@@ -2727,17 +2779,15 @@ static uint32_t nodeCheck(int i, const char *mac, uint8_t type, float volt, bool
   opConfirm(mac, ver.c_str());                     // the check after an update: is the new version running?
 
   if (gw) {
-    // In its window (10 min after a reset) the node takes a key without proof. Write ours first, then prove it
-    // (v0.12.2): before, the hub first tried to prove the key the node held, another hub's, and the key write after
-    // that refused proof failed every time. Not written again within 15 min of a link, so the next check proves
-    // the key and moves on to the update.
+    // Pairing (v0.15.6): only a node that holds no key, in its link window (10 min after a reset), while pairing is
+    // open, and close by. A node that holds a key, this hub's or another's, is never written to: before 0.15.6 every
+    // hub in range wrote its key into every node that restarted, and the last one kept it.
     bool wrote = false;
     Hand *give = handFor(mac, 'g'), *take = handFor(mac, 't');
-    if (window && !give && !(nodes[i].linkedAt && millis() - nodes[i].linkedAt < 15UL * 60 * 1000)) {
-      // A node that already holds a key (every node after a restart, an update's too) gets ours again: part of the
-      // check. Only a node with no key is a link of its own, shown as the last link (v0.13.7: the renewal after an
-      // update replaced the update on /diag).
-      if (!linked) opBecome("Link it to this hub");
+    int8_t sig = nodes[i].rssi;
+    bool near = sig >= PAIR_RSSI_MIN;
+    if (!linked && window && pairOpen() && near && !give && !(nodes[i].linkedAt && millis() - nodes[i].linkedAt < 15UL * 60 * 1000)) {
+      opBecome("Link it to this hub");
       opStep("Write this hub's link key");
       BLERemoteCharacteristic *ck = gw->getCharacteristic(BLEUUID(GW_KEY));
       uint32_t t0 = millis();
@@ -2812,7 +2862,7 @@ static uint32_t nodeCheck(int i, const char *mac, uint8_t type, float volt, bool
     // In its window the node accepts an update without a proof, as from a phone. So a node whose firmware can't
     // finish a link (before 0.13.2 its key and proof arrived cut short) is still brought up to date, and links
     // on a later check, after it restarts on the new firmware (v0.13.2).
-    bool windowUpdate = !proven && window && nfw.ok && dfuVersionCompare(nfw.ver, ver.c_str()) > 0;
+    bool windowUpdate = !proven && !linked && window && pairOpen() && nfw.ok && dfuVersionCompare(nfw.ver, ver.c_str()) > 0;
     if (!proven && (linked || wrote)) {
       if (windowUpdate) opWarn("its proof %s; it can still update in its link window", authWhy);
       else opFail(wrote ? S_WARN_HI : S_WARN_LO, "its proof %s", authWhy);
@@ -2824,13 +2874,17 @@ static uint32_t nodeCheck(int i, const char *mac, uint8_t type, float volt, bool
         opEnd(false, S_WARN_HI, "not linked: key written, but its proof %s; trying again in 2 min", authWhy);
       } else if (linked) {
         mineSet(mac, false);
-        nodeStatus(i, "linked to another hub (proof %s): press its reset button", authWhy);
-        opEnd(false, S_WARN_LO, "linked to another hub: press its reset button to link it here");
+        nodeStatus(i, "linked to another hub: hold its button 10 s to free it, then Add a sensor");
+        opEnd(false, S_WARN_LO, "linked to another hub (proof %s): hold its button 10 s to free it, then Add a sensor in the app", authWhy);
+      } else if (window && pairOpen() && !near) {
+        nodeStatus(i, "too far to pair (%d dBm): bring it next to the hub", (int)sig);
+        opEnd(false, S_WARN_LO, "not linked: too far to pair (%d dBm, needs %d)", (int)sig, (int)PAIR_RSSI_MIN);
+        return 30000;                                // look again soon, while its window and pairing last
       } else {
-        nodeStatus(i, "not linked: press its reset button");
-        opEnd(false, S_WARN_LO, "not linked: press its reset button to link it here");
+        nodeStatus(i, window ? "not linked: Add a sensor in the app to pair it" : "not linked: Add a sensor in the app, then click its button");
+        opEnd(false, S_WARN_LO, "not linked: pairing is closed");
       }
-      return wrote ? 120000 : 3600000;
+      return wrote ? 120000 : (window && !linked) ? 120000 : 3600000;
     }
     if (proven && wrote) {                         // linked: update on a later connection, once the node has saved the key
       nodes[i].linkedAt = millis() | 1;
@@ -3306,6 +3360,7 @@ static void localInfo() {
 //   PROVISION <hub> <secret>   store this hub's identity from Admin > Accounts > Make hubs, then restart
 //   PROVISION CLEAR            forget it (back to the shared key and hubId)
 //   IDENT                      hub ID, whether provisioned, the secret's fingerprint (never the secret), its nodes
+//   PAIR [seconds] / PAIR STOP open or close pairing (v0.15.6; default 600 s, up to 900)
 static bool identCommand(const char *line) {
   if (!strncasecmp(line, "IDENT", 5) && !line[5]) {
     char fp[17] = "none";
@@ -3333,6 +3388,17 @@ static bool identCommand(const char *line) {
     closeSetup();
     openSetup(SETUP_OPEN_MS, "HOTSPOT command");
     Serial.printf("HOTSPOT %s ap=%s OK\n", apOn ? "on" : "failed", apName().c_str());
+    return true;
+  }
+  if (!strncasecmp(line, "PAIR", 4) && (!line[4] || line[4] == ' ')) {   // PAIR [seconds] | PAIR STOP (v0.15.6)
+    const char *a = line + 4;
+    while (*a == ' ') a++;
+    if (!strcasecmp(a, "STOP")) { pairSet(0, false, "PAIR STOP"); Serial.println("PAIR closed OK"); return true; }
+    long sec = *a ? atol(a) : 600;
+    if (sec < 1 || sec > (long)PAIR_MAX_S) { Serial.printf("PAIR FAIL reason=usage (PAIR [1..%lu] or PAIR STOP)\n", (unsigned long)PAIR_MAX_S); return true; }
+    pairSet((uint32_t)sec, false, "PAIR command");
+    char mt[MAX_NODES * 18 + 1]; mineToText(mt, sizeof mt);
+    Serial.printf("PAIR open s=%lu rssi_min=%d mine=%s OK\n", (unsigned long)pairLeftS(), (int)PAIR_RSSI_MIN, mt[0] ? mt : "-");
     return true;
   }
   if (strncasecmp(line, "PROVISION ", 10)) return false;

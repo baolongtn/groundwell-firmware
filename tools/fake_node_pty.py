@@ -8,6 +8,7 @@ print(os.ttyname(slave), flush=True)
 AIR, WATER = 3115, (2800 if scen == 'bad_probe' else 1450)
 medium, cal, pend, pid, after = 'air', None, {}, 0, 0
 ident = None   # hub15: (hub, secret) once provisioned
+mine, pair_at = [], 0   # hub15: its paired sensors; PAIR opened at (two kit sensors pair 2 s later)
 import hashlib
 # EVT1 (v0.14): state for SELFTEST / READ / CAL EC / CAL LUX / CAL AIRT / CAL SOILT / CAL SHOW
 ec_k, lux_scale, airt_off, soilt_off, reads = None, 1.0, 0.0, 0.0, 0
@@ -33,7 +34,14 @@ while True:
                     hid = ident[0] if ident else 'hub-4b64'
                     import hmac
                     pw = ''.join('0123456789ABCDEFGHJKMNPQRSTVWXYZ'[b & 31] for b in hmac.new(ident[1].encode(), b'groundwell-hotspot', hashlib.sha256).digest()[:10]) if ident else 'groundwell'
-                    w(f"IDENT hub={hid} provisioned={1 if ident else 0} secret_sha={fp} ap=groundwell-{'setup-4B64' if not ident else hid.upper()} appw={pw} claim={1 if ident and ident[2] else 0} fw=0.15.1 mine={'-' if ident else 'all'} OK")
+                    if pair_at and time.time() - pair_at > 2:
+                        for m in ("D1:00:00:00:00:01", "D1:00:00:00:00:02"):
+                            if m not in mine: mine.append(m)
+                    w(f"IDENT hub={hid} provisioned={1 if ident else 0} secret_sha={fp} ap=groundwell-{'setup-4B64' if not ident else hid.upper()} appw={pw} claim={1 if ident and ident[2] else 0} fw=0.15.6 mine={(','.join(mine) or '-') if ident else 'all'} OK")
+                elif orig.upper() == 'PAIR STOP':
+                    pair_at = 0; w("PAIR closed OK")
+                elif orig.upper().startswith('PAIR'):
+                    pair_at = time.time(); w(f"PAIR open s={orig.split()[1] if len(orig.split()) > 1 else 600} rssi_min=-65 mine={','.join(mine) or '-'} OK")
                 elif orig.upper().startswith('PROVISION '):
                     parts = orig.split()
                     if len(parts) in (3, 4) and 20 <= len(parts[2]) <= 100 and (len(parts) == 3 or len(parts[3]) == 10):
