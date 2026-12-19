@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Fails if the hub's copy of the node's measurement code (hub/GroundwellHub/local_sensors.h) has drifted from
-the node sketch. The hub reads its own sensors with these exact functions, so a probe wired to the hub and one
+the node sketch, and that the hub sketch's case-button logic matches the node's. The hub reads its own sensors with these exact functions, so a probe wired to the hub and one
 on a node give the same numbers, the same packet and the same factory calibration.
 
   python3 tools/check_shared_code.py          (from the repo root; the GitHub build runs it)
@@ -35,6 +35,14 @@ def main():
             print(f"ok   {name} ({len(block.splitlines())} lines)")
         else:
             print(f"FAIL {name}: the hub's copy differs from the node sketch. Copy it from the node into local_sensors.h."); bad += 1
+    # The case button's press logic: same block in the node sketch and the hub sketch.
+    hub_ino = open(os.path.join(root, "hub", "GroundwellHub", "GroundwellHub.ino"), encoding="utf-8").read()
+    try:
+        a = node.index("// ---- button press"); b = node.index("// ---- end button press ----", a)
+        if node[a:b] in hub_ino: print(f"ok   button press ({len(node[a:b].splitlines())} lines, hub sketch)")
+        else: print("FAIL button press: the hub sketch's copy differs from the node sketch. Copy it from the node."); bad += 1
+    except ValueError:
+        print("FAIL button press: anchor not found in the node sketch"); bad += 1
     sys.exit(1 if bad else 0)
 
 if __name__ == "__main__":
