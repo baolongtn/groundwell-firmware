@@ -54,12 +54,16 @@
       EC pads             two gold pads, driven alternately from D7 and D6 through a 10k reference and
                           two 1k resistors, read on A0. Equal time each way, so the pads never plate or drift.
       soil NTC            10k B3380 at the tip, powered from D8 through 10k, read on A1
-      button SW1          D9 to GND: hold it for half a second for FAST readings for 5 minutes (the blue LED blinks).
-                          Polled four times a second, not an interrupt: the core's attachInterrupt() runs the
-                          GPIOTE in event mode, which costs about 11 uA all the time; polling costs under 1 uA.
+      button SW1          D9 to GND (v0.14.2). Click: restart, like the reset button. Hold 3 s (blue blink), let go:
+                          FAST readings for 5 minutes. Hold 10 s (red blink), let go: factory reset, which forgets
+                          the hub link and keeps the calibration (three red blinks, then it restarts). Held over 30 s:
+                          taken as stuck, nothing happens. Polled four times a second, not an interrupt: the core's
+                          attachInterrupt() runs the GPIOTE in event mode, which costs about 11 uA all the time;
+                          polling costs under 1 uA. The pin's SENSE latch catches a click shorter than the poll.
       OSC_EN              D10, held low: the 24 MHz oscillator option (solder jumper JP2) is not used yet
     Every reading carries soil EC (BTHome 0x56, uS/cm, bulk soil at the soil's own temperature) and soil
     temperature (0x58, 0.35 C steps). The cloud corrects EC to 25 C and for moisture; the node sends what it measures.
+    v0.14.2: SW1 does three things by how long it is held (see "button SW1" above); it used to start FAST on a half-second press.
     v0.14.1: light from the raw count at Vishay's corrected 0.0042 lux per count (VEML7700 and VEML6030; the Adafruit
     library still uses the old 0.0036 and its 4th-order correction). Against the old reading: about 15% higher in a
     room (under 1,000 lux), lower in bright light, where the old correction ran away (2x at 20,000 lux), and direct
@@ -88,7 +92,7 @@
       CAL CLEAR ALL        erase every calibration of this board (CAL EC CLEAR, CAL LUX CLEAR, ... erase one)
     There is no per-unit humidity command on purpose: the SHT40 is factory calibrated, so a humidity error means a
     bad part or board (flux residue, damage), and the fixture script fails the unit instead of hiding it.
-    EVT1 builds report their version as "0.14.1-evt1", and the hub never updates a node built for another
+    EVT1 builds report their version as "0.14.2-evt1", and the hub never updates a node built for another
     board with its own bundled firmware: flash EVT1 boards over USB or from nRF Connect.
   Diagnostics (v0.11): a read-only characteristic reports uptime, why it last restarted, readings sent,
   air-sensor read failures, sensors, calibration, link, update window, radio power, interval, connections
@@ -183,7 +187,7 @@
       I2C sensors  (LIGHT_I2C) SDA -> A4, SCL -> A5
 */
 
-static const char *FW_VERSION = "0.14.1";      // EVT1 builds report "0.14.1-evt1" (see fwText)
+static const char *FW_VERSION = "0.14.2";      // EVT1 builds report "0.14.2-evt1" (see fwText)
 
 // ---------------- board choice (v0.13) ----------------
 #define BOARD_PROTO    1                         // XIAO with a v2.0 capacitive probe and breakout sensors (wiring above)
@@ -302,7 +306,6 @@ static const float    NTC_R25         = 10000.0f;// NCP15XH103F03RC: 10 kOhm at 
 static const float    NTC_BETA        = 3380.0f; // ... B(25/50) = 3380 K
 static const uint16_t NTC_SETTLE_MS   = 10;      // 10k into the 100 nF filter: 1 ms time constant
 static const uint16_t BUTTON_POLL_MS  = 250;     // SW1 is polled, not an interrupt (see the header): a press must last about this long
-static const uint32_t BUTTON_QUIET_MS = 3000;    // after a press, ignore the button this long
 static const float    LIGHT_MIN_VDD   = 2.55f;   // VEML6030 operating voltage is 2.5 V minimum: below this, no light reading
 static const float    MOIST_VDD_REF   = 3.0f;    // the electrode count is normalised to this supply ...
 static const float    MOIST_VDD_SLOPE = 0.0f;    // ... by this many counts per volt (0 until the EVT1 supply sweep gives it; see the bring-up plan)
@@ -1056,6 +1059,101 @@ static void calEc(unsigned refUs) {
 
 // Button SW1 (D9 to GND) is polled from the wait loop in loop(), four times a second (see the header).
 
+// ---- button press (host-tested: tools/button_test.cpp; the hub has a word-for-word copy) ----
+// One button, three actions, chosen by how long it is held and carried out when it is let go (v0.14.2, hub 0.15.6):
+//   click, under 3 s    BTN_CLICK   restart
+//   held 3 to 10 s      BTN_HOLD    hub: open the setup hotspot; node: fast readings for 5 minutes
+//   held 10 s or more   BTN_LONG    factory reset
+// While it is held, btnStep() returns BTN_MARK_HOLD once at 3 s and BTN_MARK_LONG once at 10 s, so the firmware can
+// blink and the person knows when to let go. Acting on release means passing 3 s on the way to 10 s does nothing.
+// A press held past 30 s is taken as a stuck or shorted button and does nothing when it ends, so a jammed case key
+// never wipes a hub. After any press the button is ignored for BTN_QUIET_MS, so contact bounce on release is never
+// read as a second click. clicked: a press came and went between two calls (the node's pin latch, which catches a
+// click shorter than its 250 ms poll); it counts only while the button is up and no press is being timed.
+enum BtnEvent : uint8_t { BTN_NONE, BTN_MARK_HOLD, BTN_MARK_LONG, BTN_CLICK, BTN_HOLD, BTN_LONG };
+static const uint32_t BTN_HOLD_MS = 3000, BTN_LONG_MS = 10000, BTN_STUCK_MS = 30000;
+static const uint32_t BTN_MIN_MS = 30, BTN_QUIET_MS = 400;
+struct BtnState { bool held, ended; uint8_t marks; uint32_t since, endedAt; };   // zero it to start
+__attribute__((unused)) static BtnEvent btnStep(BtnState &b, bool down, bool clicked, uint32_t now) {
+  bool quiet = b.ended && now - b.endedAt < BTN_QUIET_MS;
+  if (down) {
+    if (!b.held) {
+      if (quiet) return BTN_NONE;                     // bounce just after the last press
+      b.held = true; b.since = now; b.marks = 0;
+      return BTN_NONE;
+    }
+    uint32_t t = now - b.since;
+    if (t >= BTN_STUCK_MS) return BTN_NONE;
+    if (t >= BTN_LONG_MS && b.marks < 2) { b.marks = 2; return BTN_MARK_LONG; }
+    if (t >= BTN_HOLD_MS && b.marks < 1) { b.marks = 1; return BTN_MARK_HOLD; }
+    return BTN_NONE;
+  }
+  if (b.held) {                                       // let go: decide by how long it was held
+    b.held = false;
+    b.ended = true; b.endedAt = now;
+    uint32_t t = now - b.since;
+    if (t >= BTN_STUCK_MS) return BTN_NONE;
+    if (t >= BTN_LONG_MS) return BTN_LONG;
+    if (t >= BTN_HOLD_MS) return BTN_HOLD;
+    return t >= BTN_MIN_MS ? BTN_CLICK : BTN_NONE;    // shorter: a glitch on the line, not a press
+  }
+  if (clicked && !quiet) { b.ended = true; b.endedAt = now; return BTN_CLICK; }
+  return BTN_NONE;
+}
+// ---- end button press ----
+
+#if GW_EVT1
+// The pin's SENSE latch (nRF52840): with SENSE set to low, the GPIO port sets a LATCH bit when the pin goes low and
+// keeps it until it is cleared, even if the pin has gone high again. Reading it at each 250 ms poll catches a click
+// shorter than the poll, with no interrupt and no extra current (the GPIOTE interrupt costs about 11 uA, see the header).
+#if GW_NRF52
+static NRF_GPIO_Type *btnPort = nullptr;
+static uint32_t btnBit = 0;
+static void buttonBegin() {
+  pinMode(PIN_BUTTON, INPUT_PULLUP);
+  uint32_t p = g_ADigitalPinMap[PIN_BUTTON];         // D9 is P1.14 on the XIAO nRF52840
+  btnPort = p >= 32 ? NRF_P1 : NRF_P0;
+  btnBit = 1UL << (p & 31);
+  uint32_t cnf = btnPort->PIN_CNF[p & 31] & ~GPIO_PIN_CNF_SENSE_Msk;
+  btnPort->PIN_CNF[p & 31] = cnf | (GPIO_PIN_CNF_SENSE_Low << GPIO_PIN_CNF_SENSE_Pos);
+  btnPort->LATCH = btnBit;                           // write 1 to clear
+}
+static bool buttonLatched() {
+  if (!btnPort || !(btnPort->LATCH & btnBit)) return false;
+  btnPort->LATCH = btnBit;
+  return true;
+}
+#else
+static void buttonBegin() { pinMode(PIN_BUTTON, INPUT_PULLUP); }
+static bool buttonLatched() { return false; }
+#endif
+static void blink(int pin, int n) {                  // LEDs are active-low
+  for (int i = 0; i < n; i++) { digitalWrite(pin, LOW); delay(120); digitalWrite(pin, HIGH); if (i + 1 < n) delay(120); }
+}
+// Click: restart, the same as the reset button (the 10-minute link and update window opens again).
+// Held 10 s: factory reset. The node forgets its hub (the link key) and restarts, so the next hub to reach it in the
+// 10 minutes links it. Its factory calibration stays: a node must ship, and stay, calibrated without a plant.
+static void buttonRestart(bool wipe) {
+  if (wipe) {
+#if GW_NRF52
+    storeRemove(KEY_FILE);
+    keyOk = false;
+#endif
+    Serial.println("Button held 10 s: factory reset (hub link forgotten, calibration kept). Restarting.");
+    blink(LED_RED, 3);
+  } else {
+    Serial.println("Button: restarting");
+  }
+  Serial.flush();
+  delay(100);
+#if GW_NRF52
+  NVIC_SystemReset();
+#else
+  ESP.restart();
+#endif
+}
+#endif
+
 // ---- cal math (host-tested: tools/cal_math_test.cpp) ----
 // Mean and spread (largest minus smallest) of n samples.
 static void calStats(const float *v, uint8_t n, float &mean, float &spread) {
@@ -1742,7 +1840,7 @@ void setup() {
   pinMode(PIN_EC_DRV_B, OUTPUT);  digitalWrite(PIN_EC_DRV_B, LOW);
   pinMode(PIN_NTC_POWER, OUTPUT); digitalWrite(PIN_NTC_POWER, LOW);
   pinMode(PIN_OSC_EN, OUTPUT);    digitalWrite(PIN_OSC_EN, LOW);     // the oscillator option stays off
-  pinMode(PIN_BUTTON, INPUT_PULLUP);
+  buttonBegin();                                    // SW1, with its SENSE latch
 #else
   pinMode(PIN_DHT_POWER, OUTPUT_STRONG);             // DHT11 VCC on D3 (v0.13): up to 2.5 mA while measuring
   dht.begin();
@@ -1817,7 +1915,7 @@ void setup() {
 void loop() {
   static uint32_t nextAt = 0;
 #if GW_EVT1
-  static uint32_t buttonQuietUntil = 0;
+  static BtnState btn = {};
 #endif
   if (nextAt == 0) nextAt = millis();
 
@@ -1904,13 +2002,18 @@ void loop() {
       if ((int32_t)(nextAt - soon) > 0) nextAt = soon;
     }
 #if GW_EVT1
-    if (digitalRead(PIN_BUTTON) == LOW && (int32_t)(millis() - buttonQuietUntil) >= 0) {   // SW1 held about half a second
-      buttonQuietUntil = millis() + BUTTON_QUIET_MS;
-      fastUntil = millis() + FAST_FOR_MS;
-      Serial.println("Button: FAST readings for 5 minutes");
-      digitalWrite(LED_BLUE, LOW); delay(100); digitalWrite(LED_BLUE, HIGH);   // one blue blink: it heard you
-      nextAt = millis();                             // read now, then every 5 s
-      break;
+    {                                                // SW1 (v0.14.2): click, hold 3 s, hold 10 s (see btnStep)
+      BtnEvent e = btnStep(btn, digitalRead(PIN_BUTTON) == LOW, buttonLatched(), millis());
+      if (e == BTN_MARK_HOLD) blink(LED_BLUE, 1);    // 3 s: let go now for fast readings
+      else if (e == BTN_MARK_LONG) blink(LED_RED, 1);// 10 s: let go now for a factory reset
+      else if (e == BTN_CLICK) buttonRestart(false);
+      else if (e == BTN_LONG) buttonRestart(true);
+      else if (e == BTN_HOLD) {
+        fastUntil = millis() + FAST_FOR_MS;
+        Serial.println("Button: FAST readings for 5 minutes");
+        nextAt = millis();                           // read now, then every 5 s
+        break;
+      }
     }
 #endif
 #if GW_NRF52

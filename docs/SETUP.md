@@ -608,7 +608,7 @@ Firmware files come from the GitHub build: every push to `groundwell-firmware` b
 - **Trial and rollback:** a new firmware runs on trial. If it crashes (or hangs for 60 s) 3 times before it has run 10 minutes, heard a node and had a cloud upload accepted, the hub goes back to the previous firmware on its own. `/update` shows how the last update went. Power cuts and the hub's own restarts don't count as crashes.
 - **Rollback test (worth doing once):** upload `GroundwellHub-crashtest.bin`. It boots, crashes 20 s later, three times, and about a minute and a half later the hub is back on the firmware it had before, with a note on `/update`.
 - **What gets rejected:** the merged file, node files and other chips' firmware (the Nano ESP32 node included) are refused before anything is written. A dropped upload changes nothing. The GitHub build feeds every file through the hub's actual check the way a browser sends it, in 1436-byte pieces (`tools/ota_check_test.cpp`).
-- **Settings later:** `http://plants.local/setup` (same password). Or hold the **BOOT** button for 3 s: the setup hotspot opens for 15 minutes, which is the way back in if you change routers or forget the password. If the saved Wi-Fi isn't found within 3 minutes of power-up, the hotspot opens on its own and closes once Wi-Fi is back.
+- **Settings later:** `http://plants.local/setup` (same password). Or hold the **BOOT** button for 3 s and let go (hub 0.15.6: a click restarts, 10 s is a factory reset): the setup hotspot opens for 15 minutes, which is the way back in if you change routers or forget the password. If the saved Wi-Fi isn't found within 3 minutes of power-up, the hotspot opens on its own and closes once Wi-Fi is back.
 
 ### Nodes: the hub updates them
 
