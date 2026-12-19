@@ -1,4 +1,4 @@
-// Host test of the case button's press logic (node v0.14.2, hub 0.15.6): btnStep() cut from the node sketch must
+// Host test of the case button's press logic (node v0.14.2, hub 0.15.6): BtnState::step() cut from the node sketch must
 // turn press lengths into the right action, mark 3 s and 10 s once each while held, ignore bounce and stuck buttons.
 //   cd tools
 //   python3 -c "s=open('../node/GroundwellNode/GroundwellNode.ino').read(); a=s.index('// ---- button press'); b=s.index('// ---- end button press'); open('node_button.inc','w').write(s[a:b])"
@@ -16,14 +16,14 @@ static BtnEvent press(BtnState &b, uint32_t &t, uint32_t ms, uint32_t step, int 
   holdMarks = longMarks = 0;
   uint32_t end = t + ms;
   for (; (int32_t)(end - t) > 0; t += step) {
-    BtnEvent e = btnStep(b, true, false, t);
+    BtnEvent e = b.step(true, false, t);
     if (e == BTN_MARK_HOLD) holdMarks++;
     if (e == BTN_MARK_LONG) longMarks++;
     check(e == BTN_NONE || e == BTN_MARK_HOLD || e == BTN_MARK_LONG, "no action while held");
   }
-  BtnEvent r = btnStep(b, false, false, t);
+  BtnEvent r = b.step(false, false, t);
   t += 1000;                                          // well past the quiet time before the next press
-  for (int i = 0; i < 3; i++) check(btnStep(b, false, false, t + i) == BTN_NONE, "idle after release");
+  for (int i = 0; i < 3; i++) check(b.step(false, false, t + i) == BTN_NONE, "idle after release");
   return r;
 }
 
@@ -45,31 +45,31 @@ int main() {
     // The node's latch: a click shorter than one poll is seen only as "clicked" with the button up.
     BtnState b = {};
     uint32_t t = base;
-    check(btnStep(b, false, true, t) == BTN_CLICK, "latched short click = click");
-    check(btnStep(b, false, true, t + 250) == BTN_NONE, "latch again inside the quiet time = bounce");
-    check(btnStep(b, false, true, t + 1000) == BTN_CLICK, "latched click after the quiet time");
+    check(b.step(false, true, t) == BTN_CLICK, "latched short click = click");
+    check(b.step(false, true, t + 250) == BTN_NONE, "latch again inside the quiet time = bounce");
+    check(b.step(false, true, t + 1000) == BTN_CLICK, "latched click after the quiet time");
     // Bounce on release after a hold: the poll right after sees the latch set by the bounce.
     t += 5000;
-    btnStep(b, true, true, t);
+    b.step(true, true, t);
     BtnEvent e = BTN_NONE;
-    for (uint32_t x = t; x <= t + 3500; x += 250) e = btnStep(b, true, true, x);
-    e = btnStep(b, false, true, t + 3750);
+    for (uint32_t x = t; x <= t + 3500; x += 250) e = b.step(true, true, x);
+    e = b.step(false, true, t + 3750);
     check(e == BTN_HOLD, "hold released");
-    check(btnStep(b, false, true, t + 4000) == BTN_NONE, "bounce latch after the hold is not a click");
+    check(b.step(false, true, t + 4000) == BTN_NONE, "bounce latch after the hold is not a click");
     // Bounce on press: down, up for a moment, down again: one press, timed from the last touch.
     BtnState c = {};
     uint32_t u = base + 50000;
-    btnStep(c, true, false, u);
-    check(btnStep(c, false, false, u + 5) == BTN_NONE, "5 ms bounce on press is not a click");
-    check(btnStep(c, true, false, u + 10) == BTN_NONE, "down again inside the quiet time ignored");
-    check(btnStep(c, true, false, u + 500) == BTN_NONE, "then the real press starts");
+    c.step(true, false, u);
+    check(c.step(false, false, u + 5) == BTN_NONE, "5 ms bounce on press is not a click");
+    check(c.step(true, false, u + 10) == BTN_NONE, "down again inside the quiet time ignored");
+    check(c.step(true, false, u + 500) == BTN_NONE, "then the real press starts");
     int marks = 0;
-    for (uint32_t x = u + 500; x < u + 4000; x += 10) if (btnStep(c, true, false, x) == BTN_MARK_HOLD) marks++;
-    check(marks == 1 && btnStep(c, false, false, u + 4000) == BTN_HOLD, "timed from the real press");
+    for (uint32_t x = u + 500; x < u + 4000; x += 10) if (c.step(true, false, x) == BTN_MARK_HOLD) marks++;
+    check(marks == 1 && c.step(false, false, u + 4000) == BTN_HOLD, "timed from the real press");
     // A button held at power-up (stuck from the start) never acts.
     BtnState d = {};
-    for (uint32_t x = 0; x < 40000; x += 250) check(btnStep(d, true, false, base + x) != BTN_MARK_LONG || x < 31000, "stuck from boot");
-    check(btnStep(d, false, false, base + 40000) == BTN_NONE, "stuck from boot: nothing on release");
+    for (uint32_t x = 0; x < 40000; x += 250) check(d.step(true, false, base + x) != BTN_MARK_LONG || x < 31000, "stuck from boot");
+    check(d.step(false, false, base + 40000) == BTN_NONE, "stuck from boot: nothing on release");
   }
   printf(fails ? "%d FAILURES\n" : "button press: ALL PASS\n", fails);
   return fails ? 1 : 0;

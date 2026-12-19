@@ -1349,7 +1349,7 @@ static void loadConfig() {
 //   click, under 3 s    BTN_CLICK   restart
 //   held 3 to 10 s      BTN_HOLD    hub: open the setup hotspot; node: fast readings for 5 minutes
 //   held 10 s or more   BTN_LONG    factory reset
-// While it is held, btnStep() returns BTN_MARK_HOLD once at 3 s and BTN_MARK_LONG once at 10 s, so the firmware can
+// While it is held, step() returns BTN_MARK_HOLD once at 3 s and BTN_MARK_LONG once at 10 s, so the firmware can
 // blink and the person knows when to let go. Acting on release means passing 3 s on the way to 10 s does nothing.
 // A press held past 30 s is taken as a stuck or shorted button and does nothing when it ends, so a jammed case key
 // never wipes a hub. After any press the button is ignored for BTN_QUIET_MS, so contact bounce on release is never
@@ -1358,33 +1358,37 @@ static void loadConfig() {
 enum BtnEvent : uint8_t { BTN_NONE, BTN_MARK_HOLD, BTN_MARK_LONG, BTN_CLICK, BTN_HOLD, BTN_LONG };
 static const uint32_t BTN_HOLD_MS = 3000, BTN_LONG_MS = 10000, BTN_STUCK_MS = 30000;
 static const uint32_t BTN_MIN_MS = 30, BTN_QUIET_MS = 400;
-struct BtnState { bool held, ended; uint8_t marks; uint32_t since, endedAt; };   // zero it to start
-__attribute__((unused)) static BtnEvent btnStep(BtnState &b, bool down, bool clicked, uint32_t now) {
-  bool quiet = b.ended && now - b.endedAt < BTN_QUIET_MS;
-  if (down) {
-    if (!b.held) {
-      if (quiet) return BTN_NONE;                     // bounce just after the last press
-      b.held = true; b.since = now; b.marks = 0;
+// A member function, not a free one: the Arduino build writes prototypes for free functions above every type, and
+// "BtnEvent btnStep(...)" then fails to compile ("BtnEvent does not name a type").
+struct BtnState {                                   // zero it to start
+  bool held, ended; uint8_t marks; uint32_t since, endedAt;
+  BtnEvent step(bool down, bool clicked, uint32_t now) {
+    bool quiet = ended && now - endedAt < BTN_QUIET_MS;
+    if (down) {
+      if (!held) {
+        if (quiet) return BTN_NONE;                     // bounce just after the last press
+        held = true; since = now; marks = 0;
+        return BTN_NONE;
+      }
+      uint32_t t = now - since;
+      if (t >= BTN_STUCK_MS) return BTN_NONE;
+      if (t >= BTN_LONG_MS && marks < 2) { marks = 2; return BTN_MARK_LONG; }
+      if (t >= BTN_HOLD_MS && marks < 1) { marks = 1; return BTN_MARK_HOLD; }
       return BTN_NONE;
     }
-    uint32_t t = now - b.since;
-    if (t >= BTN_STUCK_MS) return BTN_NONE;
-    if (t >= BTN_LONG_MS && b.marks < 2) { b.marks = 2; return BTN_MARK_LONG; }
-    if (t >= BTN_HOLD_MS && b.marks < 1) { b.marks = 1; return BTN_MARK_HOLD; }
+    if (held) {                                       // let go: decide by how long it was held
+      held = false;
+      ended = true; endedAt = now;
+      uint32_t t = now - since;
+      if (t >= BTN_STUCK_MS) return BTN_NONE;
+      if (t >= BTN_LONG_MS) return BTN_LONG;
+      if (t >= BTN_HOLD_MS) return BTN_HOLD;
+      return t >= BTN_MIN_MS ? BTN_CLICK : BTN_NONE;    // shorter: a glitch on the line, not a press
+    }
+    if (clicked && !quiet) { ended = true; endedAt = now; return BTN_CLICK; }
     return BTN_NONE;
   }
-  if (b.held) {                                       // let go: decide by how long it was held
-    b.held = false;
-    b.ended = true; b.endedAt = now;
-    uint32_t t = now - b.since;
-    if (t >= BTN_STUCK_MS) return BTN_NONE;
-    if (t >= BTN_LONG_MS) return BTN_LONG;
-    if (t >= BTN_HOLD_MS) return BTN_HOLD;
-    return t >= BTN_MIN_MS ? BTN_CLICK : BTN_NONE;    // shorter: a glitch on the line, not a press
-  }
-  if (clicked && !quiet) { b.ended = true; b.endedAt = now; return BTN_CLICK; }
-  return BTN_NONE;
-}
+};
 // ---- end button press ----
 
 // Restart and factory reset from the button (v0.15.6). Factory reset puts the hub back the way it left the factory:
@@ -3682,7 +3686,7 @@ void loop() {
   // BOOT button is held for 3 s. Wi-Fi retries pause while a phone is on it (they would knock it off).
   // The button (v0.15.6), BOOT or the case button: click to restart, hold 3 s for the hotspot, 10 s for a factory reset.
   static BtnState btn = {};
-  switch (btnStep(btn, digitalRead(SETUP_BTN_PIN) == LOW || digitalRead(SETUP_BTN2_PIN) == LOW, false, now)) {
+  switch (btn.step(digitalRead(SETUP_BTN_PIN) == LOW || digitalRead(SETUP_BTN2_PIN) == LOW, false, now)) {
     case BTN_MARK_HOLD: ledBlink(1); break;          // 3 s: let go now for the hotspot
     case BTN_MARK_LONG: ledBlink(2); break;          // 10 s: let go now for a factory reset
     case BTN_CLICK:     buttonRestart(false); break;
