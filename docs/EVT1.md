@@ -36,7 +36,7 @@ Flash the hub build (not the node build); for a hub going to a customer, provisi
 2. **Flash over USB.** Double-tap reset, drop the UF2 on the XIAO drive. The first line on the serial port should say `fw=0.14.0-evt1`. (OTA to EVT1 boards waits until the first signed release that carries an EVT1 image; the hub refuses to put breadboard firmware on a `-evt1` node.)
 3. **Run the station:** `python tools/evt1_station.py --operator YOU`. It walks the stages below and appends one row per stage to `evt1_log.csv`. A single stage can be rerun by name (`evt1_station.py ec`).
 4. **Label** the board with its MAC and the date once every stage says PASS and the final line reads `calibration mask` with bits 07 or more set.
-5. **Radio check.** Put the board next to a hub for 5 minutes: the dashboard shows the node, moisture, EC, soil temperature, air, humidity and lux, and the diag line shows `brd=evt1`. Until `CAL EC` has run, node 0.14.1 and later flag EC as not calibrated (top bit of the value) and the Environment tab shows the feed level as "needs calibration".
+5. **Radio check.** Put the board next to a hub for 5 minutes (a provisioned hub pairs it only after `PAIR` on its serial port, or Add a sensor in the app; then click the board's button): the dashboard shows the node, moisture, EC, soil temperature, air, humidity and lux, and the diag line shows `brd=evt1`. Until `CAL EC` has run, node 0.14.1 and later flag EC as not calibrated (top bit of the value) and the Environment tab shows the feed level as "needs calibration".
 
 ### Stages
 

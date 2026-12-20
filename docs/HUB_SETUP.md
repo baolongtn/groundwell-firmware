@@ -19,7 +19,7 @@ A provisioned hub keeps its identity through settings changes and firmware updat
 3. **Pick the home Wi-Fi and enter its password.** The hub tries it straight away, with its hotspot still up, and the page says "Connected" or why not (password refused, network not found or 5 GHz only, router refused). Fix it and try again on the spot. The phone may drop off the hotspot for a few seconds while the hub moves it to the home network's channel; it rejoins by itself.
 4. **Tap Finish setup.** The hotspot closes, the phone goes back to its own Wi-Fi, and the page opens the app with the hub's code already filled in. Sign in or make an account; the hub joins the customer's garden.
    - If that page closed first (an iPhone closes the "sign in to network" page when the hotspot goes away), open app.groundwellgrows.com on the home Wi-Fi: it shows "Found GW-0001 on your Wi-Fi. Add it?" This works for an hour after setup, while the hub is unclaimed, and only if the phone reaches the internet over IPv4 like the hub. Otherwise, enter the code printed on the sticker.
-5. **Power up each sensor next to the hub.** In the 10 minutes after it powers up, a node links to the hub by itself. From then on its readings go to the app. A node that was powered up earlier: press its reset button near the hub.
+5. **Sensors.** A kit's sensors were paired with its hub at the factory (`provision_hub.py --pair`), so they just need their coin cells: their readings go to the app within a few minutes. To add a sensor later, see "Pairing a sensor" below.
 
 The hub's button (BOOT on the XIAO, or the case button on the EVT1 board) does three things by how long it is held, and acts when it is let go (hub 0.15.6):
 
@@ -40,9 +40,20 @@ Don't flash `merged.bin` onto a hub that's set up: it starts at address 0 and co
 - **On the hub's `/update` page** with `GroundwellHub.ino.bin`. It needs an update password (setup page, More settings).
 - After a `merged.bin` flash, set the hub up again, and provision it again if it had an identity (same CSV row, `--force`).
 
+## Pairing a sensor (hub 0.15.6, node 0.14.2)
+
+A sensor belongs to one hub, the one whose key it holds. Every hub in range hears every sensor, but a provisioned hub only sends the app the sensors paired with it.
+
+- **A sensor pairs only when all of these hold:** it holds no key (new, or factory reset); it is in its 10-minute window after power-up or a click of its button; the hub's pairing is open; and it is next to the hub (signal -65 dBm or stronger, about an arm's length). So with several hubs nearby, the one you opened pairing on, and stand next to, gets it.
+- **Opening pairing:** in the app, Settings > Add a sensor (open for 5 minutes, reaches the hub at its next upload, within about a minute). At the factory or the bench: serial `PAIR [seconds]` (default 600, up to 900), `PAIR STOP` to close. A hub that isn't provisioned keeps pairing open all the time.
+- **A paired sensor stays paired** through restarts, battery changes and updates. No other hub can write its key or update it. To pair it with a different hub: hold its button 10 s (factory reset: it forgets its hub, keeps its calibration), then Add a sensor on the new hub. Or move it on the admin site (below), which needs no button.
+- **Hub status lines:** "not linked: Add a sensor in the app to pair it", "too far to pair (-78 dBm): bring it next to the hub", "linked to another hub: hold its button 10 s to free it, then Add a sensor".
+- **A hub flashed with `merged.bin`** gets a new key, so its old sensors no longer recognise it: hold each one's button 10 s and pair it again.
+- Old nodes (before 0.14.2) still take a key from any hub in their window; the hub itself (0.15.6) no longer writes over a node that holds a key, but a hub on older firmware nearby still can. Update nodes to 0.14.2.
+
 ## Moving a sensor to another hub (hub 0.15.5)
 
-On the admin site, open the old hub, press **Move…** on the node, pick the new hub and leave "Hand the node over by radio" ticked. The pot's plant, name, settings and history move at once. Then, at the node's next broadcast, the old hub proves its own link and writes a one-time key from the cloud into the node, and the new hub proves that key and writes its own. No button press. Both hubs need 0.15.5 or later, and the old hub must still be within Bluetooth range of the node. The admin page shows the hand-over's progress; if it hasn't finished in 24 hours it expires, and the node's reset button next to the new hub links it the usual way. Neither hub's own key ever leaves it; the one-time key is erased in the cloud once the new hub reports success.
+On the admin site, open the old hub, press **Move…** on the node, pick the new hub and leave "Hand the node over by radio" ticked. The pot's plant, name, settings and history move at once. Then, at the node's next broadcast, the old hub proves its own link and writes a one-time key from the cloud into the node, and the new hub proves that key and writes its own. No button press. Both hubs need 0.15.5 or later, and the old hub must still be within Bluetooth range of the node. The admin page shows the hand-over's progress; if it hasn't finished in 24 hours it expires: hold the node's button 10 s, then Add a sensor on the new hub. Neither hub's own key ever leaves it; the one-time key is erased in the cloud once the new hub reports success.
 
 ## What a provisioned hub does differently
 
@@ -52,6 +63,7 @@ On the admin site, open the old hub, press **Move…** on the node, pick the new
 | Cloud login | its own secret | the shared ingest key |
 | Cloud URL | fixed to the GROUNDWELL cloud | set on the setup page |
 | Nodes sent to the cloud | only the ones linked to it | every node it hears |
+| Pairs new sensors | only while pairing is open (app or `PAIR`), close by (0.15.6) | any new sensor close by, any time |
 | Setup page | Wi-Fi only (rest under More settings); Finish opens the app with its code | Wi-Fi, cloud URL, key, hub name; Finish opens the hub's own dashboard |
 | Hotspot | `groundwell-GW-0001`, password on the sticker (and in its QR) | `groundwell-setup-4B64`, password `groundwell` |
 
