@@ -8,6 +8,9 @@
     upload stays as short as before. Wi-Fi sleeps between the router's beacons (max modem sleep, waking every
     third beacon, about 300 ms): the hub page answers a beat slower. Each one is a setting below (HUB_SCAN_*,
     UPLOAD_MS, HUB_CPU_MHZ, HUB_WIFI_PS); /diag shows the values in use.
+  v0.15.6: quieter event records. Records below ACTIVITY_HI (link window, pairing closed, sensor config, transfer
+    progress, the periodic HEALTH line) are compiled out (EVR_MIN_SEV in evr.h; -DEVR_MIN_SEV=0 brings them back),
+    and the ring keeps 48 records instead of 90 (about 7 KB more free RAM for TLS).
   v0.15.6: the button (BOOT, or the EVT1 board's case button SW1) does three things by how long it is held, decided
     when it is let go: click to restart; hold 3 s (the yellow LED blinks once), let go, and the setup hotspot opens
     for 15 minutes, as before; hold 10 s (two blinks), let go, for a factory reset: Wi-Fi, cloud settings and the hub

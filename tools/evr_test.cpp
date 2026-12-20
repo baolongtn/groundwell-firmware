@@ -1,7 +1,10 @@
 // Host test for the hub's event records and operation traces (hub/GroundwellHub/evr.h, v0.13.6).
-//   g++ -std=c++17 -Wall -Wextra -Itools/host -o /tmp/evr_test tools/evr_test.cpp && /tmp/evr_test
+//   g++ -std=c++17 -Wall -Wextra -Itools/host -DEVR_MIN_SEV=0 -o /tmp/evr_test tools/evr_test.cpp && /tmp/evr_test
+//   g++ -std=c++17 -Wall -Wextra -Itools/host -o /tmp/evr_floor tools/evr_test.cpp && /tmp/evr_floor
+// The first build keeps every record and checks the ring; the second (the hub's default, v0.15.6) checks that
+// records below EVR_MIN_SEV are compiled out.
 // Checks: records are numbered and kept across a crash or software restart but not a power cut; the ring keeps
-// the newest 90; routine checks keep only their result; an update's steps are dispatched, confirmed or failed
+// the newest EVR_LEN; routine checks keep only their result; an update's steps are dispatched, confirmed or failed
 // in order; the confirmation at the next check closes the update.
 #include <ctime>
 #include "host/Arduino.h"
@@ -20,6 +23,18 @@ static const Evr &rec(int k) { return evrs.e[(evrs.head - 1 - k + EVR_LEN) % EVR
 static int kept(const char *name) { int n = 0; for (int k = 0; k < evrs.count; k++) if (!strcmp(rec(k).name, name)) n++; return n; }
 
 int main() {
+#if EVR_MIN_SEV > 0
+  memset(&evrs, 0, sizeof evrs); fakeReset = ESP_RST_POWERON; evrInit();
+  evr(M_NODE, S_ACT_LO, "LOW", "dropped");
+  evr(M_HUB, S_DIAG, "LOWER", "dropped");
+  evr(M_WIFI, S_ACT_HI, "MILESTONE", "kept");
+  evr(M_WIFI, S_WARN_HI, "WARN", "kept");
+  bool lo = false; evr(M_NODE, lo ? S_WARN_HI : S_ACT_LO, "RUNTIME", "a run-time severity is checked at run time");
+  check(evrs.count == 2 && kept("LOW") == 0 && kept("LOWER") == 0 && kept("RUNTIME") == 0 && kept("MILESTONE") == 1 && kept("WARN") == 1,
+        "default build: ACTIVITY_LO and DIAGNOSTIC records are dropped, milestones and warnings kept");
+  printf("%d of %d passed\n", passes, passes + fails);
+  return fails ? 1 : 0;
+#endif
   memset(&evrs, 0x5A, sizeof evrs);                // what RAM holds at power-on
   fakeReset = ESP_RST_POWERON;
   evrInit();
@@ -43,7 +58,7 @@ int main() {
   fakeReset = ESP_RST_SW;
   for (int k = 0; k < 150; k++) evr(M_NODE, S_ACT_LO, "X", "record %d", k);
   char oldest[16]; snprintf(oldest, sizeof oldest, "record %d", 150 - EVR_LEN);
-  check(evrs.count == EVR_LEN && !strcmp(rec(0).t, "record 149") && !strcmp(rec(EVR_LEN - 1).t, oldest), "the ring keeps the newest 90");
+  check(evrs.count == EVR_LEN && !strcmp(rec(0).t, "record 149") && !strcmp(rec(EVR_LEN - 1).t, oldest), "the ring keeps the newest EVR_LEN");
   fakeReset = ESP_RST_POWERON;                    // the reset button: memory intact, records kept (v0.13.7)
   evrInit();
   check(evrs.count == EVR_LEN && evrKept == EVR_LEN, "the reset button keeps them, when the memory held");
