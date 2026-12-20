@@ -1,5 +1,18 @@
 /*
-  GROUNDWELL hub v0.15.6
+  GROUNDWELL hub v0.16.0
+  v0.16.0: settings without a flash. The hub's tunable values (intervals, upload period, Wi-Fi and Bluetooth power
+    settings, soil mapping, what the upload carries, its own sensors' timing) are in one table, SETS, with fixed ids
+    and hard limits, and the admin site sets them: "set" in the upload reply ("h|ver|id=value,..."), applied at once,
+    checked against the limits first. A change that could cut the hub off (upload period, scan, Wi-Fi sleep, CPU
+    clock) runs on trial: it stays after two accepted uploads (and a node heard, if nodes were heard before), and goes
+    back to the values before after 20 minutes without them, or after three restarts on trial. The admin site also
+    sets each node's settings: the hub writes them at the node's next broadcast, after proving the link key, and
+    confirms a radio change on a later connection (node 0.15.0+). Every upload carries the hub's settings readback
+    ("hset") and each node's, read at its checks ("nset"), so the admin site shows what is really in force. A node
+    that reports slower than STALE_MS allows counts as offline only after 3 of its own readings. CFG over USB, as on
+    the node. Factory reset puts every setting back to its default.
+    CI: the host tests now stop the build when one fails (a test that didn't compile used to pass), and the packet
+    test stops before the CPU clock code it can't build.
   v0.15.6: power (the hub runs cooler, so the air sensor on the hub board reads less of the hub's own heat).
     Bluetooth listens 40 ms of every 160 ms (25%, was 50%): a node repeats each reading 24 times over 6 s, so a
     reading is still heard about 999 times in 1000 (the hub page's packet counts show it). Uploads every 120 s
@@ -206,6 +219,7 @@
   #define GW_PAGES_GZ 0
 #endif
 #include "gw_hmac.h"
+#include "gw_settings.h"                // settings that change without a flash (v0.16.0, shared with the node)
 #include "node_dfu.h"
 #include "evr.h"                      // event records and operation traces (v0.13.6)
 #include "ota_check.h"                // web update check: is the file a hub app image (host-tested)
@@ -244,9 +258,9 @@ static const size_t FW_PUBKEY_LEN = GW_FW_KEY ? sizeof FW_PUBKEY : 0;
   #define GW_CRASH_TEST 0      // 1 = rollback test build: crashes 20 s after every boot (the GitHub build makes one)
 #endif
 #if GW_CRASH_TEST
-  #define GW_FW_VERSION "0.15.6-crashtest"
+  #define GW_FW_VERSION "0.16.0-crashtest"
 #else
-  #define GW_FW_VERSION "0.15.6"
+  #define GW_FW_VERSION "0.16.0"
 #endif
 static const char *FW_VERSION = GW_FW_VERSION;
 // Optional secrets.h (git-ignored): WIFI_SSID, WIFI_PASS, CLOUD_URL, INGEST_KEY and optionally OTA_PASS.
@@ -283,18 +297,18 @@ static const char *FW_VERSION = GW_FW_VERSION;
 // Soil mapping for factory-calibrated probes, on the probe scale (percent between the unit's air
 // and water readings). Starting values from typical capacitive-probe data in potting mix; replace
 // them with your own lab results (bone-dry mix and freshly drained mix, weighed on a scale).
-static const float SOIL_DRY_PS = 30.0f;          // bone-dry potting mix reads about this on the probe scale
-static const float SOIL_WET_PS = 75.0f;          // potting mix just watered and drained
+static float SOIL_DRY_PS = 30.0f;          // bone-dry potting mix reads about this on the probe scale
+static float SOIL_WET_PS = 75.0f;          // potting mix just watered and drained
 
-static const uint32_t NODE_INTERVAL_MS = 60000; // must match REPORT_MS on the nodes (v0.13: 60 s; v0.9 to v0.12: 30 s; v0.6: 5 s)
-static const uint32_t UPLOAD_MS        = 120000; // every 2 min (v0.15.6, was 60 s): half the TLS handshakes; must stay under the cloud's LATE_S (180 s)
+static uint32_t NODE_INTERVAL_MS = 60000; // must match REPORT_MS on the nodes (v0.13: 60 s; v0.9 to v0.12: 30 s; v0.6: 5 s)
+static uint32_t UPLOAD_MS        = 120000; // every 2 min (v0.15.6, was 60 s): half the TLS handshakes; must stay under the cloud's LATE_S (180 s)
 static const uint32_t DAY_BUCKET_MS    = 5UL * 60 * 1000;
-static const uint32_t STALE_MS         = 300000; // card shows "no signal" after this (5 missed readings at 60 s)
-static const uint32_t CLIMATE_MS       = 60000; // air temp/humidity and light sent to the cloud once a minute per node
-static const uint32_t WIFI_RETRY_MS    = 30000; // Wi-Fi down this long: start the connection over (rescans, picks any mesh point)
-static const uint32_t WIFI_REBOOT_MS   = 30UL * 60 * 1000;   // still down after this: restart the hub, once per outage
-static const uint32_t NET_KICK_MS      = 10UL * 60 * 1000;   // Wi-Fi up but nothing gets through this long: reconnect (v0.13.7)
-static const uint32_t NET_REBOOT_MS    = 30UL * 60 * 1000;   // and still nothing: restart the hub, once until an upload works
+static uint32_t STALE_MS         = 300000; // card shows "no signal" after this (5 missed readings at 60 s)
+static uint32_t CLIMATE_MS       = 60000; // air temp/humidity and light sent to the cloud once a minute per node
+static uint32_t WIFI_RETRY_MS    = 30000; // Wi-Fi down this long: start the connection over (rescans, picks any mesh point)
+static uint32_t WIFI_REBOOT_MS   = 30UL * 60 * 1000;   // still down after this: restart the hub, once per outage
+static uint32_t NET_KICK_MS      = 10UL * 60 * 1000;   // Wi-Fi up but nothing gets through this long: reconnect (v0.13.7)
+static uint32_t NET_REBOOT_MS    = 30UL * 60 * 1000;   // and still nothing: restart the hub, once until an upload works
 static const uint32_t SETUP_AFTER_MS   = 3UL * 60 * 1000;    // no Wi-Fi this long after power-up: open the setup hotspot too
 static const uint32_t SETUP_OPEN_MS    = 15UL * 60 * 1000;   // hotspot opened with the BOOT button stays this long
 static const uint32_t TRIAL_MIN_MS     = 10UL * 60 * 1000;   // a new firmware must run this long (plus the checks) to be kept
@@ -303,11 +317,11 @@ static const uint32_t WATCHDOG_MS      = 60000;              // the main loop mu
 static const uint32_t SCAN_CLEAR_MS    = 10000;              // empty the Bluetooth library's list of devices heard this often (v0.12.1)
 static const int      SETUP_BTN_PIN    = BOOT_PIN;           // the BOOT button (GPIO 9 on the ESP32-C6)
 // Power (v0.15.6). Revert any one by setting it back to the old value in brackets.
-static const uint16_t HUB_SCAN_INTERVAL_MS = 160;            // Bluetooth scan period (160)
-static const uint16_t HUB_SCAN_WINDOW_MS   = 40;             // listening time per period: 25% duty (80 = 50%)
-static const uint32_t HUB_CPU_MHZ          = 80;             // CPU clock between uploads; 0 = leave it at 160 (0)
+static uint16_t HUB_SCAN_INTERVAL_MS = 160;            // Bluetooth scan period (160)
+static uint16_t HUB_SCAN_WINDOW_MS   = 40;             // listening time per period: 25% duty (80 = 50%)
+static uint32_t HUB_CPU_MHZ          = 80;             // CPU clock between uploads; 0 = leave it at 160 (0)
 static const uint32_t HUB_CPU_FAST_MHZ     = 160;            // during an upload or a firmware download
-static const wifi_ps_type_t HUB_WIFI_PS    = WIFI_PS_MAX_MODEM;   // Wi-Fi sleep between beacons (WIFI_PS_MIN_MODEM)
+static uint8_t  HUB_WIFI_PS          = WIFI_PS_MAX_MODEM;   // Wi-Fi sleep between beacons (WIFI_PS_MIN_MODEM); a wifi_ps_type_t
 static const int      SETUP_BTN2_PIN   = D9;                 // the case button (SW1) on the EVT1 board; free and pulled up on a bare XIAO
 // ========================================================
 
@@ -416,6 +430,17 @@ int cHead = 0, cCount = 0;
 LightRec lightQ[LIGHT_LEN];
 int lHead = 0, lCount = 0;
 struct Hand { bool used; char op; char mac[18]; uint8_t key[16]; uint32_t id; };   // a hand-over asked for by the cloud (v0.15.5)
+struct NodeWant { bool used; char mac[18]; uint16_t ver; char items[320]; };   // settings the cloud wants on a node (v0.16.0)
+struct NodeSetSt {                                // what the hub last read back from a node's settings (v0.16.0)
+  char rb[400];                                   // the node's readback ("v=7;t=0;...;c=1:60,..."), as it sent it
+  uint32_t rbAt;                                  // when (millis, 0 = never)
+  char note[72];                                  // the hub's own word on it ("refused: ...", "no settings in 0.14.2")
+  bool dirty;                                     // not reported to the cloud yet
+  uint32_t sentAt;                                // rbAt of the readback in the upload in flight
+  uint32_t repMs;                                 // its report_s from the readback (0 = not known): a slow node isn't "offline"
+};
+NodeSetSt nodeSet[MAX_NODES];                     // per node, kept out of Node (the packet tests copy Node)
+NodeWant nodeWant[MAX_NODES];
 struct HandDone { uint32_t id; char res; };      // its result, until an upload reports it
 struct SoilRec {         // one queued soil EC reading for the cloud (EVT1 boards)
   uint32_t ts;
@@ -593,7 +618,7 @@ static bool nodeMayTakeSlot(const char *mac) {
 // and "pair":0 to close it) or the serial command PAIR (the factory, tools/provision_hub.py --pair). A node that
 // already holds a key is never written to: its own hub proves it, a hand-over moves it, and a 10 s hold of its
 // button (factory reset) frees it. A hub without its own identity (a bench hub) keeps pairing open all the time.
-static const int8_t   PAIR_RSSI_MIN  = -65;          // dBm: within about an arm's length of the hub
+static int8_t   PAIR_RSSI_MIN  = -65;          // dBm: within about an arm's length of the hub
 static const uint32_t PAIR_MAX_S     = 900;          // longest window anyone can open
 static uint32_t pairUntil = 0;                       // millis(); 0 = closed
 static bool pairFromCloud = false;                   // opened by the app: the app may also close it
@@ -846,6 +871,8 @@ struct CpuBoost {
 };
 
 // ---------------- cloud upload ----------------
+// How long a node may stay quiet before it counts as offline: STALE_MS, or 3 of its own readings if it reports slower.
+static uint32_t staleFor(int i) { uint32_t r = nodeSet[i].repMs; return r && 3 * r > STALE_MS ? 3 * r : STALE_MS; }
 static void applyCloudCfg(const String &resp);
 static void cloudFwParse(const String &r);          // v0.14.0: updates from the cloud
 static void fwReport(String &b);
@@ -861,16 +888,27 @@ static void uploadBatch() {
   nc = cCount < 100 ? cCount : 100;
   nl = lCount < 100 ? lCount : 100;
   ns = sCount < 100 ? sCount : 100;
+  // upload_mask (v0.16.0): a kind left out is dropped from its queue as if sent, so the queue never fills with it.
+  int dropNc = (UP_MASK & 1) ? 0 : cCount, dropNl = (UP_MASK & 2) ? 0 : lCount, dropNs = (UP_MASK & 4) ? 0 : sCount;
+  if (dropNc) nc = 0;
+  if (dropNl) nl = 0;
+  if (dropNs) ns = 0;
+  if (dropNc || dropNl || dropNs) {
+    cHead = (cHead + dropNc) % CLIM_LEN; cCount -= dropNc;
+    lHead = (lHead + dropNl) % LIGHT_LEN; lCount -= dropNl;
+    sHead = (sHead + dropNs) % SOIL_LEN; sCount -= dropNs;
+  }
   if (n == 0 && nc == 0 && nl == 0 && ns == 0) {
     xSemaphoreGive(lock);
     return;                                           // the device list is emptied every 10 s in loop()
   }
   int nSens = 0;
   for (int i = 0; i < MAX_SENSORS; i++) if (sensors[i].used) nSens++;
-  body.reserve(200 + nSens * 220 + n * 44 + nc * 48 + nl * 40 + ns * 44);
+  body.reserve(700 + nSens * 220 + n * 44 + nc * 48 + nl * 40 + ns * 44);   // 700: room for the settings readback (v0.16.0)
   body += "{\"hub\":\""; body += hubId; body += '"';
   fwReport(body);                                   // v0.14.0: versions and update state for the cloud dashboard
   handReport(body);                                 // v0.15.5: hand-over results
+  setReport(body);                                  // v0.16.0: settings in force, the hub's and the nodes' read since the last report
   if (mineOnlyMode && pairLeftS()) { body += ",\"pair\":"; body += pairLeftS(); }   // v0.15.6: the app shows "your hub is listening"
   body += ",\"sensors\":[";
   bool first = true;
@@ -889,9 +927,9 @@ static void uploadBatch() {
     body += ",\"wet\":"; body += s.wet;
     body += ",\"thr\":"; body += s.thr;
     body += ",\"volt\":"; body += String(nd.volt, 3);
-    if (nd.hasAir) { body += ",\"temp\":"; body += String(nd.tempC, 1); body += ",\"rh\":"; body += String(nd.rh, 1); }
-    if (nd.hasLux) { body += ",\"lux\":"; body += String(nd.lux, 1); }
-    if (nd.hasUV && millis() - nd.uvAt < 5 * STALE_MS) { body += ",\"uv\":"; body += String(nd.uv, 1); }
+    if (nd.hasAir && (UP_MASK & 1)) { body += ",\"temp\":"; body += String(nd.tempC, 1); body += ",\"rh\":"; body += String(nd.rh, 1); }
+    if (nd.hasLux && (UP_MASK & 2)) { body += ",\"lux\":"; body += String(nd.lux, 1); }
+    if (nd.hasUV && (UP_MASK & 8) && millis() - nd.uvAt < 5 * staleFor(s.node)) { body += ",\"uv\":"; body += String(nd.uv, 1); }
     body += ",\"rssi\":"; body += nd.rssi;
     body += '}';
   }
@@ -1005,7 +1043,7 @@ static void uploadBatch() {
   if (code == -100) Serial.println("  skipped: too little free memory for a secure connection");
   else if (code < 0) Serial.printf("  %s%s\n", HTTPClient::errorToString(code).c_str(), tlsErr[0] ? (String(" / TLS: ") + tlsErr).c_str() : "");
   if (reply.length()) applyCloudCfg(reply);
-  if (code == 200) { handReported(); applyCloudHand(reply); applyCloudPair(reply); }
+  if (code == 200) { handReported(); setReported(); applyCloudHand(reply); applyCloudPair(reply); applyCloudSet(reply); }
   if (code == 200) cloudFwParse(reply);            // the release asked for on the dashboard, if any (v0.14.0)
 }
 
@@ -1063,14 +1101,14 @@ static void handleLive() {
     j += ",\"wet\":"; j += s.wet;
     j += ",\"thr\":"; j += s.thr;
     j += ",\"volt\":"; j += String(nd.volt, 2);
-    j += ",\"air\":"; j += (nd.hasAir && now - nd.airAt < 5 * STALE_MS) ? "true" : "false";
+    j += ",\"air\":"; j += (nd.hasAir && now - nd.airAt < 5 * staleFor(s.node)) ? "true" : "false";
     j += ",\"temp\":"; j += String(nd.tempC, 1);
     j += ",\"rh\":"; j += String(nd.rh, 0);
-    j += ",\"luxOk\":"; j += (nd.hasLux && now - nd.luxAt < 5 * STALE_MS) ? "true" : "false";
+    j += ",\"luxOk\":"; j += (nd.hasLux && now - nd.luxAt < 5 * staleFor(s.node)) ? "true" : "false";
     j += ",\"lux\":"; j += String(nd.lux, 0);
-    j += ",\"uv\":"; j += (nd.hasUV && now - nd.uvAt < 5 * STALE_MS) ? String(nd.uv, 1) : String("null");
-    j += ",\"ec\":"; j += (nd.hasEC && now - nd.ecAt < 5 * STALE_MS) ? String(nd.ec) : String("null");
-    j += ",\"soilC\":"; j += (nd.hasSoilT && now - nd.ecAt < 5 * STALE_MS) ? String(nd.soilC, 1) : String("null");
+    j += ",\"uv\":"; j += (nd.hasUV && now - nd.uvAt < 5 * staleFor(s.node)) ? String(nd.uv, 1) : String("null");
+    j += ",\"ec\":"; j += (nd.hasEC && now - nd.ecAt < 5 * staleFor(s.node)) ? String(nd.ec) : String("null");
+    j += ",\"soilC\":"; j += (nd.hasSoilT && now - nd.ecAt < 5 * staleFor(s.node)) ? String(nd.soilC, 1) : String("null");
     j += ",\"brssi\":"; j += nd.rssi;
     j += ",\"ageS\":"; j += sinceMs(now, nd.lastSeen) / 1000;
     j += ",\"loss\":"; j += tot ? String(100.0f * nd.lost / tot, 1) : String("0");
@@ -1094,7 +1132,7 @@ static void handleLive() {
       if (probes.length()) probes += ", ";
       for (const char *c = sensors[k].name; *c; c++) if (*c != '"' && *c != '\\') probes += *c;
     }
-    bool fresh = now - nd.lastSeen < 5 * STALE_MS;
+    bool fresh = now - nd.lastSeen < 5 * staleFor(i);
     j += "{\"mac\":\""; j += nd.mac;
     j += "\",\"probes\":\""; j += probes;
     j += "\",\"local\":"; j += nd.local ? "true" : "false";
@@ -1363,6 +1401,293 @@ static void handReported() {                       // the upload with them was a
   xSemaphoreGive(lock);
 }
 
+// ---------------- settings without a flash (v0.16.0) ----------------
+// The hub's own tunable values (gw_settings.h), and the pipe for the nodes' ones. The cloud's admin site keeps what each
+// device should have, as a version and a list of overrides, and sends it in the upload reply until the device reports
+// that version in force:
+//   "set":"h|12|2=180,7=200;AA:BB:CC:DD:EE:FF|7|1=300,6=8"   h: this hub; a MAC: that node (written at its next broadcast)
+//   "setq":"AA:BB:CC:DD:EE:FF,h"                             read these back now (the admin site's "Read back")
+// The upload says what is in force: "hset":"<readback>" for the hub, "nset":[["MAC","<readback>",ageS,"note"],...]
+// for each node read since the last report. Readback text, the same on both: "v=7;t=0;pv=6;rv=0;ev=0;e=;b=evt1;x=0;c=1:60,...".
+// A hub change that could cut it off from the cloud runs on trial: two accepted uploads (and a node heard, if it heard
+// nodes before) within SET_TRIAL_MS, or it goes back to the values before. Three restarts on trial also send it back.
+static uint8_t UP_MASK = 15;                        // what the upload carries besides moisture: 1 air, 2 light, 4 soil EC, 8 UV
+static const GwSet SETS[] = {
+  // id key                type     variable               scale    min     max     default  flags
+  {1,  "node_ivl_s",       GWS_U32, &NODE_INTERVAL_MS,     1000,    5,      3600,   60,      GWS_INT},
+  {2,  "upload_s",         GWS_U32, &UPLOAD_MS,            1000,    30,     900,    120,     GWS_RADIO | GWS_INT},
+  {3,  "stale_s",          GWS_U32, &STALE_MS,             1000,    60,     7200,   300,     GWS_INT},
+  {4,  "climate_s",        GWS_U32, &CLIMATE_MS,           1000,    10,     3600,   60,      GWS_INT},
+  {5,  "soil_dry_ps",      GWS_F32, &SOIL_DRY_PS,          1,       0,      100,    30,      0},
+  {6,  "soil_wet_ps",      GWS_F32, &SOIL_WET_PS,          1,       0,      100,    75,      0},
+  {7,  "scan_ivl_ms",      GWS_U16, &HUB_SCAN_INTERVAL_MS, 1,       20,     1000,   160,     GWS_RADIO | GWS_INT},
+  {8,  "scan_win_ms",      GWS_U16, &HUB_SCAN_WINDOW_MS,   1,       10,     1000,   40,      GWS_RADIO | GWS_INT},
+  {9,  "cpu_mhz",          GWS_U32, &HUB_CPU_MHZ,          1,       0,      160,    80,      GWS_RADIO | GWS_INT},
+  {10, "wifi_ps",          GWS_U8,  &HUB_WIFI_PS,          1,       0,      2,      2,       GWS_RADIO | GWS_INT},
+  {11, "wifi_retry_s",     GWS_U32, &WIFI_RETRY_MS,        1000,    10,     600,    30,      GWS_INT},
+  {12, "wifi_reboot_min",  GWS_U32, &WIFI_REBOOT_MS,       60000,   5,      240,    30,      GWS_INT},
+  {13, "net_kick_min",     GWS_U32, &NET_KICK_MS,          60000,   2,      120,    10,      GWS_INT},
+  {14, "net_reboot_min",   GWS_U32, &NET_REBOOT_MS,        60000,   5,      240,    30,      GWS_INT},
+  {15, "check_h",          GWS_U32, &CHECK_EVERY_MS,       3600000, 1,      168,    24,      GWS_INT},
+  {16, "update_min_v",     GWS_F32, &UPDATE_MIN_V,         1,       2.4f,   3.2f,   2.7f,    0},
+  {17, "pair_rssi",        GWS_I8,  &PAIR_RSSI_MIN,        1,       -90,    -30,    -65,     GWS_INT},
+  {18, "upload_mask",      GWS_U8,  &UP_MASK,              1,       0,      15,     15,      GWS_INT},
+  // The hub's own sensors (local_sensors.h, a hub board or wired probes)
+  {30, "own_report_s",     GWS_U32, &REPORT_MS,            1000,    5,      3600,   60,      GWS_INT},
+  {31, "own_cap_settle_ms",GWS_U16, &CAP_SETTLE_MS,        1,       20,     1000,   150,     GWS_RECAL | GWS_INT},
+  {32, "own_oversample",   GWS_U8,  &OVERSAMPLE,           1,       1,      64,     64,      GWS_INT},
+  {33, "own_air_jump_c",   GWS_F32, &AIR_JUMP_C,           1,       0.5f,   20,     3.0f,    0},
+  {34, "own_air_jump_rh",  GWS_F32, &AIR_JUMP_RH,          1,       2,      50,     15.0f,   0},
+  {35, "own_air_confirm_c",GWS_F32, &AIR_CONFIRM_C,        1,       0.2f,   10,     1.5f,    0},
+  {36, "own_air_confirm_rh",GWS_F32,&AIR_CONFIRM_RH,       1,       1,      30,     6.0f,    0},
+  {37, "own_ldr_r10_ohm",  GWS_F32, &LDR_R10_OHMS,         1,       10000,  300000, 75000,   GWS_RECAL},
+  {38, "own_ldr_gamma",    GWS_F32, &LDR_GAMMA,            1,       0.4f,   1.2f,   0.8f,    GWS_RECAL},
+  {39, "own_ec_flips",     GWS_U8,  &EC_FLIPS,             1,       2,      128,    32,      GWS_RECAL | GWS_INT},
+  {40, "own_ec_settle_us", GWS_U16, &EC_SETTLE_US,         1,       5,      1000,   20,      GWS_RECAL | GWS_INT},
+};
+static const int N_SETS = sizeof SETS / sizeof SETS[0];
+static const uint32_t SET_TRIAL_MS = 20UL * 60 * 1000;
+static const uint8_t  SET_TRIAL_BOOTS = 3;
+Preferences setPrefs;                               // namespace "gwset": the record ("rec") and restarts on trial ("tb")
+static GwsRec setRec;
+static bool setCorrupt = false, hubSetDirty = true;
+static char setErr[48] = "";
+static uint32_t setTrialAt = 0, setTrialOk0 = 0, setTrialFresh0 = 0;
+static bool setTrialNodes = false;                  // nodes were heard before the change: one must be heard after it too
+static int nwSent = 0;                              // node readbacks in the upload in flight
+static uint32_t nsetFullAt = 0;                     // last time every node's readback went up (every 30 min)
+
+static const char *setCross(const GwsList &l) {
+  auto val = [&](uint8_t id) -> float { int k = gwsFind(l, id); const GwSet *s = gwsById(SETS, N_SETS, id); return k >= 0 ? l.v[k] : (s ? s->def : NAN); };
+  if (val(8) > val(7)) return "8 scan_win_ms can't be longer than scan_ivl_ms";
+  float c = val(9);
+  if (c != 0 && c != 80 && c != 160) return "9 cpu_mhz must be 0, 80 or 160";
+  if (val(5) >= val(6)) return "5 soil_dry_ps must be below soil_wet_ps";
+  if (val(13) >= val(14)) return "13 net_kick_min must be shorter than net_reboot_min";
+  if (val(3) < 2 * val(1)) return "3 stale_s should be at least 2 x node_ivl_s";
+  return nullptr;
+}
+
+static void setLiveApply() {                        // the settings that need a call to take effect now
+  if (cpuBoosts == 0) setCpuFrequencyMhz(HUB_CPU_MHZ ? HUB_CPU_MHZ : HUB_CPU_FAST_MHZ);
+  if (WiFi.getMode() & WIFI_STA) WiFi.setSleep((wifi_ps_type_t)HUB_WIFI_PS);
+  if (scan) { scan->setInterval(HUB_SCAN_INTERVAL_MS); scan->setWindow(HUB_SCAN_WINDOW_MS); }   // in force at the scan's next start (each upload)
+  xSemaphoreTake(lock, portMAX_DELAY);
+  for (int i = 0; i < MAX_SENSORS; i++) if (sensors[i].used && sensors[i].fcal) applyMode(sensors[i], true);   // soil mapping defaults
+  xSemaphoreGive(lock);
+}
+
+static bool setSave() { gwsSeal(setRec); return setPrefs.putBytes("rec", &setRec, sizeof setRec) == sizeof setRec; }
+
+static void setLoad() {                             // at start, before Wi-Fi and the scan (setup)
+  setPrefs.begin("gwset", false);
+  GwsRec r;
+  bool there = setPrefs.isKey("rec") && setPrefs.getBytesLength("rec") == sizeof r && setPrefs.getBytes("rec", &r, sizeof r) == sizeof r;
+  if (there && gwsValid(r)) setRec = r; else { setCorrupt = there; gwsBlank(setRec); }
+  char why[48];
+  if (!gwsValidate(SETS, N_SETS, setRec.cur, why, sizeof why) || setCross(setRec.cur)) { setCorrupt = true; gwsBlank(setRec); }
+  if (setRec.trial) {                               // restarted on trial: three of those and the change goes back
+    uint8_t tb = setPrefs.getUChar("tb", 0) + 1;
+    setPrefs.putUChar("tb", tb);
+    if (tb >= SET_TRIAL_BOOTS) {
+      setRec.revVer = setRec.ver; setRec.cur = setRec.prev; setRec.ver = setRec.prevVer; setRec.trial = 0;
+      setSave(); setPrefs.putUChar("tb", 0);
+      evr(M_HUB, S_WARN_HI, "SET_REVERT", "Settings v%u rolled back to v%u: %u restarts on trial", setRec.revVer, setRec.ver, tb);
+    }
+  }
+  gwsApply(SETS, N_SETS, setRec.cur);
+  if (setRec.trial) { setTrialAt = millis(); setTrialOk0 = uploadsOk; setTrialFresh0 = freshTotal; setTrialNodes = false; }
+  if (setCorrupt) evr(M_HUB, S_WARN_HI, "SET_DAMAGED", "Settings record failed its check: running on defaults");
+}
+
+// Make l the overrides in force. trial: from the cloud. ver 0: typed over USB. nullptr, or why it was refused.
+static const char *setCommit(GwsList l, uint16_t ver, bool trial) {
+  static char why[48];
+  if (!gwsValidate(SETS, N_SETS, l, why, sizeof why)) return why;
+  const char *x = setCross(l);
+  if (x) { strlcpy(why, x, sizeof why); return why; }
+  bool radio = gwsChanged(SETS, N_SETS, setRec.cur, l, GWS_RADIO);
+  if (trial && radio) {
+    if (!setRec.trial) { setRec.prev = setRec.cur; setRec.prevVer = setRec.ver; }
+    setRec.trial = 1;
+    uint32_t now = millis();
+    bool heard = false;
+    xSemaphoreTake(lock, portMAX_DELAY);
+    for (int i = 0; i < MAX_NODES; i++) if (nodes[i].used && !nodes[i].local && sinceMs(now, nodes[i].lastSeen) < 600000) heard = true;
+    xSemaphoreGive(lock);
+    setTrialAt = now; setTrialOk0 = uploadsOk; setTrialFresh0 = freshTotal; setTrialNodes = heard;
+    setPrefs.putUChar("tb", 0);
+  } else if (!setRec.trial) { setRec.prev = l; setRec.prevVer = ver; }
+  setRec.cur = l; setRec.ver = ver;
+  gwsApply(SETS, N_SETS, setRec.cur);
+  setLiveApply();
+  setSave();
+  hubSetDirty = true;
+  return nullptr;
+}
+
+static void setTrialLoop() {                        // from loop(): keep or roll back a change on trial
+  if (!setRec.trial) return;
+  bool ups = uploadsOk - setTrialOk0 >= 2, heard = !setTrialNodes || freshTotal != setTrialFresh0;
+  if (ups && heard) {
+    setRec.trial = 0; setRec.prev = setRec.cur; setRec.prevVer = setRec.ver;
+    setSave(); setPrefs.putUChar("tb", 0); hubSetDirty = true;
+    evr(M_HUB, S_ACT_HI, "SET_KEPT", "Settings v%u kept: uploads%s still get through", setRec.ver, setTrialNodes ? " and nodes" : "");
+  } else if (millis() - setTrialAt >= SET_TRIAL_MS) {
+    setRec.revVer = setRec.ver; setRec.cur = setRec.prev; setRec.ver = setRec.prevVer; setRec.trial = 0;
+    gwsApply(SETS, N_SETS, setRec.cur); setLiveApply();
+    setSave(); setPrefs.putUChar("tb", 0); hubSetDirty = true;
+    evr(M_HUB, S_WARN_HI, "SET_REVERT", "Settings v%u rolled back to v%u: %s in 20 min", setRec.revVer, setRec.ver, ups ? "no node heard" : "fewer than 2 uploads got through");
+  }
+}
+
+static size_t setText(char *out, size_t cap) {
+  int k = snprintf(out, cap, "v=%u;t=%u;pv=%u;rv=%u;ev=%u;e=%s;b=hub;x=%d;c=", setRec.ver, setRec.trial, setRec.prevVer, setRec.revVer,
+                   setRec.errVer, setErr, setCorrupt ? 1 : 0);
+  if (k < 0 || (size_t)k >= cap) return 0;
+  return k + gwsDump(SETS, N_SETS, out + k, cap - k);
+}
+
+// A number after "key=" in a readback ("v=7;t=0;..."), or -1.
+static long rbNum(const char *rb, const char *key) {
+  size_t n = strlen(key);
+  for (const char *p = rb; p && *p; p = strchr(p, ';') ? strchr(p, ';') + 1 : nullptr)
+    if (!strncmp(p, key, n) && p[n] == '=') return atol(p + n + 1);
+  return -1;
+}
+
+static NodeWant *wantFor(const char *mac) { for (NodeWant &w : nodeWant) if (w.used && !strcmp(w.mac, mac)) return &w; return nullptr; }
+
+// "set" and "setq" in the upload reply.
+static void applyCloudSet(const String &resp) {
+  int a = resp.indexOf("\"set\":\"");
+  bool seen[MAX_NODES] = {false};
+  bool any = a >= 0;
+  if (any) {
+    a += 7;
+    int b = resp.indexOf('"', a);
+    String all = b > a ? resp.substring(a, b) : String();
+    int start = 0;
+    while (start < (int)all.length()) {
+      int end = all.indexOf(';', start);
+      if (end < 0) end = all.length();
+      String it = all.substring(start, end);
+      start = end + 1;
+      int p1 = it.indexOf('|'), p2 = it.indexOf('|', p1 + 1);
+      if (p1 < 1 || p2 < 0) continue;
+      String who = it.substring(0, p1), items = it.substring(p2 + 1);
+      long ver = it.substring(p1 + 1, p2).toInt();
+      if (ver < 1 || ver > 65535) continue;
+      if (who == "h") {
+        if (ver == setRec.ver || ver == setRec.revVer || ver == setRec.errVer) continue;   // in force, or tried and refused
+        GwsList l;
+        const char *why = gwsParse(items.c_str(), l) ? setCommit(l, (uint16_t)ver, true) : "the list didn't parse";
+        if (why) {
+          strlcpy(setErr, why, sizeof setErr); setRec.errVer = (uint16_t)ver; setSave(); hubSetDirty = true;
+          evr(M_HUB, S_WARN_HI, "SET_REFUSED", "Settings v%ld from the cloud refused: %s", ver, why);
+        } else {
+          setErr[0] = 0;
+          evr(M_HUB, S_CMD, "SET_APPLIED", "Settings v%ld from the cloud in force%s", ver, setRec.trial ? " (on trial)" : "");
+        }
+        continue;
+      }
+      who.toUpperCase();
+      if (who.length() != 17 || items.length() >= sizeof nodeWant[0].items) continue;
+      xSemaphoreTake(lock, portMAX_DELAY);
+      int ni = findNode(who.c_str(), false);
+      NodeWant *w = wantFor(who.c_str());
+      if (!w) for (NodeWant &x : nodeWant) if (!x.used) { w = &x; break; }
+      if (w) {
+        bool changed = !w->used || w->ver != ver || strcmp(w->items, items.c_str());
+        w->used = true; strlcpy(w->mac, who.c_str(), sizeof w->mac); w->ver = (uint16_t)ver; strlcpy(w->items, items.c_str(), sizeof w->items);
+        if (ni >= 0) { seen[ni] = true; if (changed) nodes[ni].nextCheckAt = 0; }   // at its next broadcast
+        if (changed) evr(M_NODE, S_CMD, "SET_ASKED", "Cloud: settings v%ld for node %s", ver, w->mac);
+      }
+      xSemaphoreGive(lock);
+    }
+  }
+  // A node the cloud no longer lists has what the cloud wants: forget the request.
+  xSemaphoreTake(lock, portMAX_DELAY);
+  for (NodeWant &w : nodeWant) if (w.used) {
+    int ni = findNode(w.mac, false);
+    if (ni < 0 || !seen[ni]) w.used = false;
+  }
+  xSemaphoreGive(lock);
+  int q = resp.indexOf("\"setq\":\"");
+  if (q >= 0) {
+    q += 8;
+    int e = resp.indexOf('"', q);
+    String list = e > q ? resp.substring(q, e) : String();
+    list.toUpperCase();
+    if (list.indexOf('H') == 0 || list.indexOf(",H") >= 0) hubSetDirty = true;
+    xSemaphoreTake(lock, portMAX_DELAY);
+    for (int i = 0; i < MAX_NODES; i++) if (nodes[i].used && !nodes[i].local && list.indexOf(nodes[i].mac) >= 0) { nodes[i].nextCheckAt = 0; nodes[i].asked = true; }
+    xSemaphoreGive(lock);
+  }
+}
+
+static void setReport(String &body) {               // under the lock (the upload snapshot)
+  char b[420];
+  setText(b, sizeof b);
+  body += ",\"hset\":\""; body += b; body += '"';
+  uint32_t now = millis();
+  bool full = !nsetFullAt || now - nsetFullAt > 30UL * 60 * 1000;
+  int n = 0;
+  for (int i = 0; i < MAX_NODES; i++) {
+    NodeSetSt &st = nodeSet[i];
+    st.sentAt = 0;
+    if (!nodes[i].used || nodes[i].local || !(st.rbAt || st.note[0]) || !(st.dirty || full) || !nodeToCloud(nodes[i])) continue;
+    body += n++ ? "," : ",\"nset\":[";
+    body += "[\""; body += nodes[i].mac; body += "\",\""; body += st.rb; body += "\",";
+    body += st.rbAt ? (long)(sinceMs(now, st.rbAt) / 1000) : -1L; body += ",\""; body += st.note; body += "\"]";
+    st.sentAt = st.rbAt | 1;
+  }
+  if (n) body += ']';
+  if (full) nsetFullAt = now | 1;
+  nwSent = n;
+}
+static void setReported() {                         // the upload with them was accepted
+  xSemaphoreTake(lock, portMAX_DELAY);
+  for (NodeSetSt &st : nodeSet) if (st.sentAt && st.sentAt == (st.rbAt | 1)) st.dirty = false;
+  xSemaphoreGive(lock);
+  hubSetDirty = false;
+}
+
+// CFG over USB, as on the node. Version 0: a hub the cloud manages gets the cloud's values back at the next upload.
+static void cfgCommand(const char *arg) {
+  while (*arg == ' ') arg++;
+  if (!*arg || !strcasecmp(arg, "SHOW")) {
+    Serial.printf("CFG version=%u trial=%u previous=%u rolled_back=%u refused=%u%s\n", setRec.ver, setRec.trial, setRec.prevVer, setRec.revVer,
+                  setRec.errVer, setCorrupt ? " (record was damaged: defaults)" : "");
+    for (int i = 0; i < N_SETS; i++) {
+      const GwSet &s = SETS[i];
+      char v[16], d[16], lo[16], hi[16];
+      gwsFmt(v, sizeof v, gwsGet(s)); gwsFmt(d, sizeof d, s.def); gwsFmt(lo, sizeof lo, s.min); gwsFmt(hi, sizeof hi, s.max);
+      Serial.printf("CFG %-18s id=%-3u value=%-8s default=%-8s min=%s max=%s%s%s\n", s.key, s.id, v, d, lo, hi,
+                    gwsFind(setRec.cur, s.id) >= 0 ? " changed" : "", (s.flags & GWS_RADIO) ? " trial" : "");
+    }
+    for (NodeWant &w : nodeWant) if (w.used) Serial.printf("CFG node %s wants v%u: %s\n", w.mac, w.ver, w.items[0] ? w.items : "(all defaults)");
+    Serial.println("CFG OK");
+    return;
+  }
+  GwsList l = setRec.cur;
+  char key[24] = "", val[20] = "";
+  if (!strcasecmp(arg, "DEFAULTS")) l.n = 0;
+  else {
+    bool def = sscanf(arg, "DEFAULT %23s", key) == 1 || sscanf(arg, "default %23s", key) == 1;
+    if (!def && sscanf(arg, "%*s %23s %19s", key, val) != 2) { Serial.println("CFG FAIL reason=usage: CFG | CFG SET <key> <value> | CFG DEFAULT <key> | CFG DEFAULTS"); return; }
+    const GwSet *s = gwsByKey(SETS, N_SETS, key);
+    if (!s && atoi(key) > 0) s = gwsById(SETS, N_SETS, (uint8_t)atoi(key));
+    if (!s) { Serial.printf("CFG FAIL reason=unknown setting %s\n", key); return; }
+    if (def) gwsDelIn(l, s->id);
+    else { char *e; float v = strtof(val, &e); if (*e) { Serial.printf("CFG FAIL reason=not a number: %s\n", val); return; } gwsSetIn(l, s->id, v); }
+  }
+  const char *why = setCommit(l, 0, false);
+  if (why) { Serial.printf("CFG FAIL reason=%s\n", why); return; }
+  if (setRec.trial) { setRec.trial = 0; setRec.prev = setRec.cur; setRec.prevVer = 0; setSave(); }
+  Serial.println("CFG SAVED OK");
+}
+
 // The last 4 hex digits of the Wi-Fi address ("4B64"): the hotspot name and a new hub's default cloud name.
 static String macTail(bool upper) {
   uint8_t m[6] = {0};
@@ -1487,6 +1812,7 @@ static void factoryReset() {
   static const char *keys[] = {"ssid", "pass", "url", "key", "otapw", "hubid", "hubsens"};
   for (const char *k : keys) if (cfgPrefs.isKey(k)) cfgPrefs.remove(k);
   prefs.clear();                                   // namespace "groundwell": the hub page's node settings
+  setPrefs.clear();                                // namespace "gwset": settings from the admin site back to their defaults (v0.16.0)
 }
 static void buttonRestart(bool wipe) {
   if (otaBusy || jobBusy) {                        // never cut a firmware write short; try again when it's done
@@ -2546,11 +2872,12 @@ static const char *GW_NONCE = "6a1c0003-5f2b-4c1e-9d55-67726f756e64";
 static const char *GW_AUTH  = "6a1c0004-5f2b-4c1e-9d55-67726f756e64";
 static const char *GW_KEY   = "6a1c0005-5f2b-4c1e-9d55-67726f756e64";
 static const char *GW_DIAG  = "6a1c0006-5f2b-4c1e-9d55-67726f756e64";
+static const char *GW_SET   = "6a1c0007-5f2b-4c1e-9d55-67726f756e64";   // node 0.15.0+: settings (gw_settings.h)
 static const char *DFU_SVC  = "00001530-1212-efde-1523-785feabcd123";
 static const char *DFU_CTRL = "00001531-1212-efde-1523-785feabcd123";
 static const char *DFU_PKT  = "00001532-1212-efde-1523-785feabcd123";
-static const uint32_t CHECK_EVERY_MS = 24UL * 3600 * 1000;
-static const float    UPDATE_MIN_V   = 2.7f;      // below this a coin cell may sag mid-update: wait
+static uint32_t CHECK_EVERY_MS = 24UL * 3600 * 1000;
+static float    UPDATE_MIN_V   = 2.7f;      // below this a coin cell may sag mid-update: wait
 static const uint32_t JOB_MAX_MS     = 8UL * 60 * 1000;
 static const uint8_t  ADV_BURST_COPIES = 24;     // a node repeats each reading every 250 ms for 6 s (node sketch: ADV_INTERVAL_MS, ADV_BURST_S)
 
@@ -2754,6 +3081,96 @@ static uint32_t nodeTransfer(int i, const char *mac, uint8_t type, bool small) {
   return 45000;                                    // check its new version (and link it) on a later burst
 }
 
+// ---------------- node settings over Bluetooth (v0.16.0) ----------------
+static void setNote(int i, const char *fmt, ...) {
+  char b[sizeof nodeSet[0].note];
+  va_list ap; va_start(ap, fmt); vsnprintf(b, sizeof b, fmt, ap); va_end(ap);
+  xSemaphoreTake(lock, portMAX_DELAY);
+  if (strcmp(nodeSet[i].note, b)) { strlcpy(nodeSet[i].note, b, sizeof nodeSet[i].note); nodeSet[i].dirty = true; }
+  xSemaphoreGive(lock);
+}
+static bool setReadBack(int i, BLERemoteCharacteristic *cs) {   // read the node's settings into nodeSet[i]
+  String rb = cs->readValue();
+  if (rb.length() < 4 || !rb.startsWith("v=")) return false;
+  xSemaphoreTake(lock, portMAX_DELAY);
+  NodeSetSt &st = nodeSet[i];
+  size_t k = 0;
+  for (size_t c = 0; c < rb.length() && k < sizeof st.rb - 1; c++) { char ch = rb[c]; if (ch >= 32 && ch < 127 && ch != '"' && ch != '\\') st.rb[k++] = ch; }
+  st.rb[k] = 0;
+  st.rbAt = millis() | 1;
+  st.dirty = true;
+  const char *c = strstr(st.rb, ";c=");             // report_s is setting 1: "c=1:60,..."
+  st.repMs = (c && !strncmp(c + 3, "1:", 2)) ? (uint32_t)atol(c + 5) * 1000UL : 0;
+  xSemaphoreGive(lock);
+  return true;
+}
+// After the link proof, with the connection still open: read the node's settings; keep a change on trial (this is a
+// later connection, so the hub still reaches it); write what the cloud wants if the node doesn't have it yet.
+// Returns how soon to come back (0: the routine check is enough).
+static uint32_t nodeSettingsStep(int i, BLERemoteService *gw, const char *mac) {
+  BLERemoteCharacteristic *cs = gw->getCharacteristic(BLEUUID(GW_SET));
+  xSemaphoreTake(lock, portMAX_DELAY);
+  NodeWant *w = wantFor(mac);
+  NodeWant want = w ? *w : NodeWant{};
+  xSemaphoreGive(lock);
+  if (!cs) {
+    if (want.used) setNote(i, "no settings in its firmware (%s): update it first", nodes[i].fw);
+    return 0;
+  }
+  opStep("Read its settings");
+  if (!setReadBack(i, cs)) { opFail(S_WARN_LO, "no readback"); setNote(i, "couldn't read its settings"); return 120000; }
+  const char *rb = nodeSet[i].rb;
+  long v = rbNum(rb, "v"), t = rbNum(rb, "t"), rv = rbNum(rb, "rv"), ev = rbNum(rb, "ev");
+  opDone("v%ld%s", v, t == 1 ? ", on trial" : "");
+  if (t == 1) {
+    opStep("Keep the settings on trial");
+    uint8_t k = GWS_OP_KEEP;
+    if (cs->writeValue(&k, 1, true)) { opDone("kept: this connection proves the hub still reaches it"); delay(300); setReadBack(i, cs); t = rbNum(nodeSet[i].rb, "t"); }
+    else { opFail(S_WARN_LO, "refused or dropped"); return 30000; }
+  }
+  if (!want.used || want.ver == v || want.ver == rv || want.ver == ev) {
+    if (want.used && want.ver == rv) setNote(i, "v%u rolled back on the node: the hub lost it with those values", want.ver);
+    else if (want.used && want.ver == ev) setNote(i, "v%u refused by the node", want.ver);
+    else setNote(i, "%s", "");
+    return t == 1 ? 30000 : 0;
+  }
+  GwsList l;
+  if (!gwsParse(want.items, l)) { setNote(i, "v%u: the list from the cloud didn't parse", want.ver); return 0; }
+  char what[40];
+  snprintf(what, sizeof what, "Write settings v%u (%u values)", want.ver, l.n);
+  opStep(what);
+  uint8_t b[8];
+  bool ok = cs->writeValue(b, gwsOpBegin(b, want.ver), true);
+  for (int k = 0; ok && k < l.n; k++) {
+    if (isnan(l.v[k])) { b[0] = GWS_OP_CLEAR; b[1] = l.id[k]; ok = cs->writeValue(b, 2, true); }
+    else ok = cs->writeValue(b, gwsOpSet(b, l.id[k], l.v[k]), true);
+  }
+  bool staged = ok;
+  if (ok) { b[0] = GWS_OP_COMMIT; ok = cs->writeValue(b, 1, true); }
+  delay(400);                                       // the node applies and saves from its main loop
+  if (nodeClient->isConnected()) setReadBack(i, cs);
+  rb = nodeSet[i].rb;
+  long nv = rbNum(rb, "v"), nt = rbNum(rb, "t"), nev = rbNum(rb, "ev");
+  if (ok && nv == want.ver) {
+    opDone(nt == 1 ? "in force, on trial: the next connection keeps it" : "in force");
+    setNote(i, "%s", "");
+    evr(M_NODE, S_ACT_HI, "SET_NODE", "Node %s: settings v%u in force%s", mac + 9, want.ver, nt == 1 ? " (on trial)" : "");
+    return nt == 1 ? 20000 : 0;                     // its next burst: keep it
+  }
+  if (!staged) { opFail(S_WARN_HI, "a write was refused or dropped"); setNote(i, "v%u: write failed, trying again", want.ver); return 120000; }
+  if (nev == want.ver) {
+    const char *e = strstr(rb, ";e=");
+    char why[48] = "";
+    if (e) { e += 3; size_t n = strcspn(e, ";"); if (n >= sizeof why) n = sizeof why - 1; memcpy(why, e, n); why[n] = 0; }
+    opFail(S_WARN_HI, "refused: %s", why);
+    setNote(i, "v%u refused by the node: %s", want.ver, why);
+    evr(M_NODE, S_WARN_HI, "SET_NODE_REFUSED", "Node %s: settings v%u refused: %s", mac + 9, want.ver, why);
+    return 0;
+  }
+  opFail(S_WARN_LO, "not confirmed yet (v%ld)", nv);
+  return 30000;
+}
+
 static uint32_t nodeCheck(int i, const char *mac, uint8_t type, float volt, bool small) {
   opStep("Connect during its broadcast");
   if (!nodeConnect(mac, type, false, 5000)) {     // missed its burst: try again shortly, not a failure
@@ -2806,6 +3223,7 @@ static uint32_t nodeCheck(int i, const char *mac, uint8_t type, float volt, bool
   opDone("%s, %s%s, battery %s", ver.length() ? ver.c_str() : "version unknown", !gw ? "before 0.10" : linked ? "linked" : "not linked",
          window ? ", in its link window" : "", vb);
   opConfirm(mac, ver.c_str());                     // the check after an update: is the new version running?
+  uint32_t setSoon = 0;                            // v0.16.0: settings on trial or just written: come back at its next burst
 
   if (gw) {
     // Pairing (v0.15.6): only a node that holds no key, in its link window (10 min after a reset), while pairing is
@@ -2915,6 +3333,7 @@ static uint32_t nodeCheck(int i, const char *mac, uint8_t type, float volt, bool
       }
       return wrote ? 120000 : (window && !linked) ? 120000 : 3600000;
     }
+    if (proven && !give && !take) setSoon = nodeSettingsStep(i, gw, mac);   // v0.16.0
     if (proven && wrote) {                         // linked: update on a later connection, once the node has saved the key
       nodes[i].linkedAt = millis() | 1;
       nodeDisconnect();
@@ -2928,14 +3347,14 @@ static uint32_t nodeCheck(int i, const char *mac, uint8_t type, float volt, bool
     nodeDisconnect();
     nodes[i].fails = 0;
     nodeStatus(i, "%s is built for another board: update it over USB", ver.c_str());
-    return CHECK_EVERY_MS;
+    return setSoon ? setSoon : CHECK_EVERY_MS;
   }
   if (!nfw.ok || dfuVersionCompare(nfw.ver, ver.c_str()) <= 0) {
     nodeDisconnect();
     nodes[i].fails = 0;
     nodeStatus(i, "up to date (%s)", ver.length() ? ver.c_str() : "?");
     opEnd(true, S_ACT_LO, "up to date (%s)", ver.length() ? ver.c_str() : "?");
-    return CHECK_EVERY_MS;
+    return setSoon ? setSoon : CHECK_EVERY_MS;
   }
   char what[40];
   snprintf(what, sizeof what, "Update %s to %s", ver.length() ? ver.c_str() : "?", nfw.ver);
@@ -3154,6 +3573,7 @@ static void handleDiagApi() {
   { char mt[MAX_NODES * 18 + 1]; mineToText(mt, sizeof mt); jsonKV(j, "mine", mineOnlyMode ? mt : "all"); }
   jsonKV(j, "slot", run ? run->label : "?");
   jsonKB(j, "trial", trialActive);
+  { char sb[420]; setText(sb, sizeof sb); jsonKV(j, "set", sb); }   // v0.16.0: its settings readback
   jsonKV(j, "reset", espResetText(esp_reset_reason()));
   jsonKV(j, "heap", (long)ESP.getFreeHeap());
   jsonKV(j, "cpuMhz", (long)getCpuFrequencyMhz());   // v0.15.6: 80 between uploads
@@ -3260,7 +3680,7 @@ static void handleDiagApi() {
     jsonKV(j, "mac", n.mac);
     jsonKV(j, "type", n.local ? "wired to this hub" : n.addrType == 1 ? "random" : n.addrType == 0 ? "public" : "other");
     jsonKV(j, "probes", probes.c_str());
-    jsonKB(j, "online", sinceMs(now, n.lastSeen) < STALE_MS);
+    jsonKB(j, "online", sinceMs(now, n.lastSeen) < staleFor(i));
     jsonKV(j, "seenS", ageS(now, n.lastSeen));
     jsonKV(j, "freshS", ageS(now, n.lastFreshAt));
     jsonKV(j, "firstS", ageS(now, n.firstSeen));
@@ -3286,6 +3706,10 @@ static void handleDiagApi() {
     jsonKV(j, "checkS", ageS(now, n.lastCheckAt));
     jsonKV(j, "diag", n.diag);
     jsonKV(j, "diagS", ageS(now, n.diagAt));
+    { int ni = i;                                   // settings (v0.16.0): its readback, the hub's note, what the cloud wants
+      jsonKV(j, "set", nodeSet[ni].rb); jsonKV(j, "setS", ageS(now, nodeSet[ni].rbAt)); jsonKV(j, "setNote", nodeSet[ni].note);
+      NodeWant *w = wantFor(n.mac);
+      jsonKV(j, "setWant", w ? (long)w->ver : 0L); }
     // health (v0.12): the last hour, the last 16 gaps between readings, and the cloud
     long hrx = 0, hlost = 0, hadv = 0, hrssi = 0;
     for (int k = 0; k < H_SLOTS; k++) { hrx += n.hRx[k]; hlost += n.hLost[k]; hadv += n.hAdv[k]; hrssi += n.hRssi[k]; }
@@ -3466,6 +3890,7 @@ static void localCommand(char *line) {
   if (identCommand(line)) return;
   for (char *c = line; *c; c++) if (*c >= 'a' && *c <= 'z') *c -= 32;   // case-insensitive
   if (!line[0]) return;
+  if (!strcmp(line, "CFG") || !strncmp(line, "CFG ", 4)) { cfgCommand(line + 3); return; }   // v0.16.0: settings (works without hub sensors)
   if (!(lsMask & LS_ON)) { Serial.println("ERR hub sensors are off: tick \"Sensors wired to this hub\" at http://" HOSTNAME ".local/setup"); return; }
   unsigned a = 0, w = 0;
   if (!strcmp(line, "INFO")) localInfo();
@@ -3639,6 +4064,7 @@ void setup() {
   readCrashDump();                                 // summarise the last crash, if any (v0.12.1)
   trialCheckAtBoot();                              // may switch back to the previous firmware and restart
   loadConfig();
+  setLoad();                                       // v0.16.0: settings from the admin site, before Wi-Fi, Bluetooth and the sensors use them
   pinMode(SETUP_BTN_PIN, INPUT_PULLUP);
   pinMode(SETUP_BTN2_PIN, INPUT_PULLUP);
 #ifdef LED_BUILTIN
@@ -3652,7 +4078,7 @@ void setup() {
 #endif
 
   WiFi.mode(WIFI_STA);
-  WiFi.setSleep(HUB_WIFI_PS);                     // v0.15.6: kept across reconnects; listen interval 0 = every 3rd beacon
+  WiFi.setSleep((wifi_ps_type_t)HUB_WIFI_PS);                     // v0.15.6: kept across reconnects; listen interval 0 = every 3rd beacon
   WiFi.onEvent(onWifiDisconnect, ARDUINO_EVENT_WIFI_STA_DISCONNECTED);
   WiFi.setHostname(HOSTNAME);
   WiFi.setAutoReconnect(true);
@@ -3758,7 +4184,7 @@ void loop() {
     char went[MAX_NODES][18]; bool up[MAX_NODES]; int nw = 0;
     xSemaphoreTake(lock, portMAX_DELAY);
     for (int i = 0; i < MAX_NODES; i++) if (nodes[i].used && nodes[i].firstSeen) {
-      bool on = sinceMs(millis(), nodes[i].lastSeen) < STALE_MS;   // millis() under the lock (v0.12.2)
+      bool on = sinceMs(millis(), nodes[i].lastSeen) < staleFor(i);   // millis() under the lock (v0.12.2)
       if (on != nodes[i].online) { nodes[i].online = on; strlcpy(went[nw], nodes[i].mac, 18); up[nw++] = on; }
     }
     xSemaphoreGive(lock);
@@ -3774,7 +4200,7 @@ void loop() {
     lastHealth = now;
     int on = 0, all = 0;
     xSemaphoreTake(lock, portMAX_DELAY);
-    for (int i = 0; i < MAX_NODES; i++) if (nodes[i].used && !nodes[i].local) { all++; if (sinceMs(millis(), nodes[i].lastSeen) < STALE_MS) on++; }
+    for (int i = 0; i < MAX_NODES; i++) if (nodes[i].used && !nodes[i].local) { all++; if (sinceMs(millis(), nodes[i].lastSeen) < staleFor(i)) on++; }
     xSemaphoreGive(lock);
     if (now > 60000) evr(M_HUB, S_ACT_LO, "HEALTH", "Up %lu h; %lu KB free (low %lu); Wi-Fi %s %d dBm; nodes %d of %d on; uploads %lu OK, %lu failed",
                          (unsigned long)(now / 3600000), (unsigned long)(ESP.getFreeHeap() / 1024), (unsigned long)(ESP.getMinFreeHeap() / 1024),
@@ -3894,6 +4320,7 @@ void loop() {
   if (now - lastDayPush >= DAY_BUCKET_MS) pushDay();
   if (now - hSlotAt >= H_SLOT_MS) rotateHealthSlot();
   if (now - lastUpload >= UPLOAD_MS) { lastUpload = now; uploadBatch(); }
+  setTrialLoop();                                  // v0.16.0: keep or roll back settings on trial
 
   static uint32_t lastPrint = 0;
   if (now - lastPrint >= 10000) {
