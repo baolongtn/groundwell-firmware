@@ -1,5 +1,13 @@
 /*
   GROUNDWELL hub v0.15.6
+  v0.15.6: power (the hub runs cooler, so the air sensor on the hub board reads less of the hub's own heat).
+    Bluetooth listens 40 ms of every 160 ms (25%, was 50%): a node repeats each reading 24 times over 6 s, so a
+    reading is still heard about 999 times in 1000 (the hub page's packet counts show it). Uploads every 120 s
+    (was 60 s): half the TLS handshakes, still under the cloud's 180 s "late" mark (LATE_S). The CPU runs at
+    80 MHz and steps up to 160 MHz only for an upload or a firmware download, so the Bluetooth pause during an
+    upload stays as short as before. Wi-Fi sleeps between the router's beacons (max modem sleep, waking every
+    third beacon, about 300 ms): the hub page answers a beat slower. Each one is a setting below (HUB_SCAN_*,
+    UPLOAD_MS, HUB_CPU_MHZ, HUB_WIFI_PS); /diag shows the values in use.
   v0.15.6: the button (BOOT, or the EVT1 board's case button SW1) does three things by how long it is held, decided
     when it is let go: click to restart; hold 3 s (the yellow LED blinks once), let go, and the setup hotspot opens
     for 15 minutes, as before; hold 10 s (two blinks), let go, for a factory reset: Wi-Fi, cloud settings and the hub
@@ -276,7 +284,7 @@ static const float SOIL_DRY_PS = 30.0f;          // bone-dry potting mix reads a
 static const float SOIL_WET_PS = 75.0f;          // potting mix just watered and drained
 
 static const uint32_t NODE_INTERVAL_MS = 60000; // must match REPORT_MS on the nodes (v0.13: 60 s; v0.9 to v0.12: 30 s; v0.6: 5 s)
-static const uint32_t UPLOAD_MS        = 60000; // one upload a minute keeps Cloudflare D1 well inside its free daily limits
+static const uint32_t UPLOAD_MS        = 120000; // every 2 min (v0.15.6, was 60 s): half the TLS handshakes; must stay under the cloud's LATE_S (180 s)
 static const uint32_t DAY_BUCKET_MS    = 5UL * 60 * 1000;
 static const uint32_t STALE_MS         = 300000; // card shows "no signal" after this (5 missed readings at 60 s)
 static const uint32_t CLIMATE_MS       = 60000; // air temp/humidity and light sent to the cloud once a minute per node
@@ -291,6 +299,12 @@ static const uint8_t  TRIAL_CRASHES    = 3;                  // crashes on trial
 static const uint32_t WATCHDOG_MS      = 60000;              // the main loop must come round within this, or the hub resets
 static const uint32_t SCAN_CLEAR_MS    = 10000;              // empty the Bluetooth library's list of devices heard this often (v0.12.1)
 static const int      SETUP_BTN_PIN    = BOOT_PIN;           // the BOOT button (GPIO 9 on the ESP32-C6)
+// Power (v0.15.6). Revert any one by setting it back to the old value in brackets.
+static const uint16_t HUB_SCAN_INTERVAL_MS = 160;            // Bluetooth scan period (160)
+static const uint16_t HUB_SCAN_WINDOW_MS   = 40;             // listening time per period: 25% duty (80 = 50%)
+static const uint32_t HUB_CPU_MHZ          = 80;             // CPU clock between uploads; 0 = leave it at 160 (0)
+static const uint32_t HUB_CPU_FAST_MHZ     = 160;            // during an upload or a firmware download
+static const wifi_ps_type_t HUB_WIFI_PS    = WIFI_PS_MAX_MODEM;   // Wi-Fi sleep between beacons (WIFI_PS_MIN_MODEM)
 static const int      SETUP_BTN2_PIN   = D9;                 // the case button (SW1) on the EVT1 board; free and pulled up on a bare XIAO
 // ========================================================
 
@@ -818,6 +832,16 @@ static void rotateHealthSlot() {
   xSemaphoreGive(lock);
 }
 
+// ---------------- CPU clock (v0.15.6) ----------------
+// The hub idles at HUB_CPU_MHZ and runs at HUB_CPU_FAST_MHZ while a CpuBoost is alive (TLS handshakes are CPU-bound,
+// and Bluetooth is paused during an upload, so it must stay as short as before). Nesting is counted.
+static volatile int cpuBoosts = 0;
+static void cpuIdleClock() { if (HUB_CPU_MHZ && cpuBoosts == 0) setCpuFrequencyMhz(HUB_CPU_MHZ); }
+struct CpuBoost {
+  CpuBoost()  { if (HUB_CPU_MHZ && cpuBoosts++ == 0) setCpuFrequencyMhz(HUB_CPU_FAST_MHZ); }
+  ~CpuBoost() { if (HUB_CPU_MHZ && --cpuBoosts == 0) setCpuFrequencyMhz(HUB_CPU_MHZ); }
+};
+
 // ---------------- cloud upload ----------------
 static void applyCloudCfg(const String &resp);
 static void cloudFwParse(const String &r);          // v0.14.0: updates from the cloud
@@ -915,6 +939,7 @@ static void uploadBatch() {
   if (freeHeap < 50000 || maxBlock < 20000) {
     code = -100;   // not enough memory for a TLS handshake (about 40 kB, largest piece about 17 kB): skip this round instead of crashing
   } else {
+    CpuBoost fast;       // v0.15.6: full clock for the handshake, back to idle clock when this block ends
     WiFiClientSecure tls;
     tlsTrust(tls);       // the cloud's certificate is checked (TLS_CHECKED)
     tls.setHandshakeTimeout(15);
@@ -2310,6 +2335,7 @@ static bool cloudFetch(const char *f, uint32_t size, FwSink sink, void *ctx, cha
   int at = cfg.url.indexOf("/api/ingest");
   if (at < 0) { snprintf(err, en, "the cloud URL doesn't end in /api/ingest"); return false; }
   String url = cfg.url.substring(0, at) + "/api/fw/file?tag=" + cfw.tag + "&f=" + f;
+  CpuBoost fast;                                   // v0.15.6: full clock for the download and its checks
   WiFiClientSecure tls;
   tlsTrust(tls);                                   // checked like uploads: this request carries the hub's secret too
   tls.setHandshakeTimeout(15);
@@ -3127,6 +3153,8 @@ static void handleDiagApi() {
   jsonKB(j, "trial", trialActive);
   jsonKV(j, "reset", espResetText(esp_reset_reason()));
   jsonKV(j, "heap", (long)ESP.getFreeHeap());
+  jsonKV(j, "cpuMhz", (long)getCpuFrequencyMhz());   // v0.15.6: 80 between uploads
+  { wifi_ps_type_t ps = WIFI_PS_NONE; esp_wifi_get_ps(&ps); jsonKV(j, "wifiPs", ps == WIFI_PS_MAX_MODEM ? "max" : ps == WIFI_PS_MIN_MODEM ? "min" : "none"); }
   jsonKV(j, "heapMin", (long)ESP.getMinFreeHeap());
   jsonKV(j, "heapBlock", (long)ESP.getMaxAllocHeap());
   jsonKV(j, "sketch", (long)ESP.getSketchSize());
@@ -3187,8 +3215,8 @@ static void handleDiagApi() {
   jsonKV(j, "all", (long)btAll);
   jsonKV(j, "gw", (long)advTotal);
   jsonKV(j, "fresh", (long)freshTotal);
-  jsonKV(j, "intervalMs", 100L);                   // scan->setInterval(160) x 0.625 ms
-  jsonKV(j, "windowMs", 50L);
+  jsonKV(j, "intervalMs", (long)HUB_SCAN_INTERVAL_MS);   // v0.15.6: the real values (before, 100 and 50 were shown for 160 and 80)
+  jsonKV(j, "windowMs", (long)HUB_SCAN_WINDOW_MS);
   jsonKV(j, "clears", (long)scanClears);
   jsonKB(j, "job", jobBusy);
   jsonKV(j, "jobNode", jobBusy && jobNode >= 0 ? nodes[jobNode].mac : "");
@@ -3621,6 +3649,7 @@ void setup() {
 #endif
 
   WiFi.mode(WIFI_STA);
+  WiFi.setSleep(HUB_WIFI_PS);                     // v0.15.6: kept across reconnects; listen interval 0 = every 3rd beacon
   WiFi.onEvent(onWifiDisconnect, ARDUINO_EVENT_WIFI_STA_DISCONNECTED);
   WiFi.setHostname(HOSTNAME);
   WiFi.setAutoReconnect(true);
@@ -3639,9 +3668,10 @@ void setup() {
   scan = BLEDevice::getScan();
   scan->setAdvertisedDeviceCallbacks(new ScanCallbacks(), true);   // true = report every advert
   scan->setActiveScan(false);                                       // passive: listen only
-  scan->setInterval(160);
-  scan->setWindow(80);                                              // 50% duty: leaves Wi-Fi radio time
+  scan->setInterval(HUB_SCAN_INTERVAL_MS);                          // milliseconds (the library converts to 0.625 ms units)
+  scan->setWindow(HUB_SCAN_WINDOW_MS);                              // 25% duty (v0.15.6, was 50%): cooler, leaves Wi-Fi radio time
   scan->start(0, nullptr, false);                                   // scan forever in the background
+  cpuIdleClock();                                                   // v0.15.6: 80 MHz from here on, 160 for uploads and downloads
 
   localStart();                                                     // sensors wired to the hub (v0.12), after Bluetooth (its address names them)
 

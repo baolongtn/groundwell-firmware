@@ -358,7 +358,7 @@ The first v0.9.1 flash goes over USB. After that, updates go over Wi-Fi (section
 5. **Settings:** open Serial Monitor (115200). With `secrets.h`, it prints the hub IP. Without it, it prints `Setup hotspot open`: on your phone, join **groundwell-setup-XXXX** (password `groundwell`) and the setup page opens (or browse to `http://192.168.4.1/setup`). Enter your Wi-Fi, the cloud URL, the ingest key and an **update password**, then Save.
    - Optional: set an **update password** at `http://plants.local/setup` (under More settings). Updates from your own computer (`/update`, the Arduino IDE) stay off until you do; updates from the cloud dashboard work without it.
    - A hub for a customer is provisioned and set up differently: [HUB_SETUP.md](HUB_SETUP.md).
-   - Every 10 s Serial Monitor prints each probe's value and each node's interval, and every minute an `Upload N readings -> HTTP 200` line.
+   - Every 10 s Serial Monitor prints each probe's value and each node's interval, and every 2 minutes (hub 0.15.6; every minute before) an `Upload N readings -> HTTP 200` line.
 
 ## 4b. Optional: sensors on the hub
 
