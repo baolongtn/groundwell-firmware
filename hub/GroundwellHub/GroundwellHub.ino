@@ -323,6 +323,9 @@ static uint32_t HUB_CPU_MHZ          = 80;             // CPU clock between uplo
 static const uint32_t HUB_CPU_FAST_MHZ     = 160;            // during an upload or a firmware download
 static uint8_t  HUB_WIFI_PS          = WIFI_PS_MAX_MODEM;   // Wi-Fi sleep between beacons (WIFI_PS_MIN_MODEM); a wifi_ps_type_t
 static const int      SETUP_BTN2_PIN   = D9;                 // the case button (SW1) on the EVT1 board; free and pulled up on a bare XIAO
+static uint32_t CHECK_EVERY_MS = 24UL * 3600 * 1000;         // routine check of each node: version, battery, settings
+static float    UPDATE_MIN_V   = 2.7f;                       // a node update waits below this: a coin cell may sag mid-update
+static uint8_t  UP_MASK        = 15;                         // v0.16.0: what the upload carries besides moisture: 1 air, 2 light, 4 soil EC, 8 UV
 // ========================================================
 
 // LIVE_LEN: the dashboard plots the last hour, 60 points at one reading per 60 s (120 at 30 s); 180 leaves room (v0.12.1, was 720).
@@ -1411,7 +1414,6 @@ static void handReported() {                       // the upload with them was a
 // for each node read since the last report. Readback text, the same on both: "v=7;t=0;pv=6;rv=0;ev=0;e=;b=evt1;x=0;c=1:60,...".
 // A hub change that could cut it off from the cloud runs on trial: two accepted uploads (and a node heard, if it heard
 // nodes before) within SET_TRIAL_MS, or it goes back to the values before. Three restarts on trial also send it back.
-static uint8_t UP_MASK = 15;                        // what the upload carries besides moisture: 1 air, 2 light, 4 soil EC, 8 UV
 static const GwSet SETS[] = {
   // id key                type     variable               scale    min     max     default  flags
   {1,  "node_ivl_s",       GWS_U32, &NODE_INTERVAL_MS,     1000,    5,      3600,   60,      GWS_INT},
@@ -2876,8 +2878,7 @@ static const char *GW_SET   = "6a1c0007-5f2b-4c1e-9d55-67726f756e64";   // node 
 static const char *DFU_SVC  = "00001530-1212-efde-1523-785feabcd123";
 static const char *DFU_CTRL = "00001531-1212-efde-1523-785feabcd123";
 static const char *DFU_PKT  = "00001532-1212-efde-1523-785feabcd123";
-static uint32_t CHECK_EVERY_MS = 24UL * 3600 * 1000;
-static float    UPDATE_MIN_V   = 2.7f;      // below this a coin cell may sag mid-update: wait
+// CHECK_EVERY_MS and UPDATE_MIN_V are with the settings at the top (v0.16.0: the admin site can change them).
 static const uint32_t JOB_MAX_MS     = 8UL * 60 * 1000;
 static const uint8_t  ADV_BURST_COPIES = 24;     // a node repeats each reading every 250 ms for 6 s (node sketch: ADV_INTERVAL_MS, ADV_BURST_S)
 
