@@ -9,7 +9,7 @@ parts = [
     cut("static const int MAX_NODES", "Node nodes[MAX_NODES];") + "Node nodes[MAX_NODES];\n",
     cut("Sensor sensors[MAX_SENSORS];", "uint32_t lastDayPush"),
     cut("// ---------------- helpers ----------------", "class ScanCallbacks"),
-    cut("// Health window (v0.12)", "// ---------------- cloud upload"),
+    cut("// Health window (v0.12)", "// ---------------- CPU clock"),
 ]
 open(os.path.join(here, "hub_packet.inc"), "w").write("\n".join(parts))
 print("hub_packet.inc:", sum(p.count("\n") for p in parts), "lines")

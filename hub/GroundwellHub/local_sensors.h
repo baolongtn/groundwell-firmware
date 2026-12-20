@@ -48,21 +48,21 @@ static const int PIN_LDR_POWER = D7;
 static const char *I2C_PINS    = "D4/D5";
 
 // ---------------- settings (same values as the node) ----------------
-static const uint32_t REPORT_MS       = 60000; // one reading every 60 s, like a node (v0.13)
+static uint32_t REPORT_MS       = 60000; // one reading every 60 s, like a node (v0.13)
 static const uint32_t FAST_REPORT_MS  = 5000;  // after a FAST command, for FAST_FOR_MS
 static const uint32_t FAST_FOR_MS     = 300000;
-static const float    AIR_JUMP_C      = 3.0f;  // air readings that jump more than this from the last one ...
-static const float    AIR_JUMP_RH     = 15.0f;
-static const float    AIR_CONFIRM_C   = 1.5f;  // ... are held until the next reading lands within this of them
-static const float    AIR_CONFIRM_RH  = 6.0f;
-static const uint16_t CAP_SETTLE_MS   = 150;   // capacitive probe power-up settle
-static const uint8_t  OVERSAMPLE      = 64;    // the ESP32's ADC is noisier than the nRF52's: average more
+static float    AIR_JUMP_C      = 3.0f;  // air readings that jump more than this from the last one ...
+static float    AIR_JUMP_RH     = 15.0f;
+static float    AIR_CONFIRM_C   = 1.5f;  // ... are held until the next reading lands within this of them
+static float    AIR_CONFIRM_RH  = 6.0f;
+static uint16_t CAP_SETTLE_MS   = 150;   // capacitive probe power-up settle
+static uint8_t  OVERSAMPLE      = 64;    // the ESP32's ADC is noisier than the nRF52's: average more
 static const uint16_t ESP_VDD_MV      = 3300;  // the XIAO's 3.3 V rail: ADC scale and the reported supply
 #define DHT_TYPE DHT11                           // DHT22 if you upgrade the sensor
 // Photoresistor model: lux = 10 * (LDR_R10_OHMS / R) ^ (1 / LDR_GAMMA). See the node sketch for trimming.
 static const float    LDR_FIXED_OHMS  = 1000.0f; // bottom resistor, A2 to GND
-static const float    LDR_R10_OHMS    = 75000.0f;
-static const float    LDR_GAMMA       = 0.8f;
+static float    LDR_R10_OHMS    = 75000.0f;
+static float    LDR_GAMMA       = 0.8f;
 static const uint16_t LDR_SETTLE_MS   = 5;
 // Factory calibration limits for the capacitive probe (0..4095 of the 3.3 V rail), same as the node
 static uint16_t CAL_AIR_MIN   = 2400, CAL_AIR_MAX   = 3900;     // the hub board's electrode uses the EVT1 limits (lsBegin)
@@ -102,8 +102,8 @@ static const int PIN_B_EC_SENSE = A0, PIN_B_NTC_SENSE = A1, PIN_B_MOIST_ADC = A2
 static const int PIN_B_MOIST_DRV = D3, PIN_B_EC_DRV_B = D6, PIN_B_EC_DRV_A = D7, PIN_B_NTC_POWER = D8, PIN_B_OSC_EN = D10;
 static const float    EC_R_REF        = 10000.0f;   // same values as the node sketch
 static const float    EC_R_SERIES     = 2000.0f;
-static const uint8_t  EC_FLIPS        = 32;
-static const uint16_t EC_SETTLE_US    = 20;
+static uint8_t  EC_FLIPS        = 32;
+static uint16_t EC_SETTLE_US    = 20;
 static const float    EC_K_DEFAULT    = 1.0f;       // cell constant until this board's pads are calibrated
 static const float    EC_ALPHA        = 0.02f;
 static const float    NTC_R_TOP       = 10000.0f;
