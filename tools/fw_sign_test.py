@@ -20,5 +20,12 @@ print(out.strip())
 rel = json.load(open(f"{t}/out/release.json"))
 assert rel["tag"] == "h0.14.0-n0.13.5" and rel["hub"]["ver"] == "0.14.0", rel
 assert os.path.getsize(f"{t}/out/node-fw.bin") == rel["node"]["size"] == 256 + 14 + 137_216
+# the same node package as an EVT1 build: the board ends the version, in the tag and under the signature
+run(sys.executable, f"{here}/fw_sign.py", "release", f"{t}/hub.bin", f"{t}/node.zip", f"{t}/evt1", "--board", "evt1",
+    "--key", f"{t}/key.pem", "--hub-ino", f"{t}/hub.ino", "--node-ino", f"{t}/node.ino")
+r2 = json.load(open(f"{t}/evt1/release.json"))
+assert r2["tag"] == "h0.14.0-n0.13.5-evt1" and r2["node"]["ver"] == "0.13.5-evt1", r2
+if subprocess.run([sys.argv[1], f"{t}/key.der", f"{t}/other.der", f"{t}/evt1/GroundwellHub.ino.bin",
+                   r2["hub"]["ver"], r2["hub"]["sig"], f"{t}/evt1/node-fw.bin", r2["node"]["ver"]]).returncode: sys.exit(1)
 sys.exit(subprocess.run([sys.argv[1], f"{t}/key.der", f"{t}/other.der", f"{t}/out/GroundwellHub.ino.bin",
                          rel["hub"]["ver"], rel["hub"]["sig"], f"{t}/out/node-fw.bin", rel["node"]["ver"]]).returncode)

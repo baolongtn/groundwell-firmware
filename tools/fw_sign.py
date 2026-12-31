@@ -4,8 +4,11 @@
   python tools/fw_sign.py keygen                      # a new release key, printed once (PEM): paste it into the
                                                       # firmware repo's secret FW_SIGNING_KEY, and keep no copy
   python tools/fw_sign.py pubkey                      # hub/GroundwellHub/fw_pubkey.h from FW_SIGNING_KEY (or --key FILE)
-  python tools/fw_sign.py release HUB.bin NODE.zip OUTDIR [--node-ino PATH] [--hub-ino PATH]
+  python tools/fw_sign.py release HUB.bin NODE.zip OUTDIR [--board evt1] [--node-ino PATH] [--hub-ino PATH]
                                                       # OUTDIR/node-fw.bin and OUTDIR/release.json, signed
+                                                      # --board: the board NODE.zip was built for. It ends the node
+                                                      # version ("0.15.1-evt1"), as the node itself reports it; the
+                                                      # hub only sends a build to nodes with the same ending
 
 The key: ECDSA P-256. The private key lives only in the GitHub secret FW_SIGNING_KEY; the GitHub build signs each
 release with it and builds its public key into the hub (fw_pubkey.h, not committed). The hub installs only what that
@@ -118,6 +121,8 @@ def cmd_release(args):
     with Key(args[args.index("--key") + 1] if "--key" in args else None) as k:
         if not k.path: sys.exit("FW_SIGNING_KEY isn't set: nothing to sign with")
         hver, nver = version_of(hub_ino, "GW_FW_VERSION"), version_of(node_ino, "FW_VERSION")
+        if "--board" in args: nver += "-" + args[args.index("--board") + 1]
+        if not VER_RE.match(nver): sys.exit(f"node version {nver} is too long or has odd characters")
         hub = open(hub_bin, "rb").read()
         hsha = hashlib.sha256(hub).hexdigest()
         bundle, nsha, dlen, blen = node_bundle(node_zip, nver, k)

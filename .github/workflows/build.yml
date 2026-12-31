@@ -107,7 +107,7 @@ jobs:
       - name: Build node for the EVT1 board (XIAO nRF52840 on the GROUNDWELL PCB)
         run: |
           # Same sketch with GW_BOARD = BOARD_EVT1: moisture electrode, soil EC and NTC, SHT40 + VEML6030, button.
-          # Flashed over USB or nRF Connect: the hub never pushes its bundled (breadboard) build to an EVT1 node.
+          # This is the node build in the release (node-fw.bin): hubs send it to EVT1 nodes, and never to a breadboard one.
           arduino-cli compile --warnings default --fqbn Seeeduino:nrf52:xiaonRF52840 \
             --build-property "compiler.cpp.extra_flags=-DGW_BOARD=BOARD_EVT1" \
             --output-dir build/node-evt1 node/GroundwellNode 2>&1 | tee build/node-evt1.log
@@ -192,8 +192,8 @@ jobs:
             echo "| | Bytes | Note |"
             echo "|---|---|---|"
             echo "| Hub app | $HUB | OTA slot holds $OTA_SLOT: $(( HUB * 100 / OTA_SLOT ))% of it, $(( OTA_SLOT - HUB )) bytes free |"
-            echo "| Node app | $NODE | sent by the hub (node-fw.bin) |"
-            echo "| Node app, EVT1 board | $EVT1 | flashed over USB or nRF Connect |"
+            echo "| Node app | $NODE | breadboard: flashed over USB or nRF Connect |"
+            echo "| Node app, EVT1 board | $EVT1 | sent by the hub (node-fw.bin in the release) |"
             echo "| Node app, Arduino Nano ESP32 test node | $NANO | flashed over USB |"
             if [ -n "${HUB_FLAGS:-}" ]; then echo; echo "**Hub built with ${HUB_FLAGS}:** it didn't fit one update slot with its I2C sensors, so this build leaves them out (the capacitive probe, DHT11 and photoresistor still work)."; fi
           } >> "$GITHUB_STEP_SUMMARY"
@@ -204,7 +204,8 @@ jobs:
           FW_SIGNING_KEY: ${{ secrets.FW_SIGNING_KEY }}
         run: |
           if [ -z "$FW_SIGNING_KEY" ]; then echo "No FW_SIGNING_KEY: no signed release"; exit 0; fi
-          python3 tools/fw_sign.py release build/hub/GroundwellHub.ino.bin build/node/GroundwellNode.ino.zip build/release
+          python3 tools/fw_sign.py release build/hub/GroundwellHub.ino.bin build/node-evt1/GroundwellNode.ino.zip build/release --board evt1
+          cp build/node-evt1/GroundwellNode-evt1.uf2 build/node-evt1/GroundwellNode-evt1.zip build/release/   # the same build, for USB and for a phone
           # The hub just built checks what was just signed, with the same code (fw_sign.h) and key
           (umask 077; printf '%s\n' "$FW_SIGNING_KEY" > /tmp/k.pem); openssl pkey -in /tmp/k.pem -pubout -outform DER > /tmp/key.der; rm -f /tmp/k.pem
           openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 2>/dev/null | openssl pkey -pubout -outform DER > /tmp/other.der
@@ -263,6 +264,6 @@ jobs:
           fi
           HUB=$(python3 -c "import json;print(json.load(open('release/release.json'))['hub']['ver'])")
           NODE=$(python3 -c "import json;print(json.load(open('release/release.json'))['node']['ver'])")
-          printf 'Hub %s, node %s. Signed with the GROUNDWELL release key.\n\nInstall it from the cloud dashboard (Updates > Install). Without the cloud: upload GroundwellHub.ino.bin on the hub'"'"'s /update page, then node-fw.bin there too.\n' "$HUB" "$NODE" > notes.md
+          printf 'Hub %s, node %s. Signed with the GROUNDWELL release key.\n\nInstall it from the cloud dashboard (Updates > Install). Without the cloud: upload GroundwellHub.ino.bin on the hub'"'"'s /update page, then node-fw.bin there too.\n\nNode firmware here is for the EVT1 board: node-fw.bin (from the hub), GroundwellNode-evt1.uf2 (USB: double-tap reset, coin cell out), GroundwellNode-evt1.zip (nRF Connect). Breadboard nodes are not updated by this release.\n' "$HUB" "$NODE" > notes.md
           gh release create "$TAG" -R "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "GROUNDWELL hub $HUB, node $NODE" \
-            --notes-file notes.md --latest release/release.json release/GroundwellHub.ino.bin release/node-fw.bin
+            --notes-file notes.md --latest release/release.json release/GroundwellHub.ino.bin release/node-fw.bin release/GroundwellNode-evt1.uf2 release/GroundwellNode-evt1.zip
