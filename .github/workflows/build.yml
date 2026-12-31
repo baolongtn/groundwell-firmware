@@ -248,6 +248,7 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4                    # for RELEASE_NOTES.md
       - uses: actions/download-artifact@v4
         continue-on-error: true                      # no artifact: no FW_SIGNING_KEY, nothing to release
         with:
