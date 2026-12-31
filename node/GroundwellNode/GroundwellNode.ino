@@ -1,5 +1,5 @@
 /*
-  GROUNDWELL sensor node v0.14.1  (capacitive soil probe + air temperature/humidity + light + UV, one board;
+  GROUNDWELL sensor node v0.15.0  (capacitive soil probe + air temperature/humidity + light + UV, one board;
                                    on the EVT1 board, soil EC and soil temperature too, no UV)
   Board:  Seeed XIAO nRF52840 (plain or Sense)
           Arduino IDE: Boards Manager URL
@@ -45,6 +45,18 @@
   default, and only applies a shorter stop time after it, so every "6 s" burst lasted 30 s (5x the radio time,
   and the hub took each one for a link window and checked the node every 10 minutes). The fast phase is set
   to the burst length. On the ESP32 test node, the DHT11 is read with a bounded timing loop (see readDHT).
+
+  v0.15.0: settings without a flash. Every tunable value in the settings block (report interval, burst, radio power,
+  what each reading carries, the air filter, sensor timing, the EVT1 soil constants, and the calibration values) is
+  in one table, SETS, with fixed ids and hard limits. The admin site sets them through the hub (hub 0.16.0+), which
+  writes them over Bluetooth after proving the link key; or type CFG over USB:
+      CFG                     every setting: value, default, limits, and which are changed
+      CFG SET <key> <value>   one value (a calibration value "-" clears that calibration)
+      CFG DEFAULT <key>       one back to its default;  CFG DEFAULTS: all of them (calibration stays)
+  Safety: a value outside its limits is refused whole; the record in flash is checksummed and falls back to the
+  defaults if damaged; a change from the hub that touches the radio runs on trial, and goes back to the values before
+  unless the hub reaches the node again within 5 readings and 20 minutes; a factory reset (SW1 held 10 s) puts every
+  setting back to its default. Calibration is never touched by "defaults". window_s takes effect at the next restart.
 
   v0.14.0: builds for the GROUNDWELL EVT1 circuit board (rev 0.4): set GW_BOARD to BOARD_EVT1. It adds soil
   conductivity (EC) and soil temperature, which the cloud turns into a "feed level", and the commands that
@@ -193,7 +205,7 @@
       I2C sensors  (LIGHT_I2C) SDA -> A4, SCL -> A5
 */
 
-static const char *FW_VERSION = "0.14.2";      // EVT1 builds report "0.14.2-evt1" (see fwText)
+static const char *FW_VERSION = "0.15.0";      // EVT1 builds report "0.15.0-evt1" (see fwText)
 
 // ---------------- board choice (v0.13) ----------------
 #define BOARD_PROTO    1                         // XIAO with a v2.0 capacitive probe and breakout sensors (wiring above)
@@ -242,40 +254,41 @@ using namespace Adafruit_LittleFS_Namespace;
 #include <Preferences.h>
 #endif
 #include <DHT.h>
+#include "gw_settings.h"                               // settings that change without a flash (v0.15.0)
 #if LIGHT_SENSOR == LIGHT_I2C
 #include <Wire.h>
 #include <Adafruit_VEML7700.h>
 #endif
 
 // ---------------- settings ----------------
-static const uint32_t REPORT_MS       = 60000; // new reading every 60 s (soil changes over hours; v0.9 to v0.12: 30 s)
-static const uint32_t FAST_REPORT_MS  = 5000;  // after a FAST command, for FAST_FOR_MS
-static const uint32_t FAST_FOR_MS     = 300000;
-static const uint16_t ADV_INTERVAL_MS = 250;   // within a burst, repeat the packet every 250 ms ...
-static const uint8_t  ADV_BURST_S     = 6;     // ... for 6 s (~24 copies), then the radio sleeps
-static const float    AIR_JUMP_C      = 3.0f;  // air readings that jump more than this from the last one ...
-static const float    AIR_JUMP_RH     = 15.0f;
-static const float    AIR_CONFIRM_C   = 1.5f;  // ... are held until the next reading lands within this of them
-static const float    AIR_CONFIRM_RH  = 6.0f;
-static const int8_t   TX_POWER_DBM    = 4;     // 0 or 4; raise to 8 if the hub is far away
-static const uint32_t DFU_WINDOW_MS   = 10UL * 60 * 1000;   // Bluetooth updates accepted this long after a reset (0 = never)
-static const uint16_t CAP_SETTLE_MS   = 150;   // capacitive probe power-up settle
-static const uint8_t  OVERSAMPLE      = GW_ESP32 ? 64 : 16;   // the ESP32's ADC is noisier: average more
+static uint32_t REPORT_MS       = 60000; // new reading every 60 s (soil changes over hours; v0.9 to v0.12: 30 s)
+static uint32_t FAST_REPORT_MS  = 5000;  // after a FAST command, for FAST_FOR_MS
+static uint32_t FAST_FOR_MS     = 300000;
+static uint16_t ADV_INTERVAL_MS = 250;   // within a burst, repeat the packet every 250 ms ...
+static uint8_t  ADV_BURST_S     = 6;     // ... for 6 s (~24 copies), then the radio sleeps
+static float    AIR_JUMP_C      = 3.0f;  // air readings that jump more than this from the last one ...
+static float    AIR_JUMP_RH     = 15.0f;
+static float    AIR_CONFIRM_C   = 1.5f;  // ... are held until the next reading lands within this of them
+static float    AIR_CONFIRM_RH  = 6.0f;
+static int8_t   TX_POWER_DBM    = 4;     // 0 or 4; raise to 8 if the hub is far away
+static uint32_t DFU_WINDOW_MS   = 10UL * 60 * 1000;   // Bluetooth updates accepted this long after a reset (0 = never); window_s, from the next restart
+static uint16_t CAP_SETTLE_MS   = 150;   // capacitive probe power-up settle
+static uint8_t  OVERSAMPLE      = GW_ESP32 ? 64 : 16;   // the ESP32's ADC is noisier: average more
 #define DHT_TYPE DHT11                           // DHT22 if you upgrade the sensor
 // DHT11 powered from PIN_DHT_POWER (v0.13). Its datasheet asks for 1 s after power-up before the first command,
 // and each read returns the sensor's previous measurement, so the first read after power-up may be stale.
 // The node reads twice and sends the second; the serial line shows the first too ("1st ..."). If the two
 // always agree on your sensors, set DHT_SECOND_MS to 0: the DHT11 is then on for about 1.2 s a minute, not 3.3 s.
-static const uint16_t DHT_WARMUP_MS   = 1200;
-static const uint16_t DHT_SECOND_MS   = 2100;  // the DHT library allows one real read per 2 s
+static uint16_t DHT_WARMUP_MS   = 1200;
+static uint16_t DHT_SECOND_MS   = 2100;  // the DHT library allows one real read per 2 s
 
 // Photoresistor model (LIGHT_LDR only). lux = 10 * (LDR_R10_OHMS / R) ^ (1 / LDR_GAMMA)
 // GL5539 datasheet: 50 to 100 kOhm at 10 lux, gamma about 0.8. Parts vary by up to about +-40%:
 // to trim a node, hold a phone light-meter app beside it in steady light and adjust LDR_R10_OHMS
 // (higher R10 -> higher lux) until the two agree.
-static const float    LDR_FIXED_OHMS  = 1000.0f; // bottom resistor, A5 to GND (1k spreads 10..100,000 lux)
-static const float    LDR_R10_OHMS    = 75000.0f;
-static const float    LDR_GAMMA       = 0.8f;
+static float    LDR_FIXED_OHMS  = 1000.0f; // bottom resistor, A5 to GND (1k spreads 10..100,000 lux)
+static float    LDR_R10_OHMS    = 75000.0f;
+static float    LDR_GAMMA       = 0.8f;
 static const uint16_t LDR_SETTLE_MS   = 5;
 
 // Factory calibration limits for the capacitive probe (raw counts, 12-bit, ratiometric to VDD).
@@ -298,23 +311,23 @@ static const char    *CAL_FILE      = "/gwcal.bin";
 #if GW_EVT1
 // EVT1 soil sensing (v0.13). Values from the EVT1 schematic; see "EVT1 board" in the header.
 static const uint8_t  MOIST_PWM_TOP   = 8;       // 16 MHz / 8 = 2 MHz square wave into the moisture electrode
-static const uint16_t MOIST_SETTLE_MS = 5;       // the peak detector (1 nF, 1 MOhm bleed) settles in about 1 ms
+static uint16_t MOIST_SETTLE_MS = 5;       // the peak detector (1 nF, 1 MOhm bleed) settles in about 1 ms
 static const float    EC_R_REF        = 10000.0f;// R6, from EC_DRV_A to the sense node
 static const float    EC_R_SERIES     = 2000.0f; // R7 + R8, 1 kOhm in series with each pad
-static const uint8_t  EC_FLIPS        = 32;      // polarity flips per reading (equal time each way: no net DC)
-static const uint16_t EC_SETTLE_US    = 20;      // after each flip, before the sample
+static uint8_t  EC_FLIPS        = 32;      // polarity flips per reading (equal time each way: no net DC)
+static uint16_t EC_SETTLE_US    = 20;      // after each flip, before the sample
 static const float    EC_K_DEFAULT    = 1.0f;    // cell constant, 1/cm, until CAL EC measures this board's pads
 static const float    EC_K_MIN = 0.05f, EC_K_MAX = 20.0f;
-static const float    EC_ALPHA        = 0.02f;   // conductivity rises about 2% per C (KCl standards and soil water)
+static float    EC_ALPHA        = 0.02f;   // conductivity rises about 2% per C (KCl standards and soil water)
 static const char    *EC_FILE         = "/gwec.bin";
 static const float    NTC_R_TOP       = 10000.0f;// R5, from NTC_PWR to the sense node
 static const float    NTC_R25         = 10000.0f;// NCP15XH103F03RC: 10 kOhm at 25 C ...
-static const float    NTC_BETA        = 3380.0f; // ... B(25/50) = 3380 K
-static const uint16_t NTC_SETTLE_MS   = 10;      // 10k into the 100 nF filter: 1 ms time constant
+static float    NTC_BETA        = 3380.0f; // ... B(25/50) = 3380 K
+static uint16_t NTC_SETTLE_MS   = 10;      // 10k into the 100 nF filter: 1 ms time constant
 static const uint16_t BUTTON_POLL_MS  = 250;     // SW1 is polled, not an interrupt (see the header): a press must last about this long
-static const float    LIGHT_MIN_VDD   = 2.55f;   // VEML6030 operating voltage is 2.5 V minimum: below this, no light reading
+static float    LIGHT_MIN_VDD   = 2.55f;   // VEML6030 operating voltage is 2.5 V minimum: below this, no light reading
 static const float    MOIST_VDD_REF   = 3.0f;    // the electrode count is normalised to this supply ...
-static const float    MOIST_VDD_SLOPE = 0.0f;    // ... by this many counts per volt (0 until the EVT1 supply sweep gives it; see the bring-up plan)
+static float    MOIST_VDD_SLOPE = 0.0f;    // ... by this many counts per volt (0 until the EVT1 supply sweep gives it; see the bring-up plan)
 // Calibration extras (CAL LUX, CAL AIRT, CAL SOILT), one record in flash.
 static const char    *CAL2_FILE       = "/gwcal2.bin";
 static const float    LUX_SCALE_MIN = 0.2f, LUX_SCALE_MAX = 8.0f;   // a light pipe can pass 15% to 70%; outside this the unit is wrong
@@ -322,6 +335,65 @@ static const float    LUX_CAL_MIN = 50.0f, LUX_CAL_MAX = 100000.0f; // reference
 static const float    T_OFF_MAX = 1.5f;                              // largest air temperature offset CAL AIRT will store, C
 static const float    SOILT_OFF_MAX = 2.0f;                          // and for the soil NTC, C
 #endif
+
+// ---------------- settings over the air (v0.15.0) ----------------
+// Every value above that a person may tune without a flash, with its limits. The hub writes them over Bluetooth
+// (from the admin site), or type CFG commands over USB. Ids are fixed forever: the cloud's catalog uses them
+// (tools/settings_catalog.py reads this table). Defaults are the values above. See gw_settings.h for the rules.
+static uint8_t  SEND_MASK       = 31;    // what each reading carries besides moisture and supply: 1 air, 2 light, 4 UV, 8 soil EC, 16 soil temperature
+static float    windowSet       = 600;   // window_s: DFU_WINDOW_MS from the next restart (a running window never grows or shrinks)
+static float    calAirSh = NAN, calWaterSh = NAN, ecKSh = NAN, luxSh = NAN, airTSh = NAN, soilTSh = NAN;   // calibration in use, "-" when none
+enum : uint8_t { ID_CAL_AIR = 40, ID_CAL_WATER = 41, ID_EC_K = 42, ID_LUX_SCALE = 43, ID_AIRT_OFF = 44, ID_SOILT_OFF = 45 };
+static const GwSet SETS[] = {
+  // id key               type     variable          scale  min      max       default             flags
+  {1,  "report_s",        GWS_U32, &REPORT_MS,       1000, 5,       3600,     60,                 GWS_RADIO | GWS_INT},
+  {2,  "fast_s",          GWS_U32, &FAST_REPORT_MS,  1000, 2,       60,       5,                  GWS_INT},
+  {3,  "fast_for_s",      GWS_U32, &FAST_FOR_MS,     1000, 30,      3600,     300,                GWS_INT},
+  {4,  "adv_ms",          GWS_U16, &ADV_INTERVAL_MS, 1,    100,     1000,     250,                GWS_RADIO | GWS_INT},
+  {5,  "burst_s",         GWS_U8,  &ADV_BURST_S,     1,    3,       30,       6,                  GWS_RADIO | GWS_INT},
+  {6,  "tx_dbm",          GWS_I8,  &TX_POWER_DBM,    1,    -8,      8,        4,                  GWS_RADIO | GWS_INT},
+  {7,  "window_s",        GWS_F32, &windowSet,       1,    60,      1800,     600,                GWS_BOOT | GWS_INT},
+  {8,  "send",            GWS_U8,  &SEND_MASK,       1,    0,       31,       31,                 GWS_INT},
+  {9,  "air_jump_c",      GWS_F32, &AIR_JUMP_C,      1,    0.5f,    20,       3.0f,               0},
+  {10, "air_jump_rh",     GWS_F32, &AIR_JUMP_RH,     1,    2,       50,       15.0f,              0},
+  {11, "air_confirm_c",   GWS_F32, &AIR_CONFIRM_C,   1,    0.2f,    10,       1.5f,               0},
+  {12, "air_confirm_rh",  GWS_F32, &AIR_CONFIRM_RH,  1,    1,       30,       6.0f,               0},
+  {13, "cap_settle_ms",   GWS_U16, &CAP_SETTLE_MS,   1,    20,      1000,     150,                GWS_RECAL | GWS_INT},
+  {14, "oversample",      GWS_U8,  &OVERSAMPLE,      1,    1,       64,       GW_ESP32 ? 64 : 16, GWS_INT},
+#if !GW_EVT1
+  {15, "dht_warm_ms",     GWS_U16, &DHT_WARMUP_MS,   1,    1000,    3000,     1200,               GWS_INT},
+  {16, "dht_second_ms",   GWS_U16, &DHT_SECOND_MS,   1,    0,       5000,     2100,               GWS_INT},
+#endif
+#if LIGHT_SENSOR == LIGHT_LDR
+  {17, "ldr_r10_ohm",     GWS_F32, &LDR_R10_OHMS,    1,    10000,   300000,   75000,              GWS_RECAL},
+  {18, "ldr_gamma",       GWS_F32, &LDR_GAMMA,       1,    0.4f,    1.2f,     0.8f,               GWS_RECAL},
+  {19, "ldr_fixed_ohm",   GWS_F32, &LDR_FIXED_OHMS,  1,    100,     100000,   1000,               GWS_RECAL},
+#endif
+#if GW_EVT1
+  {20, "ec_flips",        GWS_U8,  &EC_FLIPS,        1,    2,       128,      32,                 GWS_RECAL | GWS_INT},
+  {21, "ec_settle_us",    GWS_U16, &EC_SETTLE_US,    1,    5,       1000,     20,                 GWS_RECAL | GWS_INT},
+  {22, "ec_alpha",        GWS_F32, &EC_ALPHA,        1,    0,       0.05f,    0.02f,              0},
+  {23, "moist_settle_ms", GWS_U16, &MOIST_SETTLE_MS, 1,    1,       100,      5,                  GWS_RECAL | GWS_INT},
+  {24, "moist_vdd_slope", GWS_F32, &MOIST_VDD_SLOPE, 1,    -2000,   2000,     0,                  GWS_RECAL},
+  {25, "ntc_settle_ms",   GWS_U16, &NTC_SETTLE_MS,   1,    1,       200,      10,                 GWS_INT},
+  {26, "light_min_v",     GWS_F32, &LIGHT_MIN_VDD,   1,    2.0f,    3.3f,     2.55f,              0},
+  {27, "ntc_beta",        GWS_F32, &NTC_BETA,        1,    3000,    4500,     3380,               GWS_RECAL},
+#endif
+  // Calibration (written to the board's own calibration records; "-" clears one). Limits as the CAL commands.
+  {ID_CAL_AIR,   "cal_air",       GWS_F32, &calAirSh,   1, 0,     4095,  NAN, GWS_CAL | GWS_INT},
+  {ID_CAL_WATER, "cal_water",     GWS_F32, &calWaterSh, 1, 0,     4095,  NAN, GWS_CAL | GWS_INT},
+#if GW_EVT1
+  {ID_EC_K,      "ec_k",          GWS_F32, &ecKSh,      1, 0.05f, 20,    NAN, GWS_CAL},
+  {ID_LUX_SCALE, "lux_scale",     GWS_F32, &luxSh,      1, 0.2f,  8,     NAN, GWS_CAL},
+  {ID_AIRT_OFF,  "air_t_off_c",   GWS_F32, &airTSh,     1, -1.5f, 1.5f,  NAN, GWS_CAL},
+  {ID_SOILT_OFF, "soil_t_off_c",  GWS_F32, &soilTSh,    1, -2.0f, 2.0f,  NAN, GWS_CAL},
+#endif
+};
+static const int N_SETS = sizeof SETS / sizeof SETS[0];
+static const char *SET_FILE = "/gwset.bin";
+static GwsRec setRec;                                     // the settings record (see "settings over the air" below)
+static const uint8_t  SET_TRIAL_READINGS = 5;             // a change on trial stays only if the hub reaches the node within
+static const uint32_t SET_TRIAL_MS = 20UL * 60 * 1000;    // 5 readings and 20 minutes (both must pass before it goes back)
 
 // ---------------- pins ----------------
 #if GW_EVT1
@@ -1149,7 +1221,8 @@ static void buttonRestart(bool wipe) {
     storeRemove(KEY_FILE);
     keyOk = false;
 #endif
-    Serial.println("Button held 10 s: factory reset (hub link forgotten, calibration kept). Restarting.");
+    storeRemove(SET_FILE);                           // v0.15.0: settings back to their defaults too
+    Serial.println("Button held 10 s: factory reset (hub link and settings forgotten, calibration kept). Restarting.");
     blink(LED_RED, 3);
   } else {
     Serial.println("Button: restarting");
@@ -1426,9 +1499,228 @@ static void printInfo() {
 #else
   Serial.printf("air=%s uv=none ", airSrc);
 #endif
-  Serial.printf("link=%s ", keyOk ? "yes" : "no");
+  Serial.printf("link=%s set=%u%s ", keyOk ? "yes" : "no", setRec.ver, setRec.trial ? "t" : "");
   if (calOk) Serial.printf("cal=yes air=%u water=%u OK\n", cal.air, cal.water);
   else       Serial.println("cal=no OK");
+}
+
+// ---------------- settings over the air and over USB (v0.15.0) ----------------
+// One record in flash (SET_FILE, setRec) holds the overrides in force, their version from the cloud, and while a change is
+// on trial the overrides before it. A change from the hub that touches the radio (report_s, adv_ms, burst_s, tx_dbm) runs
+// on trial: the hub must reach the node again, on a later connection, within SET_TRIAL_READINGS readings and
+// SET_TRIAL_MS, or the node goes back to the values before. Calibration entries go to the calibration records.
+static bool setCorrupt = false;                       // the record was there but failed its check: running on defaults
+static char setErr[48] = "";                          // why the last change was refused (RAM only)
+static uint8_t  setTrialReadings = 0;
+static uint32_t setTrialAt = 0;
+#if GW_NRF52
+static GwsList setStage, setPend;                     // staged over the radio; checked and waiting for the main loop
+static uint16_t setStageVer = 0, setPendVer = 0;
+static volatile bool setStageOpen = false, setApplyDirty = false, setKeepDirty = false;
+#endif
+
+static const char *boardText() {
+#if GW_EVT1
+  return "evt1";
+#elif GW_ESP32
+  return "nano";
+#elif LIGHT_SENSOR == LIGHT_I2C
+  return "i2c";
+#else
+  return "ldr";
+#endif
+}
+
+// The calibration in use, as the settings show it ("-" for none).
+static void calShadow() {
+  calAirSh = calOk ? (float)cal.air : NAN;
+  calWaterSh = calOk ? (float)cal.water : NAN;
+#if GW_EVT1
+  ecKSh = ecCalOk ? ecK : NAN;
+  luxSh = (cal2Mask & CM_LUX) ? luxScale : NAN;
+  airTSh = (cal2Mask & CM_AIRT) ? airTOff : NAN;
+  soilTSh = (cal2Mask & CM_SOILT) ? soilTOff : NAN;
+#endif
+}
+
+// Rules between settings, and the calibration a list would write. nullptr if fine.
+static const char *setCross(const GwsList &l) {
+  auto val = [&](uint8_t id) -> float {             // the value the list asks for, or the default
+    int k = gwsFind(l, id);
+    const GwSet *s = gwsById(SETS, N_SETS, id);
+    return k >= 0 ? l.v[k] : (s ? s->def : NAN);
+  };
+  float tx = val(6);
+  if (!(tx == -8 || tx == -4 || tx == 0 || (tx >= 2 && tx <= 8))) return "6 tx_dbm must be -8, -4, 0 or 2 to 8";
+  if (val(5) * 1000 < 4 * val(4)) return "4 adv_ms: a burst needs at least 4 copies (burst_s x 1000 >= 4 x adv_ms)";
+  if (val(5) >= val(1)) return "5 burst_s must be shorter than report_s";
+  if (val(2) > val(1)) return "2 fast_s can't be slower than report_s";
+#if !GW_EVT1
+  float ds = val(16);
+  if (ds != 0 && ds < 2000) return "16 dht_second_ms must be 0 or 2000 and up (one real read per 2 s)";
+#endif
+  int ka = gwsFind(l, ID_CAL_AIR), kw = gwsFind(l, ID_CAL_WATER);
+  if (ka >= 0 || kw >= 0) {
+    float a = ka >= 0 ? l.v[ka] : calAirSh, w = kw >= 0 ? l.v[kw] : calWaterSh;
+    bool clrA = ka >= 0 && isnan(l.v[ka]), clrW = kw >= 0 && isnan(l.v[kw]);
+    if (clrA != clrW && (clrA || clrW)) return "40/41 clear cal_air and cal_water together";
+    if (!clrA && (isnan(a) || isnan(w))) return "40/41 no moisture calibration yet: send both points";
+    if (!clrA) { const char *why = calReject((uint16_t)lroundf(a), (uint16_t)lroundf(w)); if (why) return why; }
+  }
+  return nullptr;
+}
+
+// Write the calibration entries of a checked list to the calibration records.
+static void setCalWrite(const GwsList &l) {
+  int ka = gwsFind(l, ID_CAL_AIR), kw = gwsFind(l, ID_CAL_WATER);
+  if (ka >= 0 || kw >= 0) {
+    float a = ka >= 0 ? l.v[ka] : calAirSh, w = kw >= 0 ? l.v[kw] : calWaterSh;
+    if (isnan(a)) { storeRemove(CAL_FILE); calOk = false; }
+    else saveCal((uint16_t)lroundf(a), (uint16_t)lroundf(w));
+  }
+#if GW_EVT1
+  int k = gwsFind(l, ID_EC_K);
+  if (k >= 0) {
+    if (isnan(l.v[k])) storeRemove(EC_FILE);
+    else { EcCal c = {EC_MAGIC, l.v[k], 0}; c.check = ecCheck(c); storeWrite(EC_FILE, &c, sizeof c); }
+    loadEcCal();
+  }
+  bool c2 = false;
+  if ((k = gwsFind(l, ID_LUX_SCALE)) >= 0)  { c2 = true; if (isnan(l.v[k])) { cal2Mask &= ~CM_LUX;   luxScale = 1.0f; } else { cal2Mask |= CM_LUX;   luxScale = l.v[k]; } }
+  if ((k = gwsFind(l, ID_AIRT_OFF)) >= 0)   { c2 = true; if (isnan(l.v[k])) { cal2Mask &= ~CM_AIRT;  airTOff = 0.0f; }  else { cal2Mask |= CM_AIRT;  airTOff = l.v[k]; } }
+  if ((k = gwsFind(l, ID_SOILT_OFF)) >= 0)  { c2 = true; if (isnan(l.v[k])) { cal2Mask &= ~CM_SOILT; soilTOff = 0.0f; } else { cal2Mask |= CM_SOILT; soilTOff = l.v[k]; } }
+  if (c2) saveCal2();
+#endif
+  calShadow();
+}
+
+static void setRadioApply() {                         // the radio settings that need a call to take effect
+#if GW_NRF52
+  Bluefruit.setTxPower(TX_POWER_DBM);
+  Bluefruit.Advertising.setFastTimeout(ADV_BURST_S);
+#endif
+}
+
+static void updateSetChar();                          // the Bluetooth readback, defined with the link services
+
+static bool setSave() { gwsSeal(setRec); return storeWrite(SET_FILE, &setRec, sizeof setRec); }
+
+static void loadSettings() {
+  GwsRec r;
+  bool there = storeRead(SET_FILE, &r, sizeof r);
+  if (there && gwsValid(r)) setRec = r;
+  else { setCorrupt = there; gwsBlank(setRec); }
+  char why[48];
+  if (!gwsValidate(SETS, N_SETS, setRec.cur, why, sizeof why) || setCross(setRec.cur)) {   // limits tightened in a newer firmware
+    setCorrupt = true;
+    gwsBlank(setRec);
+  }
+  gwsApply(SETS, N_SETS, setRec.cur);
+  DFU_WINDOW_MS = (uint32_t)lroundf(windowSet) * 1000UL;   // window_s: only at a restart
+  if (setRec.trial) { setTrialReadings = 0; setTrialAt = millis(); }
+}
+
+// Check a list, then make it the overrides in force. trial: it came over the radio. ver 0: a change typed over USB.
+// Returns nullptr, or why it was refused (nothing changes then).
+static const char *setCommit(GwsList l, uint16_t ver, bool trial) {
+  static char why[48];
+  if (!gwsValidate(SETS, N_SETS, l, why, sizeof why)) return why;
+  const char *x = setCross(l);
+  if (x) { strlcpy(why, x, sizeof why); return why; }
+  setCalWrite(l);
+  gwsNoCal(SETS, N_SETS, l);
+  bool radio = gwsChanged(SETS, N_SETS, setRec.cur, l, GWS_RADIO);
+  if (trial && radio) {
+    if (!setRec.trial) { setRec.prev = setRec.cur; setRec.prevVer = setRec.ver; }   // a change on top of a trial keeps the first "before"
+    setRec.trial = 1;
+    setTrialReadings = 0; setTrialAt = millis();
+  } else if (!setRec.trial) {
+    setRec.prev = l; setRec.prevVer = ver;
+  }
+  setRec.cur = l;
+  setRec.ver = ver;
+  gwsApply(SETS, N_SETS, setRec.cur);
+  setRadioApply();
+  setSave();
+  return nullptr;
+}
+
+static void setKeep() {                               // the hub reached the node with the values on trial: keep them
+  if (!setRec.trial) return;
+  setRec.trial = 0;
+  setRec.prev = setRec.cur; setRec.prevVer = setRec.ver;
+  setSave();
+  Serial.printf("Settings v%u kept: the hub reached this node with them\n", setRec.ver);
+}
+
+static void setRevert(const char *why) {
+  if (!setRec.trial) return;
+  setRec.revVer = setRec.ver;
+  setRec.cur = setRec.prev; setRec.ver = setRec.prevVer;
+  setRec.trial = 0;
+  gwsApply(SETS, N_SETS, setRec.cur);
+  setRadioApply();
+  setSave();
+  Serial.printf("Settings v%u rolled back to v%u: %s\n", setRec.revVer, setRec.ver, why);
+}
+
+static void setAfterReading() {                       // once per reading: is a trial over?
+  if (!setRec.trial) return;
+  if (setTrialReadings < 255) setTrialReadings++;
+  if (setTrialReadings >= SET_TRIAL_READINGS && millis() - setTrialAt >= SET_TRIAL_MS) setRevert("the hub didn't reach the node with them");
+}
+
+// The readback: "v=7;t=0;pv=6;rv=0;ev=0;e=;b=evt1;x=0;c=1:60,2:5,...". The hub passes it to the cloud as it is.
+static size_t setText(char *out, size_t cap) {
+  int k = snprintf(out, cap, "v=%u;t=%u;pv=%u;rv=%u;ev=%u;e=%s;b=%s;x=%d;c=", setRec.ver, setRec.trial, setRec.prevVer, setRec.revVer,
+                   setRec.errVer, setErr, boardText(), setCorrupt ? 1 : 0);
+  if (k < 0 || (size_t)k >= cap) return 0;
+  return k + gwsDump(SETS, N_SETS, out + k, cap - k);
+}
+
+// CFG over USB. Changes made here are version 0: a node the cloud manages gets the cloud's values back at its next
+// check (the cloud is where a linked node's settings live). The trial doesn't apply: you are standing next to it.
+static void cfgCommand(char *arg) {
+  while (*arg == ' ') arg++;
+  if (!*arg || !strcmp(arg, "SHOW")) {
+    Serial.printf("CFG version=%u trial=%u previous=%u rolled_back=%u refused=%u board=%s%s\n", setRec.ver, setRec.trial, setRec.prevVer,
+                  setRec.revVer, setRec.errVer, boardText(), setCorrupt ? " (record was damaged: defaults)" : "");
+    for (int i = 0; i < N_SETS; i++) {
+      const GwSet &s = SETS[i];
+      char v[16], d[16], lo[16], hi[16];
+      gwsFmt(v, sizeof v, gwsGet(s)); gwsFmt(d, sizeof d, s.def); gwsFmt(lo, sizeof lo, s.min); gwsFmt(hi, sizeof hi, s.max);
+      bool over = gwsFind(setRec.cur, s.id) >= 0;
+      Serial.printf("CFG %-16s id=%-3u value=%-8s default=%-8s min=%s max=%s%s%s%s%s\n", s.key, s.id, v, d, lo, hi, over ? " changed" : "",
+                    (s.flags & GWS_RADIO) ? " radio" : "", (s.flags & GWS_BOOT) ? " at-restart" : "", (s.flags & GWS_CAL) ? " calibration" : "");
+    }
+    Serial.println("CFG OK");
+    return;
+  }
+  GwsList l = setRec.cur;
+  if (!strcmp(arg, "DEFAULTS")) l.n = 0;
+  else if (!strcmp(arg, "KEEP")) { setKeep(); updateSetChar(); Serial.println("CFG KEPT OK"); return; }
+  else {
+    char key[24] = "", val[20] = "";
+    bool def = sscanf(arg, "DEFAULT %23s", key) == 1;
+    if (!def && sscanf(arg, "SET %23s %19s", key, val) != 2) { Serial.println("CFG FAIL reason=usage: CFG | CFG SET <key> <value> | CFG DEFAULT <key> | CFG DEFAULTS | CFG KEEP"); return; }
+    const GwSet *s = gwsByKey(SETS, N_SETS, key);
+    if (!s && atoi(key) > 0) s = gwsById(SETS, N_SETS, (uint8_t)atoi(key));
+    if (!s) { Serial.printf("CFG FAIL reason=unknown setting %s\n", key); return; }
+    if (def) {
+      if (s->flags & GWS_CAL) { Serial.println("CFG FAIL reason=a calibration has no default: CFG SET <key> - clears it"); return; }
+      gwsDelIn(l, s->id);
+    } else {
+      char *e;
+      float v = (val[0] == '-' && !val[1]) ? NAN : strtof(val, &e);
+      if (!isnan(v) && *e) { Serial.printf("CFG FAIL reason=not a number: %s\n", val); return; }
+      gwsSetIn(l, s->id, v);
+    }
+  }
+  const char *why = setCommit(l, 0, false);
+  if (why) { Serial.printf("CFG FAIL reason=%s\n", why); return; }
+  if (setRec.trial) setKeep();                        // a USB change ends any trial: the values in force are the ones you set
+  updateSetChar();
+  Serial.println("CFG SAVED OK");
 }
 
 static void handleCommand(char *line) {
@@ -1466,6 +1758,7 @@ static void handleCommand(char *line) {
 #else
   else if (!strcmp(line, "UNLINK"))    Serial.println("UNLINKED OK (this test node never links to a hub)");
 #endif
+  else if (!strcmp(line, "CFG") || !strncmp(line, "CFG ", 4)) cfgCommand(line + 3);
   else if (!strcmp(line, "SETTLE"))    settleTest();
   else if (!strcmp(line, "FAST"))      { fastUntil = millis() + FAST_FOR_MS; fastKick = true; Serial.printf("FAST interval_ms=%lu for_s=%lu OK\n", (unsigned long)FAST_REPORT_MS, (unsigned long)(FAST_FOR_MS / 1000)); }
   else if (line[0]) Serial.printf("ERR unknown command: %s\n", line);
@@ -1553,6 +1846,8 @@ BLECharacteristic gwAuth(UUID_GW_AUTH);              // write: first 16 bytes of
 BLECharacteristic gwKey(UUID_GW_KEY);                // write: a new 16-byte link key (in the window, or once authenticated)
 static const uint8_t UUID_GW_DIAG[16] = GW_UUID(0x06);
 BLECharacteristic gwDiag(UUID_GW_DIAG);              // read: "up=..;rst=..;n=..;..." node health for the hub's diagnostics page
+static const uint8_t UUID_GW_SET[16] = GW_UUID(0x07);
+BLECharacteristic gwSet(UUID_GW_SET);                // read: the settings readback (setText); write: settings steps, linked hub only (v0.15.0)
 
 
 static uint32_t keyCheck(const KeyData &k) {
@@ -1666,10 +1961,59 @@ static void keyWriteCb(uint16_t conn, BLECharacteristic *, ble_gatts_evt_write_t
   updateInfo();
 }
 
+// Settings over the radio (v0.15.0): only a connection that proved the link key. Each write is one step (gw_settings.h).
+// A commit is checked here, so the hub's write gets a refusal right away; the main loop applies and saves it.
+static void setWriteCb(uint16_t conn, BLECharacteristic *, ble_gatts_evt_write_t *r) {
+  bool ok = plainWrite(r) && authed && r->len >= 1;
+  if (ok) {
+    const uint8_t *d = r->data;
+    switch (d[0]) {
+      case GWS_OP_BEGIN: ok = r->len == 3; if (ok) { setStage.n = 0; setStageVer = (uint16_t)(d[1] | d[2] << 8); setStageOpen = true; } break;
+      case GWS_OP_SET:   { float v; ok = r->len == 6 && setStageOpen; if (ok) { memcpy(&v, d + 2, 4); ok = isfinite(v) && gwsSetIn(setStage, d[1], v); } break; }
+      case GWS_OP_CLEAR: ok = r->len == 2 && setStageOpen && gwsSetIn(setStage, d[1], NAN); break;
+      case GWS_OP_COMMIT: {
+        ok = r->len == 1 && setStageOpen && !setApplyDirty;
+        if (!ok) break;
+        setStageOpen = false;
+        char why[48];
+        const char *x = nullptr;
+        if (!gwsValidate(SETS, N_SETS, setStage, why, sizeof why)) x = why;
+        else x = setCross(setStage);
+        if (x) {                                   // refused: nothing changes; the readback says why
+          strlcpy(setErr, x, sizeof setErr);
+          setRec.errVer = setStageVer;
+          ok = false;
+        } else {
+          setPend = setStage; setPendVer = setStageVer; setErr[0] = 0;
+        }
+        setApplyDirty = true;                      // either way the main loop saves and updates the readback
+        xSemaphoreGive(wakeSem);
+        break;
+      }
+      case GWS_OP_KEEP: ok = r->len == 1; if (ok) { setKeepDirty = true; xSemaphoreGive(wakeSem); } break;
+      default: ok = false;
+    }
+  }
+  replyWrite(conn, ok, r);
+}
+
+static void updateSetChar() { char b[400]; setText(b, sizeof b); gwSet.write(b); }
+
 static void connectCb(uint16_t) { authed = false; connects++; newNonce(); updateInfo(); updateDiag(); }
 static void disconnectCb(uint16_t, uint8_t) { authed = false; newNonce(); }
 
 static void serviceLink() {
+  if (setApplyDirty) {                               // a commit from the hub (v0.15.0)
+    if (setErr[0]) { setSave(); Serial.printf("Settings v%u from the hub refused: %s\n", setRec.errVer, setErr); }
+    else {
+      const char *why = setCommit(setPend, setPendVer, true);
+      if (why) { strlcpy(setErr, why, sizeof setErr); setRec.errVer = setPendVer; setSave(); Serial.printf("Settings v%u refused: %s\n", setPendVer, why); }
+      else Serial.printf("Settings v%u from the hub in force%s\n", setRec.ver, setRec.trial ? " (on trial until the hub reaches this node again)" : "");
+    }
+    setApplyDirty = false;
+    updateSetChar();
+  }
+  if (setKeepDirty) { setKeepDirty = false; setKeep(); updateSetChar(); }
   if (!keyDirty) return;
   keyDirty = false;
   Serial.println(saveKey() ? "Linked to a hub (link key saved)" : "Link key couldn't be saved");
@@ -1752,6 +2096,8 @@ static void beginLinkServices() {
   gwKey.setProperties(CHR_PROPS_WRITE);   gwKey.setPermission(SECMODE_NO_ACCESS, SECMODE_OPEN);   gwKey.setFixedLen(16);
   gwKey.setWriteAuthorizeCallback(keyWriteCb, false); gwKey.begin();
   gwDiag.setProperties(CHR_PROPS_READ);   gwDiag.setPermission(SECMODE_OPEN, SECMODE_NO_ACCESS);  gwDiag.setMaxLen(160); gwDiag.begin();
+  gwSet.setProperties(CHR_PROPS_READ | CHR_PROPS_WRITE); gwSet.setPermission(SECMODE_OPEN, SECMODE_OPEN); gwSet.setMaxLen(400);
+  gwSet.setWriteAuthorizeCallback(setWriteCb, false); gwSet.begin();   // on the event itself, with the full write (as the key)
 
   dfuSvc.begin();
   BLECharacteristic pkt(UUID_DFU_PKT);
@@ -1766,6 +2112,7 @@ static void beginLinkServices() {
   newNonce();
   updateInfo();
   updateDiag();
+  updateSetChar();
 }
 
 static void advertise(const uint8_t *svc, uint8_t len) {
@@ -1794,7 +2141,8 @@ static void advertise(const uint8_t *svc, uint8_t len) {
 // Broadcast only. The adverts are non-connectable, so the hub reads the packet but never connects:
 // no link key, no Bluetooth updates (the hub only checks nodes whose adverts accept connections).
 static BLEAdvertising *adv = nullptr;
-static uint32_t burstEndsAt = 0;                     // millis() when the current burst stops (0 = radio quiet)
+static uint32_t burstEndsAt = 0;
+static void updateSetChar() {}                       // no link, so no settings over the radio: CFG over USB only                     // millis() when the current burst stops (0 = radio quiet)
 
 static void bleBegin() {
   BLEDevice::init("GW");
@@ -1865,6 +2213,8 @@ void setup() {
   loadEcCal();
   loadCal2();
 #endif
+  calShadow();
+  loadSettings();                                    // v0.15.0: overrides from the hub or CFG (before the radio starts)
 #if LIGHT_SENSOR == LIGHT_I2C
   Wire.begin();
   shtOk  = sht4xBegin();
@@ -1916,6 +2266,8 @@ void setup() {
 #else
   Serial.println("Arduino Nano ESP32 test node: broadcast only. The hub reads it but won't link or update it; flash it over USB.");
 #endif
+  Serial.printf("Settings v%u%s%s: %u changed from the defaults (CFG lists them)\n", setRec.ver, setRec.trial ? " on trial" : "",
+                setCorrupt ? ", record was damaged so defaults are in force" : "", setRec.cur.n);
   if (calOk) Serial.printf("Factory calibration: air %u, water %u (sending moisture %%)\n", cal.air, cal.water);
   else       Serial.println("No factory calibration yet (sending the raw capacitive count). Send CAL AIR, then CAL WATER.");
 #if GW_EVT1
@@ -1960,7 +2312,10 @@ void loop() {
   int32_t capPct = calOk ? (int32_t)probeScaleX100(cap) : -1;
 
   uint8_t svc[31];
-  uint8_t len = buildBTHome(svc, pid, airOk, tempC, rh, luxOk, lux, vdd, capPct, cap, uvOk, uvi);
+  // send (v0.15.0): what the packet carries besides moisture and supply. Read either way, so the serial line and
+  // the air filter don't change; only the packet does.
+  bool airTx = airOk && (SEND_MASK & 1), luxTx = luxOk && (SEND_MASK & 2), uvTx = uvOk && (SEND_MASK & 4);
+  uint8_t len = buildBTHome(svc, pid, airTx, tempC, rh, luxTx, lux, vdd, capPct, cap, uvTx, uvi);
 #if GW_EVT1
   {                                                  // soil EC and temperature ride on every reading (no UV block to share with)
     float ohms = readSoilOhms(), soilC = 0;
@@ -1970,10 +2325,11 @@ void loop() {
     lastEcOk = true;                                 // an open circuit reads 0 uS/cm: dry soil, or the stake is out
     lastSoilOk = soilOk;
     if (soilOk) lastSoilC = soilC;
-    len = appendSoil(svc, len, true, ecWire(lastEcUs, ecCalOk), soilOk, soilC);   // top bit: not calibrated yet
+    len = appendSoil(svc, len, (SEND_MASK & 8) != 0, ecWire(lastEcUs, ecCalOk), soilOk && (SEND_MASK & 16), soilC);   // top bit: not calibrated yet
   }
 #endif
   advertise(svc, len);
+  setAfterReading();                                 // v0.15.0: a change on trial goes back if the hub hasn't reached the node
   uint32_t now = millis(), dt = lastSentAt ? now - lastSentAt : 0;
   lastSentAt = now;
 

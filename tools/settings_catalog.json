@@ -1,0 +1,969 @@
+{
+ "_note": "Made by groundwell-firmware/tools/settings_catalog.py from the SETS tables. Do not edit by hand.",
+ "nodeBoards": [
+  "evt1",
+  "ldr",
+  "i2c",
+  "nano"
+ ],
+ "node": [
+  {
+   "id": 1,
+   "key": "report_s",
+   "type": "u32",
+   "var": "REPORT_MS",
+   "scale": 1000,
+   "min": 5,
+   "max": 3600,
+   "def": 60,
+   "flags": [
+    "radio",
+    "int"
+   ],
+   "boards": [
+    "evt1",
+    "ldr",
+    "i2c",
+    "nano"
+   ]
+  },
+  {
+   "id": 2,
+   "key": "fast_s",
+   "type": "u32",
+   "var": "FAST_REPORT_MS",
+   "scale": 1000,
+   "min": 2,
+   "max": 60,
+   "def": 5,
+   "flags": [
+    "int"
+   ],
+   "boards": [
+    "evt1",
+    "ldr",
+    "i2c",
+    "nano"
+   ]
+  },
+  {
+   "id": 3,
+   "key": "fast_for_s",
+   "type": "u32",
+   "var": "FAST_FOR_MS",
+   "scale": 1000,
+   "min": 30,
+   "max": 3600,
+   "def": 300,
+   "flags": [
+    "int"
+   ],
+   "boards": [
+    "evt1",
+    "ldr",
+    "i2c",
+    "nano"
+   ]
+  },
+  {
+   "id": 4,
+   "key": "adv_ms",
+   "type": "u16",
+   "var": "ADV_INTERVAL_MS",
+   "scale": 1,
+   "min": 100,
+   "max": 1000,
+   "def": 250,
+   "flags": [
+    "radio",
+    "int"
+   ],
+   "boards": [
+    "evt1",
+    "ldr",
+    "i2c",
+    "nano"
+   ]
+  },
+  {
+   "id": 5,
+   "key": "burst_s",
+   "type": "u8",
+   "var": "ADV_BURST_S",
+   "scale": 1,
+   "min": 3,
+   "max": 30,
+   "def": 6,
+   "flags": [
+    "radio",
+    "int"
+   ],
+   "boards": [
+    "evt1",
+    "ldr",
+    "i2c",
+    "nano"
+   ]
+  },
+  {
+   "id": 6,
+   "key": "tx_dbm",
+   "type": "i8",
+   "var": "TX_POWER_DBM",
+   "scale": 1,
+   "min": -8,
+   "max": 8,
+   "def": 4,
+   "flags": [
+    "radio",
+    "int"
+   ],
+   "boards": [
+    "evt1",
+    "ldr",
+    "i2c",
+    "nano"
+   ]
+  },
+  {
+   "id": 7,
+   "key": "window_s",
+   "type": "f32",
+   "var": "windowSet",
+   "scale": 1,
+   "min": 60,
+   "max": 1800,
+   "def": 600,
+   "flags": [
+    "boot",
+    "int"
+   ],
+   "boards": [
+    "evt1",
+    "ldr",
+    "i2c",
+    "nano"
+   ]
+  },
+  {
+   "id": 8,
+   "key": "send",
+   "type": "u8",
+   "var": "SEND_MASK",
+   "scale": 1,
+   "min": 0,
+   "max": 31,
+   "def": 31,
+   "flags": [
+    "int"
+   ],
+   "boards": [
+    "evt1",
+    "ldr",
+    "i2c",
+    "nano"
+   ]
+  },
+  {
+   "id": 9,
+   "key": "air_jump_c",
+   "type": "f32",
+   "var": "AIR_JUMP_C",
+   "scale": 1,
+   "min": 0.5,
+   "max": 20,
+   "def": 3.0,
+   "flags": [],
+   "boards": [
+    "evt1",
+    "ldr",
+    "i2c",
+    "nano"
+   ]
+  },
+  {
+   "id": 10,
+   "key": "air_jump_rh",
+   "type": "f32",
+   "var": "AIR_JUMP_RH",
+   "scale": 1,
+   "min": 2,
+   "max": 50,
+   "def": 15.0,
+   "flags": [],
+   "boards": [
+    "evt1",
+    "ldr",
+    "i2c",
+    "nano"
+   ]
+  },
+  {
+   "id": 11,
+   "key": "air_confirm_c",
+   "type": "f32",
+   "var": "AIR_CONFIRM_C",
+   "scale": 1,
+   "min": 0.2,
+   "max": 10,
+   "def": 1.5,
+   "flags": [],
+   "boards": [
+    "evt1",
+    "ldr",
+    "i2c",
+    "nano"
+   ]
+  },
+  {
+   "id": 12,
+   "key": "air_confirm_rh",
+   "type": "f32",
+   "var": "AIR_CONFIRM_RH",
+   "scale": 1,
+   "min": 1,
+   "max": 30,
+   "def": 6.0,
+   "flags": [],
+   "boards": [
+    "evt1",
+    "ldr",
+    "i2c",
+    "nano"
+   ]
+  },
+  {
+   "id": 13,
+   "key": "cap_settle_ms",
+   "type": "u16",
+   "var": "CAP_SETTLE_MS",
+   "scale": 1,
+   "min": 20,
+   "max": 1000,
+   "def": 150,
+   "flags": [
+    "recal",
+    "int"
+   ],
+   "boards": [
+    "evt1",
+    "ldr",
+    "i2c",
+    "nano"
+   ]
+  },
+  {
+   "id": 14,
+   "key": "oversample",
+   "type": "u8",
+   "var": "OVERSAMPLE",
+   "scale": 1,
+   "min": 1,
+   "max": 64,
+   "def": 16,
+   "flags": [
+    "int"
+   ],
+   "defBy": {
+    "nano": 64
+   },
+   "boards": [
+    "evt1",
+    "ldr",
+    "i2c",
+    "nano"
+   ]
+  },
+  {
+   "id": 15,
+   "key": "dht_warm_ms",
+   "type": "u16",
+   "var": "DHT_WARMUP_MS",
+   "scale": 1,
+   "min": 1000,
+   "max": 3000,
+   "def": 1200,
+   "flags": [
+    "int"
+   ],
+   "boards": [
+    "ldr",
+    "i2c",
+    "nano"
+   ]
+  },
+  {
+   "id": 16,
+   "key": "dht_second_ms",
+   "type": "u16",
+   "var": "DHT_SECOND_MS",
+   "scale": 1,
+   "min": 0,
+   "max": 5000,
+   "def": 2100,
+   "flags": [
+    "int"
+   ],
+   "boards": [
+    "ldr",
+    "i2c",
+    "nano"
+   ]
+  },
+  {
+   "id": 17,
+   "key": "ldr_r10_ohm",
+   "type": "f32",
+   "var": "LDR_R10_OHMS",
+   "scale": 1,
+   "min": 10000,
+   "max": 300000,
+   "def": 75000,
+   "flags": [
+    "recal"
+   ],
+   "boards": [
+    "ldr",
+    "nano"
+   ]
+  },
+  {
+   "id": 18,
+   "key": "ldr_gamma",
+   "type": "f32",
+   "var": "LDR_GAMMA",
+   "scale": 1,
+   "min": 0.4,
+   "max": 1.2,
+   "def": 0.8,
+   "flags": [
+    "recal"
+   ],
+   "boards": [
+    "ldr",
+    "nano"
+   ]
+  },
+  {
+   "id": 19,
+   "key": "ldr_fixed_ohm",
+   "type": "f32",
+   "var": "LDR_FIXED_OHMS",
+   "scale": 1,
+   "min": 100,
+   "max": 100000,
+   "def": 1000,
+   "flags": [
+    "recal"
+   ],
+   "boards": [
+    "ldr",
+    "nano"
+   ]
+  },
+  {
+   "id": 20,
+   "key": "ec_flips",
+   "type": "u8",
+   "var": "EC_FLIPS",
+   "scale": 1,
+   "min": 2,
+   "max": 128,
+   "def": 32,
+   "flags": [
+    "recal",
+    "int"
+   ],
+   "boards": [
+    "evt1"
+   ]
+  },
+  {
+   "id": 21,
+   "key": "ec_settle_us",
+   "type": "u16",
+   "var": "EC_SETTLE_US",
+   "scale": 1,
+   "min": 5,
+   "max": 1000,
+   "def": 20,
+   "flags": [
+    "recal",
+    "int"
+   ],
+   "boards": [
+    "evt1"
+   ]
+  },
+  {
+   "id": 22,
+   "key": "ec_alpha",
+   "type": "f32",
+   "var": "EC_ALPHA",
+   "scale": 1,
+   "min": 0,
+   "max": 0.05,
+   "def": 0.02,
+   "flags": [],
+   "boards": [
+    "evt1"
+   ]
+  },
+  {
+   "id": 23,
+   "key": "moist_settle_ms",
+   "type": "u16",
+   "var": "MOIST_SETTLE_MS",
+   "scale": 1,
+   "min": 1,
+   "max": 100,
+   "def": 5,
+   "flags": [
+    "recal",
+    "int"
+   ],
+   "boards": [
+    "evt1"
+   ]
+  },
+  {
+   "id": 24,
+   "key": "moist_vdd_slope",
+   "type": "f32",
+   "var": "MOIST_VDD_SLOPE",
+   "scale": 1,
+   "min": -2000,
+   "max": 2000,
+   "def": 0,
+   "flags": [
+    "recal"
+   ],
+   "boards": [
+    "evt1"
+   ]
+  },
+  {
+   "id": 25,
+   "key": "ntc_settle_ms",
+   "type": "u16",
+   "var": "NTC_SETTLE_MS",
+   "scale": 1,
+   "min": 1,
+   "max": 200,
+   "def": 10,
+   "flags": [
+    "int"
+   ],
+   "boards": [
+    "evt1"
+   ]
+  },
+  {
+   "id": 26,
+   "key": "light_min_v",
+   "type": "f32",
+   "var": "LIGHT_MIN_VDD",
+   "scale": 1,
+   "min": 2.0,
+   "max": 3.3,
+   "def": 2.55,
+   "flags": [],
+   "boards": [
+    "evt1"
+   ]
+  },
+  {
+   "id": 27,
+   "key": "ntc_beta",
+   "type": "f32",
+   "var": "NTC_BETA",
+   "scale": 1,
+   "min": 3000,
+   "max": 4500,
+   "def": 3380,
+   "flags": [
+    "recal"
+   ],
+   "boards": [
+    "evt1"
+   ]
+  },
+  {
+   "id": 40,
+   "key": "cal_air",
+   "type": "f32",
+   "var": "calAirSh",
+   "scale": 1,
+   "min": 0,
+   "max": 4095,
+   "def": null,
+   "flags": [
+    "cal",
+    "int"
+   ],
+   "boards": [
+    "evt1",
+    "ldr",
+    "i2c",
+    "nano"
+   ]
+  },
+  {
+   "id": 41,
+   "key": "cal_water",
+   "type": "f32",
+   "var": "calWaterSh",
+   "scale": 1,
+   "min": 0,
+   "max": 4095,
+   "def": null,
+   "flags": [
+    "cal",
+    "int"
+   ],
+   "boards": [
+    "evt1",
+    "ldr",
+    "i2c",
+    "nano"
+   ]
+  },
+  {
+   "id": 42,
+   "key": "ec_k",
+   "type": "f32",
+   "var": "ecKSh",
+   "scale": 1,
+   "min": 0.05,
+   "max": 20,
+   "def": null,
+   "flags": [
+    "cal"
+   ],
+   "boards": [
+    "evt1"
+   ]
+  },
+  {
+   "id": 43,
+   "key": "lux_scale",
+   "type": "f32",
+   "var": "luxSh",
+   "scale": 1,
+   "min": 0.2,
+   "max": 8,
+   "def": null,
+   "flags": [
+    "cal"
+   ],
+   "boards": [
+    "evt1"
+   ]
+  },
+  {
+   "id": 44,
+   "key": "air_t_off_c",
+   "type": "f32",
+   "var": "airTSh",
+   "scale": 1,
+   "min": -1.5,
+   "max": 1.5,
+   "def": null,
+   "flags": [
+    "cal"
+   ],
+   "boards": [
+    "evt1"
+   ]
+  },
+  {
+   "id": 45,
+   "key": "soil_t_off_c",
+   "type": "f32",
+   "var": "soilTSh",
+   "scale": 1,
+   "min": -2.0,
+   "max": 2.0,
+   "def": null,
+   "flags": [
+    "cal"
+   ],
+   "boards": [
+    "evt1"
+   ]
+  }
+ ],
+ "hub": [
+  {
+   "id": 1,
+   "key": "node_ivl_s",
+   "type": "u32",
+   "var": "NODE_INTERVAL_MS",
+   "scale": 1000,
+   "min": 5,
+   "max": 3600,
+   "def": 60,
+   "flags": [
+    "int"
+   ]
+  },
+  {
+   "id": 2,
+   "key": "upload_s",
+   "type": "u32",
+   "var": "UPLOAD_MS",
+   "scale": 1000,
+   "min": 30,
+   "max": 900,
+   "def": 120,
+   "flags": [
+    "radio",
+    "int"
+   ]
+  },
+  {
+   "id": 3,
+   "key": "stale_s",
+   "type": "u32",
+   "var": "STALE_MS",
+   "scale": 1000,
+   "min": 60,
+   "max": 7200,
+   "def": 300,
+   "flags": [
+    "int"
+   ]
+  },
+  {
+   "id": 4,
+   "key": "climate_s",
+   "type": "u32",
+   "var": "CLIMATE_MS",
+   "scale": 1000,
+   "min": 10,
+   "max": 3600,
+   "def": 60,
+   "flags": [
+    "int"
+   ]
+  },
+  {
+   "id": 5,
+   "key": "soil_dry_ps",
+   "type": "f32",
+   "var": "SOIL_DRY_PS",
+   "scale": 1,
+   "min": 0,
+   "max": 100,
+   "def": 30,
+   "flags": []
+  },
+  {
+   "id": 6,
+   "key": "soil_wet_ps",
+   "type": "f32",
+   "var": "SOIL_WET_PS",
+   "scale": 1,
+   "min": 0,
+   "max": 100,
+   "def": 75,
+   "flags": []
+  },
+  {
+   "id": 7,
+   "key": "scan_ivl_ms",
+   "type": "u16",
+   "var": "HUB_SCAN_INTERVAL_MS",
+   "scale": 1,
+   "min": 20,
+   "max": 1000,
+   "def": 160,
+   "flags": [
+    "radio",
+    "int"
+   ]
+  },
+  {
+   "id": 8,
+   "key": "scan_win_ms",
+   "type": "u16",
+   "var": "HUB_SCAN_WINDOW_MS",
+   "scale": 1,
+   "min": 10,
+   "max": 1000,
+   "def": 40,
+   "flags": [
+    "radio",
+    "int"
+   ]
+  },
+  {
+   "id": 9,
+   "key": "cpu_mhz",
+   "type": "u32",
+   "var": "HUB_CPU_MHZ",
+   "scale": 1,
+   "min": 0,
+   "max": 160,
+   "def": 80,
+   "flags": [
+    "radio",
+    "int"
+   ]
+  },
+  {
+   "id": 10,
+   "key": "wifi_ps",
+   "type": "u8",
+   "var": "HUB_WIFI_PS",
+   "scale": 1,
+   "min": 0,
+   "max": 2,
+   "def": 2,
+   "flags": [
+    "radio",
+    "int"
+   ]
+  },
+  {
+   "id": 11,
+   "key": "wifi_retry_s",
+   "type": "u32",
+   "var": "WIFI_RETRY_MS",
+   "scale": 1000,
+   "min": 10,
+   "max": 600,
+   "def": 30,
+   "flags": [
+    "int"
+   ]
+  },
+  {
+   "id": 12,
+   "key": "wifi_reboot_min",
+   "type": "u32",
+   "var": "WIFI_REBOOT_MS",
+   "scale": 60000,
+   "min": 5,
+   "max": 240,
+   "def": 30,
+   "flags": [
+    "int"
+   ]
+  },
+  {
+   "id": 13,
+   "key": "net_kick_min",
+   "type": "u32",
+   "var": "NET_KICK_MS",
+   "scale": 60000,
+   "min": 2,
+   "max": 120,
+   "def": 10,
+   "flags": [
+    "int"
+   ]
+  },
+  {
+   "id": 14,
+   "key": "net_reboot_min",
+   "type": "u32",
+   "var": "NET_REBOOT_MS",
+   "scale": 60000,
+   "min": 5,
+   "max": 240,
+   "def": 30,
+   "flags": [
+    "int"
+   ]
+  },
+  {
+   "id": 15,
+   "key": "check_h",
+   "type": "u32",
+   "var": "CHECK_EVERY_MS",
+   "scale": 3600000,
+   "min": 1,
+   "max": 168,
+   "def": 24,
+   "flags": [
+    "int"
+   ]
+  },
+  {
+   "id": 16,
+   "key": "update_min_v",
+   "type": "f32",
+   "var": "UPDATE_MIN_V",
+   "scale": 1,
+   "min": 2.4,
+   "max": 3.2,
+   "def": 2.7,
+   "flags": []
+  },
+  {
+   "id": 17,
+   "key": "pair_rssi",
+   "type": "i8",
+   "var": "PAIR_RSSI_MIN",
+   "scale": 1,
+   "min": -90,
+   "max": -30,
+   "def": -65,
+   "flags": [
+    "int"
+   ]
+  },
+  {
+   "id": 18,
+   "key": "upload_mask",
+   "type": "u8",
+   "var": "UP_MASK",
+   "scale": 1,
+   "min": 0,
+   "max": 15,
+   "def": 15,
+   "flags": [
+    "int"
+   ]
+  },
+  {
+   "id": 30,
+   "key": "own_report_s",
+   "type": "u32",
+   "var": "REPORT_MS",
+   "scale": 1000,
+   "min": 5,
+   "max": 3600,
+   "def": 60,
+   "flags": [
+    "int"
+   ]
+  },
+  {
+   "id": 31,
+   "key": "own_cap_settle_ms",
+   "type": "u16",
+   "var": "CAP_SETTLE_MS",
+   "scale": 1,
+   "min": 20,
+   "max": 1000,
+   "def": 150,
+   "flags": [
+    "recal",
+    "int"
+   ]
+  },
+  {
+   "id": 32,
+   "key": "own_oversample",
+   "type": "u8",
+   "var": "OVERSAMPLE",
+   "scale": 1,
+   "min": 1,
+   "max": 64,
+   "def": 64,
+   "flags": [
+    "int"
+   ]
+  },
+  {
+   "id": 33,
+   "key": "own_air_jump_c",
+   "type": "f32",
+   "var": "AIR_JUMP_C",
+   "scale": 1,
+   "min": 0.5,
+   "max": 20,
+   "def": 3.0,
+   "flags": []
+  },
+  {
+   "id": 34,
+   "key": "own_air_jump_rh",
+   "type": "f32",
+   "var": "AIR_JUMP_RH",
+   "scale": 1,
+   "min": 2,
+   "max": 50,
+   "def": 15.0,
+   "flags": []
+  },
+  {
+   "id": 35,
+   "key": "own_air_confirm_c",
+   "type": "f32",
+   "var": "AIR_CONFIRM_C",
+   "scale": 1,
+   "min": 0.2,
+   "max": 10,
+   "def": 1.5,
+   "flags": []
+  },
+  {
+   "id": 36,
+   "key": "own_air_confirm_rh",
+   "type": "f32",
+   "var": "AIR_CONFIRM_RH",
+   "scale": 1,
+   "min": 1,
+   "max": 30,
+   "def": 6.0,
+   "flags": []
+  },
+  {
+   "id": 37,
+   "key": "own_ldr_r10_ohm",
+   "type": "f32",
+   "var": "LDR_R10_OHMS",
+   "scale": 1,
+   "min": 10000,
+   "max": 300000,
+   "def": 75000,
+   "flags": [
+    "recal"
+   ]
+  },
+  {
+   "id": 38,
+   "key": "own_ldr_gamma",
+   "type": "f32",
+   "var": "LDR_GAMMA",
+   "scale": 1,
+   "min": 0.4,
+   "max": 1.2,
+   "def": 0.8,
+   "flags": [
+    "recal"
+   ]
+  },
+  {
+   "id": 39,
+   "key": "own_ec_flips",
+   "type": "u8",
+   "var": "EC_FLIPS",
+   "scale": 1,
+   "min": 2,
+   "max": 128,
+   "def": 32,
+   "flags": [
+    "recal",
+    "int"
+   ]
+  },
+  {
+   "id": 40,
+   "key": "own_ec_settle_us",
+   "type": "u16",
+   "var": "EC_SETTLE_US",
+   "scale": 1,
+   "min": 5,
+   "max": 1000,
+   "def": 20,
+   "flags": [
+    "recal",
+    "int"
+   ]
+  }
+ ]
+}
