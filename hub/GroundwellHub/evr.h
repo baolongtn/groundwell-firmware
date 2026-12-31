@@ -25,7 +25,7 @@ enum EvrSev : uint8_t { S_DIAG, S_ACT_LO, S_ACT_HI, S_CMD, S_WARN_LO, S_WARN_HI,
 static const char *const EVR_SEV[S_COUNT] = {"DIAGNOSTIC", "ACTIVITY_LO", "ACTIVITY_HI", "COMMAND", "WARNING_LO", "WARNING_HI", "FATAL"};
 
 struct Evr { uint32_t seq, ms, epoch; uint16_t boot; uint8_t src, sev; char name[20]; char t[128]; };   // v0.13.7: 128, 96 cut steps short
-static const int EVR_LEN = 90;                     // 15 KB of RAM; the page keeps more once it has them
+static const int EVR_LEN = 48;                     // about 8 KB of RAM (90 before v0.15.6, 15 KB); the page keeps more once it has them
 static const uint32_t EVR_MAGIC = 0x45565231;      // "EVR1"
 struct EvrRing { uint32_t magic, size, seq; uint16_t head, count, boot, spare; Evr e[EVR_LEN]; };
 __NOINIT_ATTR static EvrRing evrs;
@@ -80,10 +80,19 @@ static void evrV(uint8_t src, uint8_t sev, const char *name, bool quiet, const c
   }
   Serial.printf("EVR %06lu %-8s %-11s %s: %s\n", (unsigned long)seq, EVR_SRC[src], EVR_SEV[sev], name, b);
 }
-static void evr(uint8_t src, uint8_t sev, const char *name, const char *fmt, ...) __attribute__((format(printf, 4, 5)));
-static void evr(uint8_t src, uint8_t sev, const char *name, const char *fmt, ...) {
+static void evrEmit(uint8_t src, uint8_t sev, const char *name, const char *fmt, ...) __attribute__((format(printf, 4, 5)));
+static void evrEmit(uint8_t src, uint8_t sev, const char *name, const char *fmt, ...) {
   va_list ap; va_start(ap, fmt); evrV(src, sev, name, false, fmt, ap); va_end(ap);
 }
+// v0.15.6: records below EVR_MIN_SEV are compiled out, text and all (smaller image, fewer records in the ring).
+// The default keeps ACTIVITY_HI milestones, operator commands, warnings and FATAL; it drops ACTIVITY_LO and
+// DIAGNOSTIC (link window, pairing closed, sensor config, transfer progress, the periodic HEALTH line).
+// Build with -DEVR_MIN_SEV=0 to get every record back. A severity worked out at run time is checked at run time.
+#ifndef EVR_MIN_SEV
+  #define EVR_MIN_SEV 2                  // = S_ACT_HI (a number, so #if can read it)
+#endif
+static_assert(S_ACT_HI == 2, "the EVR_MIN_SEV default (2) must stay ACTIVITY_HI");
+#define evr(src, sev, ...) do { if ((uint8_t)(sev) >= (uint8_t)(EVR_MIN_SEV)) evrEmit((src), (sev), __VA_ARGS__); } while (0)
 static void evrQ(uint8_t src, uint8_t sev, const char *name, bool quiet, const char *fmt, ...) __attribute__((format(printf, 5, 6)));
 static void evrQ(uint8_t src, uint8_t sev, const char *name, bool quiet, const char *fmt, ...) {
   va_list ap; va_start(ap, fmt); evrV(src, sev, name, quiet, fmt, ap); va_end(ap);

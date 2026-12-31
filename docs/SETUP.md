@@ -358,7 +358,7 @@ The first v0.9.1 flash goes over USB. After that, updates go over Wi-Fi (section
 5. **Settings:** open Serial Monitor (115200). With `secrets.h`, it prints the hub IP. Without it, it prints `Setup hotspot open`: on your phone, join **groundwell-setup-XXXX** (password `groundwell`) and the setup page opens (or browse to `http://192.168.4.1/setup`). Enter your Wi-Fi, the cloud URL, the ingest key and an **update password**, then Save.
    - Optional: set an **update password** at `http://plants.local/setup` (under More settings). Updates from your own computer (`/update`, the Arduino IDE) stay off until you do; updates from the cloud dashboard work without it.
    - A hub for a customer is provisioned and set up differently: [HUB_SETUP.md](HUB_SETUP.md).
-   - Every 10 s Serial Monitor prints each probe's value and each node's interval, and every minute an `Upload N readings -> HTTP 200` line.
+   - Every 10 s Serial Monitor prints each probe's value and each node's interval, and every 2 minutes (hub 0.15.6; every minute before) an `Upload N readings -> HTTP 200` line.
 
 ## 4b. Optional: sensors on the hub
 
@@ -615,7 +615,7 @@ Firmware files come from the GitHub build: every push to `groundwell-firmware` b
 The hub keeps a signed node firmware (`node-fw.bin`) in its spare update slot: from a release installed on the cloud dashboard, or uploaded on `/update` > **Node firmware**. It brings every node up to that version over Bluetooth, one node at a time. (Before v0.14.0 the node firmware was built into the hub.)
 
 - **What happens:** about a minute after the hub starts, it checks each node during one of its bursts (one a minute). A node on older firmware gets the new one: it hands over to its bootloader, the hub sends the file (1 to 2 minutes), and the node restarts with its calibration intact. After that the hub checks each node once a day.
-- **Linking:** a node only accepts updates from the hub it's linked to. A node links to the hub that reaches it in the **10 minutes after its power-up or a reset**; the hub does this on its own. A node linked to another hub, or never linked, shows "press its reset button": press it once and the hub links it within a minute.
+- **Linking (pairing):** a node only accepts updates from the hub it's linked to. A node with no key links in the **10 minutes after its power-up or a reset**, to a hub whose pairing is open, next to it. From hub 0.15.6 and node 0.14.2 a linked node keeps its hub through resets; see [HUB_SETUP.md](HUB_SETUP.md#pairing-a-sensor-hub-0156-node-0142). A bench hub that isn't provisioned keeps pairing open, so it links a new node by itself as before.
 - **Battery:** the hub only updates a node whose battery reads 2.7 V or more; otherwise the update waits.
 - **Where to watch:** `http://plants.local/diag` shows the update as a checklist, each step confirmed as it goes (section 5). `http://plants.local/update` has a **Nodes** table (firmware and status for each), and the Admin view of the dashboard shows the same on each card. Serial Monitor on the hub prints every step as an `EVR` line.
 - **If an update fails,** the node goes back to its old firmware and the hub tries again later (10 minutes, then longer gaps), with the smaller packet size older bootloaders need. If a node doesn't come back at all, the hub looks for its bootloader and finishes the job. After 4 failures it says "flash it over USB".
@@ -625,7 +625,7 @@ The hub keeps a signed node firmware (`node-fw.bin`) in its spare update slot: f
 
 ### Nodes: from a phone
 
-Still works, for a node the hub can't reach: press its reset button once, then in **nRF Connect for Mobile** connect to **GW**, tap **DFU** and pick `GroundwellNode.ino.zip`. In those 10 minutes a node accepts an update without the link key; after them, only its hub can start one. No automatic rollback on the node: an interrupted update leaves it in its bootloader, so run it again or flash the `.uf2` over USB.
+Still works, for a node the hub can't reach and that isn't paired (node 0.14.2 refuses it once paired: hold SW1 10 s first, or flash over USB): press its reset button once, then in **nRF Connect for Mobile** connect to **GW**, tap **DFU** and pick `GroundwellNode.ino.zip`. In those 10 minutes a node accepts an update without the link key; after them, only its hub can start one. No automatic rollback on the node: an interrupted update leaves it in its bootloader, so run it again or flash the `.uf2` over USB.
 
 ## Verified before release
 
@@ -693,7 +693,7 @@ Still works, for a node the hub can't reach: press its reset button once, then i
 - **Setup hotspot password:** every hub uses the same default (`SETUP_AP_PASS`). A product needs one per unit, printed on its label.
 - **Updates aren't signed yet.** The hub's `/update` and Arduino IDE uploads need the update password, and a node accepts an update only from its linked hub (or anyone, in the 10 minutes after a reset), but nothing checks who built the file. Next step: the hub pulls signed builds from Cloudflare.
 - **The hub is 95% full** (1.88 of 1.97 MB) now that it carries the node firmware. The next step moves the node file out of the hub: the hub downloads it from Cloudflare when a node needs it.
-- **Linking trusts the first hub.** A node links to whichever hub reaches it first in its 10-minute window, which could be a neighbor's GROUNDWELL hub. Pressing reset with your hub nearby links it back.
+- **Linking trusted the first hub (fixed in hub 0.15.6 and node 0.14.2).** A node linked to whichever hub wrote its key last in its 10-minute window, which could be a neighbor's GROUNDWELL hub. Now a linked node keeps its hub, and a new one pairs only with a hub in pairing mode, next to it.
 - **The diagnoses are heuristics, not lab tests.** They're built on standard plant physics (transpiration driven by VPD and light) and tested against a simulator, not yet against real failing plants. Treat "root rot risk" as "go look at the roots".
 - **Lux is not plant light.** The conversion assumes daylight. Under white LED grow lights, the light score reads about 20% high.
 - **Photoresistors can't go in a product sold in the EU.** They contain cadmium sulfide, which RoHS restricts. The product node should use a silicon sensor: the sketch's VEML7700 mode, or an analog phototransistor such as the ALS-PT19 in the same divider with a new resistor value. The photoresistor also reads purple grow lights poorly.

@@ -43,6 +43,16 @@ check(ph.check_ident(dict(i, appw="groundwell"), rows[0]) == "wrong_hotspot_pass
 check(ph.check_ident(dict(i, claim="0"), rows[0]) == "claim_code_not_stored", "claim code not stored")
 check(ph.check_ident(ph.parse_ident("IDENT hub=hub-4b64 provisioned=0 secret_sha=none OK"), rows[0]) == "not_provisioned", "not provisioned")
 check(ph.check_ident(None, rows[0]) == "no_ident_reply" and ph.parse_ident("noise") is None, "no reply")
+check(ph.parse_mine("-") == [] and ph.parse_mine("all") is None and ph.parse_mine("d1:00:00:00:00:01,junk") == ["D1:00:00:00:00:01"], "mine list")
+check(ph.parse_nodes(" d1:00:00:00:00:01 ,D1:00:00:00:00:02") == ["D1:00:00:00:00:01", "D1:00:00:00:00:02"], "--nodes parsed")
+try:
+    ph.parse_nodes("D1:00:00"); check(False, "--nodes refuses a short address")
+except ValueError:
+    pass
+A, B, C = "D1:00:00:00:00:01", "D1:00:00:00:00:02", "D1:00:00:00:00:03"
+check(ph.pair_progress([A], [A, B], 1, []) == ([B], True), "one new sensor is enough for --pair 1")
+check(ph.pair_progress([A], [A, B], 2, []) == ([B], False), "--pair 2 waits for the second")
+check(ph.pair_progress([], [A, B], 0, [A, C]) == ([A, B], False) and ph.pair_progress([], [A, C], 0, [A, C])[1], "--nodes waits for exactly those")
 
 if os.name != "nt":
     here = os.path.dirname(os.path.abspath(__file__))
@@ -62,6 +72,14 @@ if os.name != "nt":
         r = run("--serial", "GW-0002", "--force")
         out = r.stdout + r.stderr
         check(r.returncode == 0 and "PASS  GW-0002" in out, "--force replaces it: " + out)
+        plog = os.path.join(d, "pair_log.csv")
+        r = run("--serial", "GW-0002", "--pair", "2", "--pair-s", "60", "--pair-log", plog)
+        out = r.stdout + r.stderr
+        check(r.returncode == 0 and "pairing only" in out and "PAIR PASS  GW-0002  D1:00:00:00:00:01 D1:00:00:00:00:02" in out, "kit paired: " + out)
+        pr = list(csv.DictReader(open(plog)))
+        check(len(pr) == 1 and pr[0]["result"] == "PASS" and pr[0]["nodes"] == "D1:00:00:00:00:01 D1:00:00:00:00:02", "pair log row")
+        r = run("--serial", "GW-0002", "--nodes", "D1:00:00:00:00:01", "--pair-log", plog)
+        check(r.returncode == 0 and "already_paired" in r.stdout, "a sensor already on the list passes at once: " + r.stdout + r.stderr)
         rows_log = list(csv.DictReader(open(log)))
         check([x["result"] for x in rows_log] == ["PASS", "PASS"], "log rows")
         check(all(SECRET1 not in open(log).read() and SECRET2 not in open(log).read() for _ in [0]), "the log never holds a secret")

@@ -13,10 +13,14 @@
   Updates over Bluetooth
     From the hub (v0.10): the hub carries this firmware inside its own. Every burst accepts a connection, and
     a hub that proves it holds this node's link key (HMAC-SHA256 over a fresh random challenge) may start an
-    update. The node learns the key from the first hub that reaches it in the 10 minutes after power-up or a
-    reset ("linking"); after that only that hub, or someone pressing reset, can link or update it.
-    From a phone: for DFU_WINDOW_MS (10 min) after power-up or a reset, the node advertises continuously and
-    accepts an update without the key: nRF Connect for Mobile > connect to "GW" > DFU > GroundwellNode.ino.zip.
+    update. A node with no key takes one from a hub in the 10 minutes after power-up or a reset ("pairing"; the
+    hub only offers one while its pairing window is open, v0.15.6). From v0.14.2 a node that holds a key keeps
+    it through resets: only its hub (with proof) or a hand-over can change it, and a factory reset (SW1 held
+    10 s, or the serial command UNLINK) frees it.
+    From a phone: for DFU_WINDOW_MS (10 min) after power-up or a reset, the node advertises continuously and,
+    if it isn't paired, accepts an update without the key: nRF Connect for Mobile > connect to "GW" > DFU >
+    GroundwellNode.ino.zip. From v0.14.2 a paired node refuses that (anyone in range could have flashed it):
+    free it first (SW1 held 10 s), or flash it over USB.
     Serial command UNLINK forgets the link key.
   v0.12: the rod probe is gone (the capacitive probe is the soil sensor), so the packet is 3 bytes shorter and
   pins D2, D3 and D4 are free.
@@ -64,6 +68,8 @@
     Every reading carries soil EC (BTHome 0x56, uS/cm, bulk soil at the soil's own temperature) and soil
     temperature (0x58, 0.35 C steps). The cloud corrects EC to 25 C and for moisture; the node sends what it measures.
     v0.14.2: SW1 does three things by how long it is held (see "button SW1" above); it used to start FAST on a half-second press.
+    v0.14.2: a paired node keeps its hub through resets. A key write or a Bluetooth update now needs proof of the key
+    it holds; only a node with no key takes either without proof, in its window. Pair with "Add a sensor" in the app.
     v0.14.1: light from the raw count at Vishay's corrected 0.0042 lux per count (VEML7700 and VEML6030; the Adafruit
     library still uses the old 0.0036 and its 4th-order correction). Against the old reading: about 15% higher in a
     room (under 1,000 lux), lower in bright light, where the old correction ran away (2x at 20,000 lux), and direct
@@ -1645,8 +1651,11 @@ static void authWriteCb(uint16_t conn, BLECharacteristic *, ble_gatts_evt_write_
   newNonce();                                        // one guess per nonce
 }
 
+// A new key needs proof of the one held (its hub, or a hand-over's one-time key). Without proof, only a node that holds
+// no key takes one, in the window after a reset (v0.14.2). Before, any hub in range could overwrite the key of a node
+// that had just restarted, so a neighbour's hub could take it over. A node is freed by its factory reset (SW1 held 10 s).
 static void keyWriteCb(uint16_t conn, BLECharacteristic *, ble_gatts_evt_write_t *r) {
-  bool ok = plainWrite(r) && r->len == 16 && (dfuWindowOpen() || authed);
+  bool ok = plainWrite(r) && r->len == 16 && (authed || (!keyOk && dfuWindowOpen()));
   if (ok) {
     memcpy(linkKey, r->data, 16);
     keyOk = true;
@@ -1686,7 +1695,7 @@ static void dfuCtrlCb(uint16_t conn_hdl, BLECharacteristic *chr, ble_gatts_evt_w
   if (request->handle != chr->handles().value_handle || !plainWrite(request)) return;
   BLEConnection *conn = Bluefruit.Connection(conn_hdl);
   ble_gatts_rw_authorize_reply_params_t reply = {.type = BLE_GATTS_AUTHORIZE_TYPE_WRITE};
-  if (!(dfuWindowOpen() || authed)) {
+  if (!(authed || (!keyOk && dfuWindowOpen()))) {   // v0.14.2: a paired node updates only from its hub (as keys, above)
     reply.params.write.gatt_status = BLE_GATT_STATUS_ATTERR_INSUF_AUTHORIZATION;
     sd_ble_gatts_rw_authorize_reply(conn_hdl, &reply);
     return;
