@@ -27,7 +27,7 @@ Status when this was written (2026-12-06): firmware and the station script pass 
 
 Flash the hub build (not the node build); for a hub going to a customer, provision it too ([HUB_SETUP.md](HUB_SETUP.md)). Blank board over USB: `GroundwellHub.ino.merged.bin` at address 0 with Espressif's web flasher in Chrome. **That file erases the hub's saved settings every time** (Wi-Fi, node link key, identity), whatever the erase box says: a hub that is already set up takes `GroundwellHub.ino.bin` on its `/update` page, or an update from the cloud dashboard ([HUB_SETUP.md](HUB_SETUP.md#updating-a-hub-thats-in-use)). Then join its hotspot to set Wi-Fi.
 - The hub's SHT40 (0x44, D4/D5) is read automatically. The VEML6030 is ignored: the hub has no driver for it.
-- SW1 (D9) opens the setup hotspot like the XIAO's BOOT button: hold it 3 s (hub 0.15.0).
+- SW1 (D9) works like the XIAO's BOOT button (hub 0.15.6): click to restart, hold 3 s for the setup hotspot, hold 10 s for a factory reset. See [HUB_SETUP.md](HUB_SETUP.md#the-customers-first-setup).
 - The soil queue and upload need no extra setup; the current cloud ignores the new `soil` array until the feed-level cloud change lands.
 
 ## Per-board process
@@ -64,7 +64,7 @@ Commands on the node (serial, 115200): `SELFTEST`, `READ [n]` (raw and calibrate
 ## Behaviours worth knowing
 
 - One reading per sensor per wake. Soil EC and soil temperature are sent on every reading, not alternately.
-- The button is polled every 250 ms rather than interrupt driven (the core's GPIO interrupt costs about 11 uA asleep); a press starts a fast-reading window.
+- The button is polled every 250 ms rather than interrupt driven (the core's GPIO interrupt costs about 11 uA asleep). The pin's SENSE latch catches a click shorter than the poll. Node 0.14.2: click restarts (like SW2); hold 3 s (blue blink) and let go for 5 minutes of fast readings; hold 10 s (red blink) and let go for a factory reset, which forgets the hub link and keeps every calibration (three red blinks, then a restart that opens the 10-minute link window). Held over 30 s: stuck, nothing happens. Bring-up check: click once with USB serial open and look for `Button: restarting` and the boot banner.
 - Light is skipped below 2.55 V supply (the VEML6030 needs 2.5 V). Expect light to drop out first as the coin cell ages.
 - D10 is the oscillator enable and is held low. DHT support is compiled out on EVT1.
 - Moisture count is supply dependent; `MOIST_VDD_SLOPE` is 0 until measured.

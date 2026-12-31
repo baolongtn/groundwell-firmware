@@ -1,5 +1,11 @@
 /*
-  GROUNDWELL hub v0.15.5
+  GROUNDWELL hub v0.15.6
+  v0.15.6: the button (BOOT, or the EVT1 board's case button SW1) does three things by how long it is held, decided
+    when it is let go: click to restart; hold 3 s (the yellow LED blinks once), let go, and the setup hotspot opens
+    for 15 minutes, as before; hold 10 s (two blinks), let go, for a factory reset: Wi-Fi, cloud settings and the hub
+    page's node settings are cleared, while the identity on the sticker, the node links and the board's calibration
+    stay (three blinks, then it restarts into setup). Held over 30 s: taken as stuck, nothing happens. Restart and
+    reset wait while a firmware update is being written. The hotspot used to open as soon as 3 s passed.
   v0.15.5: hand-over. Moving a pot to another hub on the admin site also moves its node's link, by radio, with no
     button press. The cloud makes a one-time key and sends it to both hubs ("hand" in the upload reply). The old hub,
     still linked, proves its own key at the node's next broadcast and writes the one-time key into it (a linked node
@@ -36,7 +42,7 @@
     - Setup page: Wi-Fi only for a provisioned hub (the rest under "More settings"), the update password is
       optional, the network list comes from a background scan (the page used to stall for a phone), and the
       page after Save says what to do next. The hotspot of a provisioned hub is named after its serial.
-    - The EVT1 board's case button (SW1, D9) opens the hotspot like BOOT (hold 3 s).
+    - The EVT1 board's case button (SW1, D9) opens the hotspot like BOOT (hold 3 s). From v0.15.6: click, 3 s, 10 s.
     - EVT1 soil: EC and soil temperature go to the cloud ("soil" in each upload).
   v0.14.1: no functional change. A small test release for the cloud update path (the cloud admin site's rollout and Hub page install).
   Board: Seeed XIAO ESP32-C6, Arduino core "esp32 by Espressif Systems" 3.x (NOT 4.x: it replaced the BLE API),
@@ -220,9 +226,9 @@ static const size_t FW_PUBKEY_LEN = GW_FW_KEY ? sizeof FW_PUBKEY : 0;
   #define GW_CRASH_TEST 0      // 1 = rollback test build: crashes 20 s after every boot (the GitHub build makes one)
 #endif
 #if GW_CRASH_TEST
-  #define GW_FW_VERSION "0.15.5-crashtest"
+  #define GW_FW_VERSION "0.15.6-crashtest"
 #else
-  #define GW_FW_VERSION "0.15.5"
+  #define GW_FW_VERSION "0.15.6"
 #endif
 static const char *FW_VERSION = GW_FW_VERSION;
 // Optional secrets.h (git-ignored): WIFI_SSID, WIFI_PASS, CLOUD_URL, INGEST_KEY and optionally OTA_PASS.
@@ -1336,6 +1342,86 @@ static void loadConfig() {
     cfgPrefs.putBytes("nodekey", nodeKey, sizeof nodeKey);
   }
   cfgPrefs.getBytes("nodekey", nodeKey, sizeof nodeKey);
+}
+
+// ---- button press (host-tested: tools/button_test.cpp; the hub has a word-for-word copy) ----
+// One button, three actions, chosen by how long it is held and carried out when it is let go (v0.14.2, hub 0.15.6):
+//   click, under 3 s    BTN_CLICK   restart
+//   held 3 to 10 s      BTN_HOLD    hub: open the setup hotspot; node: fast readings for 5 minutes
+//   held 10 s or more   BTN_LONG    factory reset
+// While it is held, step() returns BTN_MARK_HOLD once at 3 s and BTN_MARK_LONG once at 10 s, so the firmware can
+// blink and the person knows when to let go. Acting on release means passing 3 s on the way to 10 s does nothing.
+// A press held past 30 s is taken as a stuck or shorted button and does nothing when it ends, so a jammed case key
+// never wipes a hub. After any press the button is ignored for BTN_QUIET_MS, so contact bounce on release is never
+// read as a second click. clicked: a press came and went between two calls (the node's pin latch, which catches a
+// click shorter than its 250 ms poll); it counts only while the button is up and no press is being timed.
+enum BtnEvent : uint8_t { BTN_NONE, BTN_MARK_HOLD, BTN_MARK_LONG, BTN_CLICK, BTN_HOLD, BTN_LONG };
+static const uint32_t BTN_HOLD_MS = 3000, BTN_LONG_MS = 10000, BTN_STUCK_MS = 30000;
+static const uint32_t BTN_MIN_MS = 30, BTN_QUIET_MS = 400;
+// A member function, not a free one: the Arduino build writes prototypes for free functions above every type, and
+// "BtnEvent btnStep(...)" then fails to compile ("BtnEvent does not name a type").
+struct BtnState {                                   // zero it to start
+  bool held, ended; uint8_t marks; uint32_t since, endedAt;
+  BtnEvent step(bool down, bool clicked, uint32_t now) {
+    bool quiet = ended && now - endedAt < BTN_QUIET_MS;
+    if (down) {
+      if (!held) {
+        if (quiet) return BTN_NONE;                     // bounce just after the last press
+        held = true; since = now; marks = 0;
+        return BTN_NONE;
+      }
+      uint32_t t = now - since;
+      if (t >= BTN_STUCK_MS) return BTN_NONE;
+      if (t >= BTN_LONG_MS && marks < 2) { marks = 2; return BTN_MARK_LONG; }
+      if (t >= BTN_HOLD_MS && marks < 1) { marks = 1; return BTN_MARK_HOLD; }
+      return BTN_NONE;
+    }
+    if (held) {                                       // let go: decide by how long it was held
+      held = false;
+      ended = true; endedAt = now;
+      uint32_t t = now - since;
+      if (t >= BTN_STUCK_MS) return BTN_NONE;
+      if (t >= BTN_LONG_MS) return BTN_LONG;
+      if (t >= BTN_HOLD_MS) return BTN_HOLD;
+      return t >= BTN_MIN_MS ? BTN_CLICK : BTN_NONE;    // shorter: a glitch on the line, not a press
+    }
+    if (clicked && !quiet) { ended = true; endedAt = now; return BTN_CLICK; }
+    return BTN_NONE;
+  }
+};
+// ---- end button press ----
+
+// Restart and factory reset from the button (v0.15.6). Factory reset puts the hub back the way it left the factory:
+// it forgets the Wi-Fi, an unprovisioned hub's cloud settings and name, the own-sensors choice and every node setting
+// made on the hub page (names, dry/wet points, thresholds). It keeps what the factory put there: the identity on the
+// sticker (gwid), its node link key and linked nodes (a kit's nodes stay paired), the board's calibration (gwlocal)
+// and the update state (gwota). The setup hotspot opens on the next start, as on a new hub.
+static void ledBlink(int n) {
+#ifdef LED_BUILTIN
+  for (int i = 0; i < n; i++) { digitalWrite(LED_BUILTIN, LOW); delay(120); digitalWrite(LED_BUILTIN, HIGH); if (i + 1 < n) delay(120); }
+#else
+  (void)n;
+#endif
+}
+static void factoryReset() {
+  static const char *keys[] = {"ssid", "pass", "url", "key", "otapw", "hubid", "hubsens"};
+  for (const char *k : keys) if (cfgPrefs.isKey(k)) cfgPrefs.remove(k);
+  prefs.clear();                                   // namespace "groundwell": the hub page's node settings
+}
+static void buttonRestart(bool wipe) {
+  if (otaBusy || jobBusy) {                        // never cut a firmware write short; try again when it's done
+    evr(M_HUB, S_WARN_LO, "BTN_BUSY", "Button: %s skipped, an update is running", wipe ? "factory reset" : "restart");
+    return;
+  }
+  if (wipe) {
+    factoryReset();
+    evr(M_HUB, S_ACT_HI, "FACTORY_RESET", "Button held 10 s: factory reset (Wi-Fi and settings cleared; identity, node links and calibration kept)");
+    ledBlink(3);
+  } else {
+    evr(M_HUB, S_ACT_HI, "BTN_RESTART", "Button: restart");
+  }
+  delay(300);
+  ESP.restart();
 }
 
 // ---------------- setup hotspot ----------------
@@ -3458,6 +3544,9 @@ void setup() {
   loadConfig();
   pinMode(SETUP_BTN_PIN, INPUT_PULLUP);
   pinMode(SETUP_BTN2_PIN, INPUT_PULLUP);
+#ifdef LED_BUILTIN
+  pinMode(LED_BUILTIN, OUTPUT); digitalWrite(LED_BUILTIN, HIGH);   // the XIAO's yellow LED, active-low: off (button feedback)
+#endif
 
 #if USE_EXTERNAL_ANTENNA
   pinMode(3, OUTPUT); digitalWrite(3, LOW);    // enable the RF switch
@@ -3595,12 +3684,16 @@ void loop() {
 
   // Setup hotspot: open when no Wi-Fi is saved, when the saved one isn't found after power-up, or when the
   // BOOT button is held for 3 s. Wi-Fi retries pause while a phone is on it (they would knock it off).
-  static uint32_t btnSince = 0;
-  static bool btnFired = false;
-  if (digitalRead(SETUP_BTN_PIN) == LOW || digitalRead(SETUP_BTN2_PIN) == LOW) {
-    if (!btnSince) btnSince = now | 1;
-    if (!btnFired && now - btnSince >= 3000) { btnFired = true; openSetup(SETUP_OPEN_MS, "BOOT button"); }
-  } else { btnSince = 0; btnFired = false; }
+  // The button (v0.15.6), BOOT or the case button: click to restart, hold 3 s for the hotspot, 10 s for a factory reset.
+  static BtnState btn = {};
+  switch (btn.step(digitalRead(SETUP_BTN_PIN) == LOW || digitalRead(SETUP_BTN2_PIN) == LOW, false, now)) {
+    case BTN_MARK_HOLD: ledBlink(1); break;          // 3 s: let go now for the hotspot
+    case BTN_MARK_LONG: ledBlink(2); break;          // 10 s: let go now for a factory reset
+    case BTN_CLICK:     buttonRestart(false); break;
+    case BTN_HOLD:      openSetup(SETUP_OPEN_MS, "button"); break;
+    case BTN_LONG:      buttonRestart(true); break;
+    default: break;
+  }
   if (!apOn && !everConnected && cfg.ssid.length() && (now >= SETUP_AFTER_MS || wifiAuthFails >= 3))
     openSetup(0, wifiAuthFails >= 3 ? "saved Wi-Fi refused the password" : "saved Wi-Fi not found");
   if (setupBeginAt && (int32_t)(now - setupBeginAt) >= 0) { setupBeginAt = 0; setupTestStart(); }

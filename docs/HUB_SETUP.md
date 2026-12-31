@@ -21,7 +21,15 @@ A provisioned hub keeps its identity through settings changes and firmware updat
    - If that page closed first (an iPhone closes the "sign in to network" page when the hotspot goes away), open app.groundwellgrows.com on the home Wi-Fi: it shows "Found GW-0001 on your Wi-Fi. Add it?" This works for an hour after setup, while the hub is unclaimed, and only if the phone reaches the internet over IPv4 like the hub. Otherwise, enter the code printed on the sticker.
 5. **Power up each sensor next to the hub.** In the 10 minutes after it powers up, a node links to the hub by itself. From then on its readings go to the app. A node that was powered up earlier: press its reset button near the hub.
 
-To change Wi-Fi later (new router, moved house): hold the hub's button (BOOT on the XIAO, or the case button on the EVT1 board) for 3 seconds. The hotspot opens for 15 minutes; scan the sticker again.
+The hub's button (BOOT on the XIAO, or the case button on the EVT1 board) does three things by how long it is held, and acts when it is let go (hub 0.15.6):
+
+| Press | Light | Does |
+|---|---|---|
+| Click | none | Restarts the hub. |
+| Hold 3 s, let go | one blink | Opens the setup hotspot for 15 minutes: the way to change Wi-Fi (new router, moved house). Scan the sticker again. |
+| Hold 10 s, let go | two blinks at 10 s, three before it restarts | Factory reset: forgets the Wi-Fi, the hub page's node settings and an unprovisioned hub's cloud settings, then restarts into setup. Keeps the identity on the sticker, the linked sensors and the board's calibration, so the customer just sets it up again from step 2. |
+
+Held over 30 s, the button is taken as stuck and nothing happens. A restart or reset asked for while a firmware update is being written is skipped (BTN_BUSY in the hub's log): press again when it's done. Hubs before 0.15.6 open the hotspot as soon as 3 s pass and ignore clicks.
 
 ## Updating a hub that's in use
 
