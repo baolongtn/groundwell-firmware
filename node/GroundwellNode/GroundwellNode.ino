@@ -1,5 +1,5 @@
 /*
-  GROUNDWELL sensor node v0.15.1  (capacitive soil probe + air temperature/humidity + light + UV, one board;
+  GROUNDWELL sensor node v0.16.0  (capacitive soil probe + air temperature/humidity + light + UV, one board;
                                    on the EVT1 board, soil EC and soil temperature too, no UV)
   Board:  Seeed XIAO nRF52840 (plain or Sense)
           Arduino IDE: Boards Manager URL
@@ -45,6 +45,13 @@
   default, and only applies a shorter stop time after it, so every "6 s" burst lasted 30 s (5x the radio time,
   and the hub took each one for a link window and checked the node every 10 minutes). The fast phase is set
   to the burst length. On the ESP32 test node, the DHT11 is read with a bounded timing loop (see readDHT).
+
+  v0.16.0: the light says what happened (EVT1 board). During an update over Bluetooth a node shows nothing for about two
+  minutes, and nothing when it is back either, so a good update looked like a dead board (2026-12-31). Now, green:
+      1 blink    it started
+      3 blinks   its hub just linked it
+      6 blinks   it started on a new firmware: the update worked
+  A few milliamps for under two seconds, only at these moments.
 
   v0.15.1: no change on the node. The release now carries the EVT1 build (the breadboard nodes are retired), so hubs
   can update EVT1 nodes over Bluetooth, and this is the first version for them to receive that way.
@@ -208,7 +215,7 @@
       I2C sensors  (LIGHT_I2C) SDA -> A4, SCL -> A5
 */
 
-static const char *FW_VERSION = "0.15.1";      // EVT1 builds report "0.15.0-evt1" (see fwText)
+static const char *FW_VERSION = "0.16.0";      // EVT1 builds report "0.15.0-evt1" (see fwText)
 
 // ---------------- board choice (v0.13) ----------------
 #define BOARD_PROTO    1                         // XIAO with a v2.0 capacitive probe and breakout sensors (wiring above)
@@ -463,6 +470,7 @@ static uint32_t lastSentAt = 0;                       // for the dt= cadence che
 // Hub link (v0.10): the key the hub proved or set, kept in flash like the calibration (XIAO only)
 #if GW_NRF52
 static const char *KEY_FILE = "/gwkey.bin";
+__attribute__((unused)) static const char *VER_FILE = "/gwver.bin";   // the version the last start ran (v0.16.0)
 static const uint32_t KEY_MAGIC = 0x4B455931;        // "KEY1"
 struct KeyData { uint32_t magic; uint8_t key[16]; uint32_t check; };
 static uint8_t linkKey[16];
@@ -1214,6 +1222,16 @@ static bool buttonLatched() { return false; }
 #endif
 static void blink(int pin, int n) {                  // LEDs are active-low
   for (int i = 0; i < n; i++) { digitalWrite(pin, LOW); delay(120); digitalWrite(pin, HIGH); if (i + 1 < n) delay(120); }
+}
+// What the last start ran, in flash, so a start on a new version is known for what it is: an update that worked.
+static void sayStarted() {
+  char was[24] = "";
+  bool known = storeRead(VER_FILE, was, sizeof was);
+  was[sizeof was - 1] = 0;
+  bool updated = known ? strcmp(was, fwText) != 0 : keyOk;   // no record but linked: it came from a version before 0.16.0
+  if (!known || updated) storeWrite(VER_FILE, fwText, sizeof fwText);
+  if (updated) Serial.printf("Updated from %s to %s\n", known ? was : "an older version", fwText);
+  blink(LED_GREEN, updated ? 6 : 1);
 }
 // Click: restart, the same as the reset button (the 10-minute link and update window opens again).
 // Held 10 s: factory reset. The node forgets its hub (the link key) and restarts, so the next hub to reach it in the
@@ -2019,7 +2037,11 @@ static void serviceLink() {
   if (setKeepDirty) { setKeepDirty = false; setKeep(); updateSetChar(); }
   if (!keyDirty) return;
   keyDirty = false;
-  Serial.println(saveKey() ? "Linked to a hub (link key saved)" : "Link key couldn't be saved");
+  bool saved = saveKey();
+  Serial.println(saved ? "Linked to a hub (link key saved)" : "Link key couldn't be saved");
+#if GW_EVT1
+  if (saved) blink(LED_GREEN, 3);                    // v0.16.0: paired
+#endif
 }
 
 // Same service and behavior as Bluefruit's BLEDfu (legacy DFU, buttonless start), with one change: the start
@@ -2263,6 +2285,9 @@ void setup() {
   char mac[18];
   addrText(mac);
   Serial.printf("GROUNDWELL node fw %s  address %s\n", fwText, mac);
+#if GW_EVT1
+  sayStarted();                                      // green: 1 blink started, 6 on a new firmware (v0.16.0)
+#endif
 #if GW_NRF52
   Serial.printf("Hub link: %s\n", keyOk ? "linked" : "not linked yet (a hub links it within 10 minutes of a reset)");
   if (DFU_WINDOW_MS) Serial.printf("Bluetooth updates open for %lu min: nRF Connect > \"GW\" > DFU\n", (unsigned long)(DFU_WINDOW_MS / 60000));

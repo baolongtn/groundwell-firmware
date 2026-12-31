@@ -29,12 +29,19 @@
 #if HUB_I2C_SENSORS
 #include <Wire.h>
 #endif
+#ifndef HUB_BREADBOARD
+  #define HUB_BREADBOARD 0               // 1 brings back the breadboard sensors wired to a hub: DHT11 and photoresistor (retired in v0.17.0)
+#endif
+#if HUB_BREADBOARD
 #include <DHT.h>
+#else
+static const uint8_t DHT11 = 11;
+#endif
 #include <Preferences.h>
 #include <math.h>
 
 // What /setup says is wired (saved as one byte, "hubsens")
-enum : uint8_t { LS_ON = 1, LS_DHT = 2, LS_LDR = 4, LS_I2C = 8, LS_BOARD = 16 };
+enum : uint8_t { LS_ON = 1, LS_DHT = HUB_BREADBOARD ? 2 : 0, LS_LDR = HUB_BREADBOARD ? 4 : 0, LS_I2C = 8, LS_BOARD = 16 };   // 0: never set, so its code drops out
 // LS_BOARD (v0.15.4; 0.15.0 to 0.15.3 called it LS_AIR and read the SHT40 only): the groundwell hub board, the EVT1
 // sensor board with a XIAO ESP32-C6 on it. The hub reads the board's own sensors, like a node: moisture electrode,
 // soil EC and temperature, SHT40 air, VEML6030 light. Found by itself on a hub's first start (lsDetectBoard).
@@ -74,9 +81,11 @@ static const uint16_t CAL_GAP_MS    = 500;
 static const char    *CAL_FILE      = "/gwcal.bin";
 
 // ---------------- state ----------------
+#if HUB_BREADBOARD
 DHT dht(PIN_DHT, DHT_TYPE);
+#endif
 static uint8_t lsMask = 0;                            // LS_* bits from /setup
-static bool shtOk = false, ahtOk = false, ltrOk = false;
+static bool shtOk = false, ahtOk = false, ltrOk = false, vemlOk = false;
 static const char *airSrc = "none";
 static uint16_t ldrAdc = 0;
 struct CalData { uint32_t magic; uint16_t air, water, version, check; };
@@ -479,7 +488,7 @@ __attribute__((unused)) static float ldrLux(uint16_t adc) {
   return 10.0f * powf(LDR_R10_OHMS / r, 1.0f / LDR_GAMMA);
 }
 
-static const char *lightName() { return ltrOk ? "ltr390" : (lsMask & LS_LDR) ? "ldr" : "none"; }
+static const char *lightName() { return vemlOk ? "veml6030" : ltrOk ? "ltr390" : (lsMask & LS_LDR) ? "ldr" : "none"; }
 
 // The LTR390 if one was found, else the photoresistor: power the divider, let the input settle, read, power off.
 static bool readLight(float &lux) {
@@ -620,7 +629,6 @@ static bool localFast() { return fastUntil && (int32_t)(fastUntil - millis()) > 
 // count), then 25 ms in bright sun or gain 2 in a dim room. Resolutions from Vishay's current VEML7700 note (0.0042 lux
 // per count at gain 2, 800 ms), linear like node 0.14.1. Through the case's light pipe
 // the reading needs a 1-point scale, like the node's CAL LUX.
-static bool vemlOk = false;
 #if HUB_I2C_SENSORS
 static const uint8_t VEML = 0x10;
 static bool vemlConf(uint16_t conf) { uint8_t d[3] = {0x00, (uint8_t)(conf & 0xFF), (uint8_t)(conf >> 8)}; return i2cWrite(VEML, d, 3); }
@@ -698,7 +706,9 @@ static void lsBegin(uint8_t mask) {
     analogReadResolution(12);
     analogSetAttenuation(ADC_11db);                  // 12 dB: 0 to 3.3 V on the ESP32-C6
   }
+#if HUB_BREADBOARD
   if (mask & LS_DHT) dht.begin();
+#endif
 #if HUB_I2C_SENSORS
   if (mask & LS_I2C) {
     Wire.begin();                                    // SDA D4, SCL D5
