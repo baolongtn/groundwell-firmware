@@ -1,5 +1,19 @@
 /*
   GROUNDWELL hub v0.16.0
+  v0.17.0: easier to find, easier to watch.
+    - Each hub has its own name on the network: a hub with an identity is http://gw-0001.local (and gw-0001 in the
+      router's list), so two hubs no longer both answer plants.local. Without an identity it is still plants.local.
+    - Uploads keep their pace. One that came due during a node check or update used to be skipped for a whole period
+      (up to 4 minutes of silence); now it goes out as soon as the radio is free. The first one goes out about 20 s
+      after a start, not 2 minutes. A hub with nothing to send still checks in, so the app can always open its pairing.
+    - Live: while someone watches the hub on the admin site, the upload reply carries "live":seconds, and each reading
+      goes up within seconds of being heard.
+    - The upload carries "health" (name, address, signal, memory, uploads) and "near" (every node it hears, linked or
+      not, with its state), and takes "do":"id|restart", "id|check" or "id|blink" from the admin site, once each.
+    - Node updates start about 30 s sooner: the hub tries the bootloader's own address first.
+    - Out, to make room: Arduino IDE network uploads (ArduinoOTA; use /update or the admin site), and the breadboard
+      sensors wired to the hub (DHT11, photoresistor; HUB_BREADBOARD=1 brings them back).
+
   v0.16.0: settings without a flash. The hub's tunable values (intervals, upload period, Wi-Fi and Bluetooth power
     settings, soil mapping, what the upload carries, its own sensors' timing) are in one table, SETS, with fixed ids
     and hard limits, and the admin site sets them: "set" in the upload reply ("h|ver|id=value,..."), applied at once,
@@ -199,7 +213,6 @@
   #include <esp_gattc_api.h>
 #endif
 #include <Update.h>
-#include <ArduinoOTA.h>
 #include <DNSServer.h>
 #include <esp_ota_ops.h>
 #include <esp_task_wdt.h>
@@ -258,9 +271,9 @@ static const size_t FW_PUBKEY_LEN = GW_FW_KEY ? sizeof FW_PUBKEY : 0;
   #define GW_CRASH_TEST 0      // 1 = rollback test build: crashes 20 s after every boot (the GitHub build makes one)
 #endif
 #if GW_CRASH_TEST
-  #define GW_FW_VERSION "0.16.0-crashtest"
+  #define GW_FW_VERSION "0.17.0-crashtest"
 #else
-  #define GW_FW_VERSION "0.16.0"
+  #define GW_FW_VERSION "0.17.0"
 #endif
 static const char *FW_VERSION = GW_FW_VERSION;
 // Optional secrets.h (git-ignored): WIFI_SSID, WIFI_PASS, CLOUD_URL, INGEST_KEY and optionally OTA_PASS.
@@ -286,7 +299,7 @@ static const char *FW_VERSION = GW_FW_VERSION;
 #define DEFAULT_CLOUD_URL "https://groundwell.groundwell.workers.dev/api/ingest"   // pre-filled on the setup page; a provisioned hub always uses it
 #define APP_URL     "https://app.groundwellgrows.com"   // where a customer claims the hub (the sticker's QR opens APP_URL/claim)
 #define SETUP_AP_PASS "groundwell"              // setup hotspot password of a hub without its own identity; a provisioned hub uses apPass()
-#define HOSTNAME    "plants"
+#define HOSTNAME    "plants"                    // network name of a hub without its own identity; one with it uses its ID (hostName)
 #define HUB_ID      "home"                      // cloud name of a hub that was already uploading before 0.15.0 (see hubId)
 #define USE_EXTERNAL_ANTENNA 0                  // 1 if a U.FL antenna is plugged into the XIAO
 #define ADMIN_PIN   ""                          // "" = Admin view open to anyone on your Wi-Fi; set digits to require a PIN
@@ -478,6 +491,7 @@ struct Config { String ssid, pass, url, key, otapw; } cfg;
 // one uploads with the shared ingest key under hubId, as before.
 struct Ident { bool ok; String hub, secret, claim; } ident;   // claim: the sticker's code, for the hand-off to the app (v0.15.1)
 String hubId;                                  // the name this hub uploads under
+static char hostNm[33] = HOSTNAME;              // its name on the network (hostNameSet)
 Preferences idPrefs;                           // namespace "gwid": a settings change or reset never touches it
 static String authToken();
 // Cloud connections check the server's certificate against Mozilla's root list, built into the core (v0.15.0;
@@ -494,7 +508,7 @@ static String authToken();
 static String macTail(bool upper);
 Preferences cfgPrefs, otaPrefs;
 DNSServer dns;
-bool apOn = false, everConnected = false, otaBusy = false, arduinoOtaUp = false, staPaused = false;
+bool apOn = false, everConnected = false, otaBusy = false, staPaused = false;
 uint32_t apCloseAt = 0, apIdleSince = 0;     // apCloseAt 0 = no BOOT-button window
 volatile uint32_t advTotal = 0;              // BTHome packets heard since boot (one of the trial checks)
 bool trialActive = false;                    // this firmware is new and hasn't passed its trial yet
@@ -877,6 +891,23 @@ struct CpuBoost {
 // How long a node may stay quiet before it counts as offline: STALE_MS, or 3 of its own readings if it reports slower.
 static uint32_t staleFor(int i) { uint32_t r = nodeSet[i].repMs; return r && 3 * r > STALE_MS ? 3 * r : STALE_MS; }
 static void applyCloudCfg(const String &resp);
+static bool uploadSoon = false;                     // v0.17.0: something the cloud should hear now
+static uint32_t liveUntil = 0;                      // someone is watching this hub on the admin site until then ("live":seconds)
+static uint32_t doId = 0, doRestartAt = 0;          // the last command from the admin site; saved, so a restart runs once
+static bool doTold = true;                          // its result has reached the cloud
+static bool liveNow() { return liveUntil && (int32_t)(liveUntil - millis()) > 0; }
+// Due? Every UPLOAD_MS; at once after a link or an update; about 20 s after a start; and while watched, as soon as a
+// reading is waiting (8 s apart at least, 30 s at most).
+static bool uploadDue(uint32_t now, bool connected) {
+  uint32_t since = now - lastUpload;
+  if (since >= UPLOAD_MS) return true;
+  if (!connected || since < 8000) return false;
+  if (uploadSoon) return true;
+  if (!uploadsOk && uploadsFail < 3 && now > 20000 && since >= 20000 && time(nullptr) > 1700000000) return true;
+  return liveNow() && (qCount > 0 || since >= 30000);
+}
+static void healthReport(String &body, uint32_t freeHeap);
+static void applyCloudDo(const String &resp);
 static void cloudFwParse(const String &r);          // v0.14.0: updates from the cloud
 static void fwReport(String &b);
 
@@ -901,16 +932,13 @@ static void uploadBatch() {
     lHead = (lHead + dropNl) % LIGHT_LEN; lCount -= dropNl;
     sHead = (sHead + dropNs) % SOIL_LEN; sCount -= dropNs;
   }
-  if (n == 0 && nc == 0 && nl == 0 && ns == 0) {
-    xSemaphoreGive(lock);
-    return;                                           // the device list is emptied every 10 s in loop()
-  }
   int nSens = 0;
   for (int i = 0; i < MAX_SENSORS; i++) if (sensors[i].used) nSens++;
-  body.reserve(700 + nSens * 220 + n * 44 + nc * 48 + nl * 40 + ns * 44);   // 700: room for the settings readback (v0.16.0)
+  body.reserve(1500 + nSens * 220 + n * 44 + nc * 48 + nl * 40 + ns * 44);   // 1500: settings readback, health and nodes heard (v0.17.0)
   body += "{\"hub\":\""; body += hubId; body += '"';
   fwReport(body);                                   // v0.14.0: versions and update state for the cloud dashboard
   handReport(body);                                 // v0.15.5: hand-over results
+  healthReport(body, ESP.getFreeHeap());            // v0.17.0: how the hub is, and every node it hears
   setReport(body);                                  // v0.16.0: settings in force, the hub's and the nodes' read since the last report
   if (mineOnlyMode && pairLeftS()) { body += ",\"pair\":"; body += pairLeftS(); }   // v0.15.6: the app shows "your hub is listening"
   body += ",\"sensors\":[";
@@ -1046,7 +1074,7 @@ static void uploadBatch() {
   if (code == -100) Serial.println("  skipped: too little free memory for a secure connection");
   else if (code < 0) Serial.printf("  %s%s\n", HTTPClient::errorToString(code).c_str(), tlsErr[0] ? (String(" / TLS: ") + tlsErr).c_str() : "");
   if (reply.length()) applyCloudCfg(reply);
-  if (code == 200) { handReported(); setReported(); applyCloudHand(reply); applyCloudPair(reply); applyCloudSet(reply); }
+  if (code == 200) { handReported(); setReported(); applyCloudHand(reply); applyCloudPair(reply); applyCloudSet(reply); applyCloudDo(reply); }
   if (code == 200) cloudFwParse(reply);            // the release asked for on the dashboard, if any (v0.14.0)
 }
 
@@ -1628,6 +1656,58 @@ static void applyCloudSet(const String &resp) {
   }
 }
 
+// ---------------- for the admin site (v0.17.0) ----------------
+static void addText(String &b, const char *t) { for (; *t; t++) if (*t != '"' && *t != '\\' && (uint8_t)*t >= 32) b += *t; }
+static void healthReport(String &b, uint32_t freeHeap) {   // under the lock (the upload snapshot)
+  char t[340];
+  uint32_t now = millis();
+  int on = 0, all = 0;
+  for (Node &n : nodes) if (n.used && !n.local) { all++; if (n.online) on++; }
+  snprintf(t, sizeof t, ",\"health\":{\"up\":%lu,\"heap\":%lu,\"heapMin\":%lu,\"rssi\":%d,\"wifiUps\":%lu,\"ok\":%lu,\"fail\":%lu,\"nodesOn\":%d,\"nodes\":%d,\"q\":%d,\"upS\":%lu,\"ip\":\"%s\",\"host\":\"%s\",\"reset\":\"",
+           (unsigned long)(now / 1000), (unsigned long)freeHeap, (unsigned long)ESP.getMinFreeHeap(), (int)WiFi.RSSI(), (unsigned long)wifiUps,
+           (unsigned long)uploadsOk, (unsigned long)uploadsFail, on, all, qCount, (unsigned long)(UPLOAD_MS / 1000), WiFi.localIP().toString().c_str(), hostNm);
+  b += t; addText(b, espResetText(esp_reset_reason())); b += "\"}";
+  if (doId && !doTold) { b += ",\"did\":"; b += doId; }
+  b += ",\"near\":[";                                // [MAC, dBm, firmware, seconds since heard, linked here, state]
+  bool first = true;
+  for (Node &n : nodes) {
+    if (!n.used || n.local) continue;
+    if (!first) b += ',';
+    first = false;
+    b += "[\""; b += n.mac; b += "\","; b += n.rssi; b += ",\""; b += n.fw; b += "\","; b += (unsigned long)(sinceMs(now, n.lastSeen) / 1000);
+    b += nodeToCloud(n) ? ",1,\"" : ",0,\""; addText(b, n.st); b += "\"]";
+  }
+  b += ']';
+}
+// "live":seconds and "do":"id|command" in the upload reply. A command runs once: its number is saved before it runs, so
+// a restart asked for once can't repeat, and the next upload says it was done ("did").
+static void applyCloudDo(const String &resp) {
+  doTold = true;                                     // this upload was accepted: a "did" in it has arrived
+  int a = resp.indexOf("\"live\":");
+  if (a >= 0) { long v = resp.substring(a + 7).toInt(); if (v > 0 && v <= 900) liveUntil = (millis() + v * 1000UL) | 1; }
+  a = resp.indexOf("\"do\":\"");
+  if (a < 0) return;
+  a += 6;
+  int bar = resp.indexOf('|', a), end = resp.indexOf('"', a);
+  if (bar < 0 || end < bar) return;
+  uint32_t id = strtoul(resp.substring(a, bar).c_str(), nullptr, 10);
+  String cmd = resp.substring(bar + 1, end);
+  if (!id) return;
+  doTold = false;
+  uploadSoon = true;
+  if (id == doId) return;                            // done already: only say so again
+  doId = id;
+  cfgPrefs.putUInt("doid", id);
+  evr(M_HUB, S_CMD, "CMD_CLOUD", "Admin site: %s", cmd.c_str());
+  if (cmd == "restart") doRestartAt = (millis() + 1500) | 1;
+  else if (cmd == "blink") ledBlink(20);
+  else if (cmd == "check") {
+    xSemaphoreTake(lock, portMAX_DELAY);
+    for (Node &n : nodes) if (n.used && !n.local) { n.nextCheckAt = 0; n.asked = true; }
+    xSemaphoreGive(lock);
+  }
+}
+
 static void setReport(String &body) {               // under the lock (the upload snapshot)
   char b[420];
   setText(b, sizeof b);
@@ -1743,6 +1823,8 @@ static void loadConfig() {
     }
   }
   mineOnlyMode = ident.ok;
+  doId = cfgPrefs.getUInt("doid", 0);
+  doTold = !doId;                                    // say again after a restart that it was done (v0.17.0)
   mineFromText(cfgPrefs.getString("mine", "").c_str());
   if (cfgPrefs.getBytesLength("nodekey") != sizeof nodeKey) {
     esp_fill_random(nodeKey, sizeof nodeKey);
@@ -1853,6 +1935,14 @@ static String apPass() {
   return String(pw);
 }
 
+// The hub's name on the network (v0.17.0): gw-0001 for a hub with an identity, so http://gw-0001.local opens this one.
+static void hostNameSet() {
+  if (!ident.ok) return;
+  size_t n = 0;
+  for (const char *c = ident.hub.c_str(); *c && n < sizeof hostNm - 1; c++) if (isalnum((uint8_t)*c) || *c == '-') hostNm[n++] = tolower((uint8_t)*c);
+  hostNm[n] = 0;
+  if (!n) strlcpy(hostNm, HOSTNAME, sizeof hostNm);
+}
 static String apName() {                          // the sticker shows the serial, so a provisioned hub's hotspot does too
   if (ident.ok) { String id = ident.hub; id.toUpperCase(); return "groundwell-" + id; }
   return "groundwell-setup-" + macTail(true);
@@ -2313,20 +2403,24 @@ static void handleSetupPage(const String &msg, bool isErr) {
   auto chk = [&](const char *name, uint8_t bit, const char *text) {
     b += "<label class=c><input type=checkbox name="; b += name; b += (m & bit) ? " checked" : ""; b += "> "; b += text; b += "</label>";
   };
+#if HUB_BREADBOARD
   b += "<label>Sensors wired to this hub</label>";
   b += "<div class=note>For a hub built on a breadboard. On a groundwell hub board leave these unticked (its pins are wired differently) and use the box below.</div>";
   chk("s_on", LS_ON, "Capacitive probe on D0, powered from D1 (turns the hub's own sensors on)");
   chk("s_dht", LS_DHT, "DHT11 on D6");
   chk("s_ldr", LS_LDR, "Photoresistor from D7 to D2 (1 kOhm from D2 to GND)");
+#endif
 #if HUB_I2C_SENSORS
+#if HUB_BREADBOARD
   chk("s_i2c", LS_I2C, "I2C sensors on D4/D5 (SHT40 or AHT20, LTR390; found automatically)");
-  b += "<label>On a groundwell hub board</label>";
+#endif
+  b += "<label>This hub's own sensors</label>";
   chk("s_air", LS_BOARD, "This hub's own sensors: soil moisture, soil EC and temperature, air, light (found by itself on a groundwell hub board)");
   b += "<label>This hub's air sensor reads warm by (&deg;F)</label><input name=toff_f type=number step=0.1 min=-9 max=36 value=\"";
   b += String(-airTOff * 1.8f, 1);
   b += "\"><div class=note>The hub warms its own air sensor. Put a thermometer next to it for 30 minutes and enter how much warmer the hub reads. Humidity is corrected with it.</div>";
 #endif
-  b += "<div class=note>The hub reads these like a node, every 60 s, and shows them as one more pot. Leave all unticked for a hub without sensors.</div>";
+  b += "<div class=note>The hub reads these like a node, every 60 s, and shows them as one more pot.</div>";
   b += "</details>";
   b += "<button>Connect</button></form>";
   b += "<form method=post action=/setup/rescan><button class=lnk>Search again for networks</button></form>";
@@ -2405,7 +2499,7 @@ static void handleSetupSave() {
                   "<p class=note>If the hub can't join that network, its hotspot comes back within 3 minutes. Join it again and the page says what went wrong.</p>");
   } else {
     sendPage(200, "<p class=msg>Saved. The hub is restarting and will join <b>" + htmlEsc(ssid) +
-                  "</b>. On that network the dashboard is at <a href=http://" HOSTNAME ".local/>http://" HOSTNAME ".local/</a>.</p>"
+                  "</b>. On that network the dashboard is at <a href=http://" + hostNm + ".local/>http://" + hostNm + ".local/</a>.</p>"
                   "<p class=note>If the hub can't join that network, its hotspot comes back within 3 minutes. Join it again and the page says what went wrong.</p>");
   }
   delay(1500);
@@ -2847,23 +2941,6 @@ static void fwReport(String &b) {
   b += "\"}";
 }
 
-static void startArduinoOta() {   // Arduino IDE network uploads, with the same password
-  if (arduinoOtaUp || cfg.otapw.length() < 8) return;
-  ArduinoOTA.setHostname(HOSTNAME);
-  ArduinoOTA.setPassword(cfg.otapw.c_str());
-  ArduinoOTA.setMdnsEnabled(false);                 // the hub runs mDNS itself (see loop)
-  ArduinoOTA.onStart([]() {
-    otaBusy = true; scan->stop();
-    if (!jobBusy) nfwDrop(); else nfw.ok = false;  // it writes the spare slot; a node job still running stops on its checksum
-    evr(M_OPS, S_CMD, "IDE_UPLOAD_START", "Arduino IDE upload started");
-  });
-  ArduinoOTA.onProgress([](unsigned int, unsigned int) { esp_task_wdt_reset(); });
-  ArduinoOTA.onEnd([]() { trialStart(); evr(M_OPS, S_ACT_HI, "IDE_UPLOAD_DONE", "Arduino IDE upload done: restarting into the new firmware"); });
-  ArduinoOTA.onError([](ota_error_t e) { otaBusy = false; if (!jobBusy) scan->start(0, nullptr, false); evr(M_OPS, S_WARN_HI, "IDE_UPLOAD_FAILED", "Arduino IDE upload failed (error %u)", (unsigned)e); });
-  ArduinoOTA.begin();
-  arduinoOtaUp = true;
-}
-
 // ---------------- node checks, linking and updates over Bluetooth (v0.10) ----------------
 // One job at a time, in its own task, with the Bluetooth scan paused. A job connects to a node during one
 // of its bursts, reads its firmware version, links it (window after its reset) or proves the link key,
@@ -3026,10 +3103,10 @@ static uint32_t nodeTransfer(int i, const char *mac, uint8_t type, bool small) {
   opStep("Connect to its bootloader");
   bool up = false;
   int a = 0;
-  for (; a < 6 && !up; a++) up = nodeConnect(mac, type, a & 1, 4000);   // same address first, then +1
+  for (; a < 6 && !up; a++) up = nodeConnect(mac, type, !(a & 1), 4000);   // its own address (+1) first (v0.17.0: the same one never answered, 30 s lost)
   if (!up) {
     nodes[i].rescueAt = (millis() + 90000) | 1;
-    opFail(S_WARN_HI, "no answer in 6 tries (same address, then +1)");
+    opFail(S_WARN_HI, "no answer in 6 tries (+1 address, then the same)");
     return nodeFailed(i, "its bootloader didn't answer");
   }
   BLERemoteService *dfu = nodeClient->getService(BLEUUID(DFU_SVC));
@@ -3048,7 +3125,7 @@ static uint32_t nodeTransfer(int i, const char *mac, uint8_t type, bool small) {
   xQueueReset(notifQ);
   link.ctrl->registerForNotify(onDfuNotify);
   uint16_t mtu = nodeClient->getMTU();
-  opDone("connected on try %d (%s address), MTU %u", a, (a - 1) & 1 ? "next" : "same", mtu);
+  opDone("connected on try %d (%s address), MTU %u", a, (a - 1) & 1 ? "same" : "next", mtu);
   // 20-byte packets (v0.13.3): the XIAO's bootloader gave no receipt at all for 244-byte packets, and a failed
   // first try costs the node its window. Larger packets stay possible for a bootloader known to take them.
   (void)small;
@@ -3428,6 +3505,7 @@ static void nodeJobTask(void *) {
   nodes[i].nextCheckAt = (millis() + next) | 1;
   nodes[i].lastCheckAt = millis() | 1;
   nodes[i].checks++;
+  if (op.loud) uploadSoon = true;                    // linked, updated or failed: the cloud hears it now (v0.17.0)
   scan->start(0, nullptr, false);
   jobBusy = false;
   vTaskDelete(NULL);
@@ -3623,7 +3701,7 @@ static void handleDiagApi() {
   jsonKV(j, "ch", wup ? (long)WiFi.channel() : 0L);
   jsonKV(j, "bssid", wup ? WiFi.BSSIDstr().c_str() : "");
   jsonKV(j, "mac", WiFi.macAddress().c_str());
-  jsonKV(j, "host", HOSTNAME ".local");
+  jsonKV(j, "host", (String(hostNm) + ".local").c_str());
   jsonKB(j, "mdns", mdnsUp);
   jsonKV(j, "ups", (long)wifiUps);
   jsonKV(j, "downS", ageS(now, wifiDownAt));
@@ -3631,7 +3709,6 @@ static void handleDiagApi() {
   jsonKV(j, "hsName", apOn ? apName().c_str() : "");
   jsonKV(j, "fail", (!WiFi.isConnected() && wifiJoinFails) ? wifiFailText(wifiFailReason) : "");
   jsonKV(j, "failCode", (long)wifiFailReason);  jsonKV(j, "hsClients", apOn ? (long)WiFi.softAPgetStationNum() : 0L);
-  jsonKB(j, "arduinoOta", arduinoOtaUp);
   jsonKB(j, "updatePw", cfg.otapw.length() > 0);
   jsonEnd(j, '}'); j += ',';
   j += "\"ble\":{";
@@ -3892,7 +3969,7 @@ static void localCommand(char *line) {
   for (char *c = line; *c; c++) if (*c >= 'a' && *c <= 'z') *c -= 32;   // case-insensitive
   if (!line[0]) return;
   if (!strcmp(line, "CFG") || !strncmp(line, "CFG ", 4)) { cfgCommand(line + 3); return; }   // v0.16.0: settings (works without hub sensors)
-  if (!(lsMask & LS_ON)) { Serial.println("ERR hub sensors are off: tick \"Sensors wired to this hub\" at http://" HOSTNAME ".local/setup"); return; }
+  if (!(lsMask & LS_ON)) { Serial.println("ERR hub sensors are off: tick \"Sensors wired to this hub\" on the hub's /setup page"); return; }
   unsigned a = 0, w = 0;
   if (!strcmp(line, "INFO")) localInfo();
   else if (!strncmp(line, "CAL AIRT", 8)) {           // the hub board's air: CAL AIRT <thermometer C> | CAL AIRT CLEAR
@@ -4081,7 +4158,8 @@ void setup() {
   WiFi.mode(WIFI_STA);
   WiFi.setSleep((wifi_ps_type_t)HUB_WIFI_PS);                     // v0.15.6: kept across reconnects; listen interval 0 = every 3rd beacon
   WiFi.onEvent(onWifiDisconnect, ARDUINO_EVENT_WIFI_STA_DISCONNECTED);
-  WiFi.setHostname(HOSTNAME);
+  hostNameSet();
+  WiFi.setHostname(hostNm);
   WiFi.setAutoReconnect(true);
   // Join the strongest access point of the network, every time (v0.13.7). The default fast scan takes the first
   // one it finds: after the mesh's 3 AM restart the hub came back on a far one at -70 dBm instead of -24 dBm.
@@ -4161,22 +4239,19 @@ void loop() {
     if (wifiDownAt) snprintf(down, sizeof down, " after %lu s down", (unsigned long)(sinceMs(now, wifiDownAt) / 1000));
     evr(M_WIFI, S_ACT_HI, "WIFI_UP", "Wi-Fi up%s: %s, %s, channel %d, %d dBm, access point %s", down, WiFi.SSID().c_str(), WiFi.localIP().toString().c_str(),
              (int)WiFi.channel(), (int)WiFi.RSSI(), WiFi.BSSIDstr().c_str());
-    Serial.printf("Dashboard: http://%s/  (http://%s.local/)\n", WiFi.localIP().toString().c_str(), HOSTNAME);
+    Serial.printf("Dashboard: http://%s/  (http://%s.local/)\n", WiFi.localIP().toString().c_str(), hostNm);
     everConnected = true;
     wifiAuthFails = wifiJoinFails = 0;
     wifiFailReason = 0;
     wifiUps++;
     wifiDownAt = 0;
-    startArduinoOta();
     if (mdnsUp) MDNS.end();                          // re-announce on the (possibly new) network address
-    mdnsUp = MDNS.begin(HOSTNAME);
+    mdnsUp = MDNS.begin(hostNm);
     if (mdnsUp) MDNS.addService("http", "tcp", 80);
-    if (mdnsUp && arduinoOtaUp) MDNS.enableArduino(3232, true);   // shows up as a network port in Arduino IDE
     wifiRebootMark = 0;
   }
   if (!connected && wasConnected) { wifiDownAt = now | 1; evr(M_WIFI, S_WARN_HI, "WIFI_DOWN", "Wi-Fi down"); }
   wasConnected = connected;
-  if (arduinoOtaUp && connected) ArduinoOTA.handle();
 
   // Online/offline events per node (not while the scan is paused for a node job or an update)
   static uint32_t lastOnlineCheck = 0;
@@ -4320,7 +4395,8 @@ void loop() {
   if (!(lsMask & LS_ON) && Serial.available()) serviceLocalSerial();   // no sensor task: still answer serial commands
   if (now - lastDayPush >= DAY_BUCKET_MS) pushDay();
   if (now - hSlotAt >= H_SLOT_MS) rotateHealthSlot();
-  if (now - lastUpload >= UPLOAD_MS) { lastUpload = now; uploadBatch(); }
+  if (!jobBusy && !otaBusy && uploadDue(now, connected)) { lastUpload = now; uploadSoon = false; uploadBatch(); }   // waits for a node job, then goes at once (v0.17.0)
+  if (doRestartAt && (int32_t)(now - doRestartAt) >= 0 && !jobBusy && !otaBusy) { delay(100); ESP.restart(); }
   setTrialLoop();                                  // v0.16.0: keep or roll back settings on trial
 
   static uint32_t lastPrint = 0;

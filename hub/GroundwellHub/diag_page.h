@@ -1,4 +1,4 @@
-// GROUNDWELL hub diagnostics page (v0.12; v0.12.1 adds the crash on record): http://plants.local/diag, data from /api/diag every 2 s.
+// GROUNDWELL hub diagnostics page (v0.12; v0.12.1 adds the crash on record): http://<hub name>.local/diag, data from /api/diag every 2 s.
 // v0.12: a health check of the whole chain (nodes -> Bluetooth -> hub -> Wi-Fi -> cloud) worked out in the page
 // from the raw numbers in /api/diag and what the firmware expects ("expect"), plus the hub's own sensors.
 // v0.13.6: the operation panel (a node update as a live checklist), a status board per module, and event records
@@ -346,7 +346,7 @@ function render(d){
   w.up?['Address',esc(w.ip)+' · '+esc(w.host)+(w.mdns?'':' (mDNS off)')]:null,w.up?['Signal',w.rssi+' dBm, channel '+w.ch]:null,
   w.up?['Access point',esc(w.bssid)]:null,['Hub MAC',esc(w.mac)],['Connections since start',w.ups],
   ['Setup hotspot',w.hotspot?dot(true,true)+esc(w.hsName)+', '+w.hsClients+' connected':'closed'],
-  ['Updates',(w.updatePw?'password set':dot(false)+'no update password yet')+(w.arduinoOta?' · Arduino IDE port on':'')]]);
+  ['Updates',(w.updatePw?'password set':dot(false)+'no update password yet')]]);
  $('ble').innerHTML=kv([['Scan',b.scanning?dot(true)+'listening (100 ms interval, 50 ms window)':dot(false,true)+'paused'+(b.job?' for a node job':'')],
   b.job?['Node job','node '+esc(b.jobNode)+', running '+b.jobS+' s']:null,['Adverts, all devices',b.all+' · '+rate('all')],
   ['GROUNDWELL packets',b.gw+' · '+rate('gw')],['New readings',b.fresh+' · '+rate('fresh')],

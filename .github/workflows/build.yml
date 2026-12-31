@@ -248,6 +248,7 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4                    # for RELEASE_NOTES.md
       - uses: actions/download-artifact@v4
         continue-on-error: true                      # no artifact: no FW_SIGNING_KEY, nothing to release
         with:
@@ -264,6 +265,7 @@ jobs:
           fi
           HUB=$(python3 -c "import json;print(json.load(open('release/release.json'))['hub']['ver'])")
           NODE=$(python3 -c "import json;print(json.load(open('release/release.json'))['node']['ver'])")
-          printf 'Hub %s, node %s. Signed with the GROUNDWELL release key.\n\nInstall it from the cloud dashboard (Updates > Install). Without the cloud: upload GroundwellHub.ino.bin on the hub'"'"'s /update page, then node-fw.bin there too.\n\nNode firmware here is for the EVT1 board: node-fw.bin (from the hub), GroundwellNode-evt1.uf2 (USB: double-tap reset, coin cell out), GroundwellNode-evt1.zip (nRF Connect). Breadboard nodes are not updated by this release.\n' "$HUB" "$NODE" > notes.md
+          printf 'Hub %s, node %s. Signed with the GROUNDWELL release key.\n\nInstall it from the cloud dashboard (Updates > Install). Without the cloud: upload GroundwellHub.ino.bin on the hub'"'"'s /update page, then node-fw.bin there too.\n\nNode firmware here is for the EVT1 board: node-fw.bin (from the hub), GroundwellNode-evt1.uf2 (USB: double-tap reset, coin cell out), GroundwellNode-evt1.zip (nRF Connect). Breadboard nodes are not updated by this release.\n' "$HUB" "$NODE" > notes-end.md
+          cat RELEASE_NOTES.md notes-end.md > notes.md
           gh release create "$TAG" -R "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "GROUNDWELL hub $HUB, node $NODE" \
             --notes-file notes.md --latest release/release.json release/GroundwellHub.ino.bin release/node-fw.bin release/GroundwellNode-evt1.uf2 release/GroundwellNode-evt1.zip
