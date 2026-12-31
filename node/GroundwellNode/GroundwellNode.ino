@@ -1,5 +1,5 @@
 /*
-  GROUNDWELL sensor node v0.15.0  (capacitive soil probe + air temperature/humidity + light + UV, one board;
+  GROUNDWELL sensor node v0.15.1  (capacitive soil probe + air temperature/humidity + light + UV, one board;
                                    on the EVT1 board, soil EC and soil temperature too, no UV)
   Board:  Seeed XIAO nRF52840 (plain or Sense)
           Arduino IDE: Boards Manager URL
@@ -45,6 +45,9 @@
   default, and only applies a shorter stop time after it, so every "6 s" burst lasted 30 s (5x the radio time,
   and the hub took each one for a link window and checked the node every 10 minutes). The fast phase is set
   to the burst length. On the ESP32 test node, the DHT11 is read with a bounded timing loop (see readDHT).
+
+  v0.15.1: no change on the node. The release now carries the EVT1 build (the breadboard nodes are retired), so hubs
+  can update EVT1 nodes over Bluetooth, and this is the first version for them to receive that way.
 
   v0.15.0: settings without a flash. Every tunable value in the settings block (report interval, burst, radio power,
   what each reading carries, the air filter, sensor timing, the EVT1 soil constants, and the calibration values) is
@@ -205,7 +208,7 @@
       I2C sensors  (LIGHT_I2C) SDA -> A4, SCL -> A5
 */
 
-static const char *FW_VERSION = "0.15.0";      // EVT1 builds report "0.15.0-evt1" (see fwText)
+static const char *FW_VERSION = "0.15.1";      // EVT1 builds report "0.15.0-evt1" (see fwText)
 
 // ---------------- board choice (v0.13) ----------------
 #define BOARD_PROTO    1                         // XIAO with a v2.0 capacitive probe and breakout sensors (wiring above)
