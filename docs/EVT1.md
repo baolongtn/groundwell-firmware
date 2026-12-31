@@ -11,7 +11,7 @@ Status when this was written (2026-12-06): firmware and the station script pass 
 | USB cable, a computer with Python 3 and `pip install pyserial` | everything (close Arduino Serial Monitor first) |
 | `GroundwellNode-evt1.uf2` from the release or CI artifact | flashing |
 | Two beakers of deionized water, a clean towel | moisture |
-| Conductivity standards: 84, 1413 and 12,880 uS/cm, at room temperature | EC |
+| Conductivity standard: 1413 uS/cm, at room temperature (84 and 12,880 only for `--ec-full` sample checks) | EC |
 | Reference lux meter, steady lamp, dark box | light |
 | Reference thermometer (0.1 C), still-air spot, small water bath, reference hygrometer or saturated-salt jars (33% MgCl2, 75% NaCl) | temperature, humidity |
 | Optional: Nordic PPK2 on JP1 | sleep current (once, on the first board) |
@@ -44,7 +44,7 @@ Flash the hub build (not the node build); for a hub going to a customer, provisi
 |---|---|---|
 | `selftest` | Supply, SHT40, air read, VEML6030, light, electrode in air, EC pads open and not shorted, NTC, button. In air, stake dry. | every check PASS (a WARN is allowed, read it) |
 | `moist` | The existing air/water calibration (`factory_cal.py`): `CAL AIR`, `CAL WATER`, verify in water at 95% or more and in air at 5% or less. EVT1 limits: air count 1800 to 4000, water 200 to 3200, span 400 or more. | stored and verified |
-| `ec` | `CAL EC 1413` in the 1413 standard (stores the cell constant K), then verify at 1413, 84 and 12,880 uS/cm with 2% per C compensation. Limits: 3%, 20%, 12%. Stake in to the soil line (the seal band), 2 cm from the beaker walls, no bubbles. Rinse and blot between standards. | all three within limits |
+| `ec` | `CAL EC 1413` in the 1413 standard (stores the cell constant K), then read it back within 3%, with 2% per C compensation. `evt1_station.py ec --ec-full` also verifies at 84 (20%) and 12,880 uS/cm (12%): run it on a few boards before units ship, not on every board. Stake in to the soil line (the seal band), 2 cm from the beaker walls, no bubbles. Rinse in deionized water and blot first, and between standards. | cell constant stored, 1413 read back within 3% (`--ec-full`: all three within limits) |
 | `light` | `CAL LUX <ref>` with the board in its case under a steady lamp beside the reference meter (stores a 1-point scale, allowed 0.2 to 8), then verify at a second level 5 to 20 times away (within 10%) and in the dark box (under 1 lx). | scale stored, linearity and dark OK |
 | `temp` | Air and soil temperature against references after 30 idle minutes: within 0.5 C leave alone; up to 1.5 C air or 2.0 C soil stores an offset (`CAL AIRT`, `CAL SOILT`); beyond that the unit fails. Humidity within 3 %RH of the reference. | within limits |
 
@@ -53,7 +53,7 @@ Flash the hub build (not the node build); for a hub going to a customer, provisi
 | Channel | Per-unit step | Why |
 |---|---|---|
 | Soil moisture | Air and water two-point (`CAL AIR`, `CAL WATER`) | Electrode and peak-detector spread is large |
-| Soil EC | Cell constant K at 1413 uS/cm (`CAL EC 1413`) plus verify at 84 and 12,880 | Pad geometry and plating set K; decide per-unit versus one lot constant after the first 10 boards show the spread |
+| Soil EC | Cell constant K at 1413 uS/cm (`CAL EC 1413`), one standard; 84 and 12,880 are sample checks (`--ec-full`) | Pad geometry and plating set K, and one point measures it. The read-back is in the same solution, so it catches an unstable reading, not a linearity error; decide per-unit versus one lot constant after the first 10 boards show the spread |
 | Light | 1-point scale through the real case (`CAL LUX`) | The light pipe transmission dominates the error; the part itself is about 10% |
 | Air temperature | Verify; offset only if 0.5 to 1.5 C off | SHT40 is factory calibrated |
 | Soil temperature | Verify; offset only if 0.5 to 2.0 C off | NTC 10k B3380 tolerance plus self-heating |

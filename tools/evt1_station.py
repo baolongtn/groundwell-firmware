@@ -5,7 +5,7 @@ GROUNDWELL EVT1 bring-up station (node firmware 0.14+, EVT1 build). One board at
 Stages, in the order they should run (the whole process is in docs/EVT1.md):
   selftest  first power-up check, in air, nothing on the stake
   moist     moisture electrode, air and water points (runs factory_cal.py's flow)
-  ec        soil conductivity: CAL EC in a 1413 uS/cm standard, then verify at 1413, 84 and 12,880
+  ec        soil conductivity: CAL EC in a 1413 uS/cm standard, then read it back (--ec-full also verifies at 84 and 12,880)
   light     CAL LUX against a reference meter, then verify at a second level and in the dark
   temp      verify air temperature, humidity and soil temperature against references; apply an offset
             only when the error is between the "fine" and the "too far" limit; fail the unit past that
@@ -32,8 +32,9 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import factory_cal as fc   # noqa: E402  (the serial helper and the moisture flow)
 
 # ---- limits (provisional) -------------------------------------------------------------------------------
-EC_STANDARDS = [            # (uS/cm at 25 C, allowed error): CAL EC runs in the first, the others only verify
-    (1413, 0.03),           # the calibration point itself: a bad number here means a bad measurement, not a bad part
+# (uS/cm at 25 C, allowed error)
+EC_CAL = (1413, 0.03)       # the only standard every board needs: CAL EC runs in it, then it is read back
+EC_FULL = [                 # --ec-full only: sample checks of linearity, they set nothing on the board
     (84, 0.20),             # soil low end; CO2 pickup and carry-over make this one loose
     (12880, 0.12),          # high end; the 2 x 1 kOhm series resistors dominate here
 ]
@@ -174,8 +175,8 @@ class Station:
 
     def ec(self):
         details = []
-        temp_c = self.ref("ec_temp_c", "Temperature of the standards in C (they should all be at room temperature):")
-        for i, (std, tol) in enumerate(EC_STANDARDS):
+        temp_c = self.ref("ec_temp_c", "Temperature of the standard in C (let it reach room temperature first):")
+        for i, (std, tol) in enumerate([EC_CAL] + (EC_FULL if self.args.ec_full else [])):
             fc.ask(f"EC: rinse the stake in deionized water, blot it, then stand it in the {std} uS/cm standard up to the "
                    f"soil line (the seal band), 2 cm from the walls, no bubbles on the pads.", self.args.auto)
             if i == 0:
@@ -269,7 +270,8 @@ def main():
     ap.add_argument("--log", default="evt1_log.csv")
     ap.add_argument("--moist-log", default="factory_cal_log.csv")
     ap.add_argument("--cadence-s", type=float, default=16)
-    ap.add_argument("--ec-temp-c", type=float, help="temperature of the conductivity standards")
+    ap.add_argument("--ec-temp-c", type=float, help="temperature of the conductivity standard")
+    ap.add_argument("--ec-full", action="store_true", help="after the 1413 calibration, also verify at 84 and 12,880 uS/cm")
     ap.add_argument("--ref-lux1", type=float)
     ap.add_argument("--ref-lux2", type=float)
     ap.add_argument("--ref-air-c", type=float)

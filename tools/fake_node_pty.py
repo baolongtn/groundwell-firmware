@@ -13,8 +13,9 @@ import hashlib
 # EVT1 (v0.14): state for SELFTEST / READ / CAL EC / CAL LUX / CAL AIRT / CAL SOILT / CAL SHOW
 ec_k, lux_scale, airt_off, soilt_off, reads = None, 1.0, 0.0, 0.0, 0
 # One tuple per READ, in the order evt1_station.py ec light temp asks (after selftest):
-#   (ec_us, lux_raw, air_c_raw, rh, soil_c_raw)  ec: 1413, 84, 12880 | light: level 2 (5x), dark | temp
-EVT1_SCRIPT = [(1413, 400, 24.62, 33.4, 23.0), (84, 400, 24.62, 33.4, 23.0), (12880, 400, 24.62, 33.4, 23.0),
+#   (ec_us, lux_raw, air_c_raw, rh, soil_c_raw)  ec: 1413, then with 'evt1 full' (--ec-full) 84, 12880 | light: level 2 (5x), dark | temp
+EVT1_FULL = [(84, 400, 24.62, 33.4, 23.0), (12880, 400, 24.62, 33.4, 23.0)] if 'full' in sys.argv[2:] else []
+EVT1_SCRIPT = [(1413, 400, 24.62, 33.4, 23.0), *EVT1_FULL,
                (0, 2000, 24.62, 33.4, 23.0), (0, 0.1, 24.62, 33.4, 23.0), (0, 400, 24.62, 33.4, 23.0)]
 def evt1_mask(): return (1 if cal else 0) | (2 if ec_k else 0) | (4 if lux_scale != 1.0 else 0) | (8 if airt_off else 0) | (16 if soilt_off else 0)
 dt_claim = 400 if scen == 'fast' else 30000 if scen in ('v09', 'hub') else 5000   # v09 and hub: 30 s until FAST

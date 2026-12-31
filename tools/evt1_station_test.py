@@ -42,26 +42,34 @@ check(st.judge_temp(25.0, 23.0, 0.5, 2.0)[0] == "cal", "soil 2.0 off: store")
 check(st.judge_temp(25.0, 22.9, 0.5, 2.0)[0] == "fail", "soil 2.1 off: fail")
 check(st.judge_rh(33.0, 35.9)[0] and not st.judge_rh(33.0, 36.1)[0] and st.judge_rh(75.3, 72.4)[0], "rh 3%")
 
-# ---- end to end against the fake board
-if os.name != "nt":
+# ---- end to end against the fake board: the normal run (1413 only), then --ec-full (84 and 12,880 too)
+def end_to_end(full):
     here = os.path.dirname(os.path.abspath(__file__))
-    fake = subprocess.Popen([sys.executable, os.path.join(here, "fake_node_pty.py"), "evt1"], stdout=subprocess.PIPE, text=True)
+    fake = subprocess.Popen([sys.executable, os.path.join(here, "fake_node_pty.py"), "evt1"] + (["full"] if full else []), stdout=subprocess.PIPE, text=True)
     port = fake.stdout.readline().strip()
     log = os.path.join(tempfile.mkdtemp(), "evt1_log.csv")
     try:
         time.sleep(0.5)
         r = subprocess.run([sys.executable, os.path.join(here, "evt1_station.py"), "selftest", "ec", "light", "temp", "--port", port,
                             "--operator", "TEST", "--log", log, "--auto", "0.1", "--ec-temp-c", "25", "--ref-lux1", "1000", "--ref-lux2", "5000",
-                            "--ref-air-c", "25.0", "--ref-rh", "33.0", "--ref-soil-c", "24.0"], capture_output=True, text=True, timeout=120)
+                            "--ref-air-c", "25.0", "--ref-rh", "33.0", "--ref-soil-c", "24.0"] + (["--ec-full"] if full else []),
+                           capture_output=True, text=True, timeout=120)
         out = r.stdout + r.stderr
         rows = list(csv.DictReader(open(log))) if os.path.exists(log) else []
         stages = {x["stage"]: x for x in rows}
         check(r.returncode == 0, "station exit code " + str(r.returncode) + "\n" + out)
         check(all(stages.get(s, {}).get("result") == "PASS" for s in ("selftest", "ec", "light", "temp")), "all four stages PASS: " + str({k: v["result"] + v["reason"] for k, v in stages.items()}) + "\n" + out)
+        ec = [d.split(":")[0] for d in stages.get("ec", {}).get("detail", "").split(";")[1:]]
+        check(ec == (["1413", "84", "12880"] if full else ["1413"]), f"ec standards used (full={full}): {ec}")
+        check(full or ("84 uS/cm" not in out and "12880 uS/cm" not in out), "the normal run never asks for 84 or 12,880")
         check("(offset stored)" in stages.get("temp", {}).get("detail", ""), "the soil offset (1.0 C) was stored")
         check("calibration mask 16" in out and "INCOMPLETE" in out, "mask 16 = EC + light + soil offset, and moisture (not run here) is reported missing: " + out[-300:])
     finally:
         fake.terminate()
+
+if os.name != "nt":
+    end_to_end(full=False)
+    end_to_end(full=True)
 
 print("evt1 station: all checks passed" if not fails else f"{fails} check(s) FAILED")
 sys.exit(1 if fails else 0)
