@@ -491,6 +491,7 @@ struct Config { String ssid, pass, url, key, otapw; } cfg;
 // one uploads with the shared ingest key under hubId, as before.
 struct Ident { bool ok; String hub, secret, claim; } ident;   // claim: the sticker's code, for the hand-off to the app (v0.15.1)
 String hubId;                                  // the name this hub uploads under
+static char hostNm[33] = HOSTNAME;              // its name on the network (hostNameSet)
 Preferences idPrefs;                           // namespace "gwid": a settings change or reset never touches it
 static String authToken();
 // Cloud connections check the server's certificate against Mozilla's root list, built into the core (v0.15.0;
@@ -1935,7 +1936,6 @@ static String apPass() {
 }
 
 // The hub's name on the network (v0.17.0): gw-0001 for a hub with an identity, so http://gw-0001.local opens this one.
-static char hostNm[33] = HOSTNAME;
 static void hostNameSet() {
   if (!ident.ok) return;
   size_t n = 0;
