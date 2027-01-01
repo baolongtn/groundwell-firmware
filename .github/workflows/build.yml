@@ -66,6 +66,9 @@ jobs:
           python3 -c "s=open('../hub/GroundwellHub/GroundwellHub.ino').read(); a=s.index('// ---- hotspot password'); b=s.index('// ---- end hotspot password'); open('hub_hotspot.inc','w').write(s[a:b])"
           g++ -std=c++17 -Wall -o /tmp/hotspotpw hotspot_pw_test.cpp -lmbedcrypto
           /tmp/hotspotpw
+          python3 -c "s=open('../node/GroundwellNode/GroundwellNode.ino').read(); a=s.index('// ---- link door'); b=s.index('// ---- end link door'); open('link_door.inc','w').write(s[a:b])"
+          g++ -std=c++17 -Wall -o /tmp/door link_door_test.cpp
+          /tmp/door
           node setup_page_test.mjs
           python3 setup_picker_test.py
           python3 -c "s=open('../hub/GroundwellHub/local_sensors.h').read(); a=s.index('static float airTOff = 0;'); b=s.index('static void lsBegin('); open('hub_air.inc','w').write(s[a:b])"

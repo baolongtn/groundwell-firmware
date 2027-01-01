@@ -247,6 +247,40 @@ int main() {
   mineEdit("AA:BB:CC:DD:EE:7E", true);
   fakeMs += 1000; handlePacket("AA:BB:CC:DD:EE:7E", -60, 1, true, pkt(1, true, 0));
   CHECK(findNode("AA:BB:CC:DD:EE:7E", false) >= 0);
+  // 10b. Another hub's node (v0.18.0): no readings kept, no connection; its own node: always.
+  CHECK(findSensor(nn, 0, false) < 0 && findSensor(findNode(MINE, false), 0, false) >= 0);
+  Node &ng = nodes[nn];
+  ng.rssi = -50;
+  CHECK(!mayConnect(ng, false) && mayConnect(nodes[findNode(MINE, false)], false));
+  CHECK(mayConnect(ng, true));                            // a move from the admin site
+  ng.asked = true; CHECK(mayConnect(ng, false)); ng.asked = false;
+  pairUntil = fakeMs + 60000;                             // pairing open: only a near one, and not one that said no
+  CHECK(mayConnect(ng, false));
+  ng.rssi = -80; CHECK(!mayConnect(ng, false)); ng.rssi = -50;
+  ng.other = true; CHECK(!mayConnect(ng, false));
+  for (int k = 10; k <= 100; k += 45) { fakeMs += 60000; handlePacket(NEIGH, -50, 1, true, pkt((uint8_t)k, true, 0)); }
+  size_t ev0 = events.size();
+  fakeMs += 60000; handlePacket(NEIGH, -50, 1, true, pkt(1, true, 0));   // it restarted: it may have been freed
+  pairUntil = fakeMs + 60000;
+  CHECK(!ng.other && mayConnect(ng, false) && events.size() == ev0);     // and nobody else's restart fills this hub's log
+  pairUntil = 0;
+  // A node that leaves this hub takes its card along.
+  mineEdit(MINE, false); fakeMs += 60000; handlePacket(MINE, -60, 1, true, pkt(9, true, 0));
+  CHECK(findSensor(findNode(MINE, false), 0, false) < 0);
+  mineEdit(MINE, true); fakeMs += 60000; handlePacket(MINE, -60, 1, true, pkt(10, true, 0));
+  CHECK(findSensor(findNode(MINE, false), 0, false) >= 0);
+
+  // 10c. When to listen hard: around the moment a reading is due, and not for a node that went away.
+  CHECK(!readingDue(1000, 60000, 3000, 4000) && !readingDue(56900, 60000, 3000, 4000));
+  CHECK(readingDue(57000, 60000, 3000, 4000) && readingDue(60000, 60000, 3000, 4000) && readingDue(64000, 60000, 3000, 4000));
+  CHECK(!readingDue(64100, 60000, 3000, 4000) && readingDue(117500, 60000, 3000, 4000));   // missed one: the next
+  CHECK(!readingDue(600000, 60000, 3000, 4000));          // ten periods: away
+  CHECK(!readingDue(4900, 5000, 3000, 4000));             // FAST: normal listening
+  CHECK(readingDue(1798000, 1800000, 3000, 4000));        // a 30 minute node
+  nodeSet[findNode(MINE, false)].repMs = 60000;
+  int due = 0, any = 0;
+  for (uint32_t t = 0; t < 60000; t += 100) { any++; if (anyDue(fakeMs + t, 3000, 4000)) due++; }
+  CHECK(due >= 28 && due <= 32);                          // 3 s of the 60, while readings arrive on time
   mineOnlyMode = false;
   CHECK(nodeToCloud(nodes[nn]));                          // a hub without its own identity sends every node, as before
 

@@ -1,5 +1,18 @@
 /*
   GROUNDWELL hub v0.16.0
+  v0.18.0: keeps to its own nodes, listens when they speak, and one page that says how everything is.
+    - A hub with an identity never connects to a node that isn't its own. Before, it asked every node it heard for a
+      proof, after each start and once an hour, which cost the neighbour's node its battery. It connects to one only to
+      pair it (pairing open, next to the hub, and holding no key), to take it over when the admin site moves it here,
+      or when asked to check it. Another hub's nodes show as "nearby" only, with no readings kept.
+    - It listens hard (three quarters of the time, not one quarter) for the few seconds around the moment one of its
+      nodes is due, and an upload waits until that reading is in. So a node can send fewer copies (node 0.17.0).
+    - A node of its own is dropped from the list only after two refused proofs, never after a lost connection.
+    - A move that was already done by hand ("take" for a node that already proves this hub's key) ends at once. It used
+      to hold back the node's settings for a day.
+    - One page at http://gw-0001.local: Health, Sensors, Nodes, Log, Details, Settings. It replaces the dashboard and
+      /diag (which still opens it). Settings of the hub can be changed there; risky ones run on trial, as from the cloud.
+
   v0.17.0: easier to find, easier to watch.
     - Each hub has its own name on the network: a hub with an identity is http://gw-0001.local (and gw-0001 in the
       router's list), so two hubs no longer both answer plants.local. Without an identity it is still plants.local.
@@ -225,10 +238,9 @@
 #include <mbedtls/md.h>
 #include "bthome.h"
 #if __has_include("pages_gz.h")
-  #include "pages_gz.h"                // page.h and diag_page.h gzipped (tools/make_pages_gz.py; the GitHub build makes it)
+  #include "pages_gz.h"                // page.h gzipped (tools/make_pages_gz.py; the GitHub build makes it)
 #else
   #include "page.h"
-  #include "diag_page.h"
   #define GW_PAGES_GZ 0
 #endif
 #include "gw_hmac.h"
@@ -271,9 +283,9 @@ static const size_t FW_PUBKEY_LEN = GW_FW_KEY ? sizeof FW_PUBKEY : 0;
   #define GW_CRASH_TEST 0      // 1 = rollback test build: crashes 20 s after every boot (the GitHub build makes one)
 #endif
 #if GW_CRASH_TEST
-  #define GW_FW_VERSION "0.17.0-crashtest"
+  #define GW_FW_VERSION "0.18.0-crashtest"
 #else
-  #define GW_FW_VERSION "0.17.0"
+  #define GW_FW_VERSION "0.18.0"
 #endif
 static const char *FW_VERSION = GW_FW_VERSION;
 // Optional secrets.h (git-ignored): WIFI_SSID, WIFI_PASS, CLOUD_URL, INGEST_KEY and optionally OTA_PASS.
@@ -399,6 +411,8 @@ struct Node {
   bool asked;                    // the next check was requested from /diag: show its steps (v0.13.6)
   uint32_t updatedAt;            // when its last update was sent and installed: its restart then is expected (v0.13.7)
   bool local;                    // the hub's own sensors (v0.12)
+  bool other;                    // it refused this hub's key: another hub's node, left alone until it restarts (v0.18.0)
+  uint8_t refused;               // proofs refused in a row by a node on this hub's list (v0.18.0)
 };
 
 struct Sensor {
@@ -629,6 +643,23 @@ static bool nodeMayTakeSlot(const char *mac) {
   return used < MAX_NODES - 2;
 }
 
+// ---------------- listening when a reading is due (v0.18.0) ----------------
+// since: ms since the last reading heard. True from early before to late after each moment a reading is due, for five
+// periods; after that the node is simply away, and normal listening will do. Plain C, for tools/hub_packet_test.cpp.
+static bool readingDue(uint32_t since, uint32_t period, uint32_t early, uint32_t late) {
+  if (period < 20000 || since + early < period || since > 5 * period + late) return false;
+  uint32_t ph = since % period;
+  return ph + early >= period || ph <= late;
+}
+static bool anyDue(uint32_t now, uint32_t early, uint32_t late) {   // one of this hub's nodes (under the lock)
+  for (int i = 0; i < MAX_NODES; i++) {
+    const Node &n = nodes[i];
+    if (n.used && !n.local && !n.updating && n.lastFreshAt && nodeToCloud(n) &&
+        readingDue(now - n.lastFreshAt, nodeSet[i].repMs ? nodeSet[i].repMs : NODE_INTERVAL_MS, early, late)) return true;
+  }
+  return false;
+}
+
 // ---------------- pairing window (v0.15.6) ----------------
 // A provisioned hub links a node that holds no key only while pairing is open, and only if the node is close by
 // (PAIR_RSSI_MIN). Pairing opens from the app's "Add a sensor" (the cloud sends "pair":seconds in the upload reply,
@@ -641,6 +672,12 @@ static uint32_t pairUntil = 0;                       // millis(); 0 = closed
 static bool pairFromCloud = false;                   // opened by the app: the app may also close it
 static uint32_t pairLeftS() { return pairUntil && (int32_t)(pairUntil - millis()) > 0 ? (pairUntil - millis()) / 1000 : 0; }
 static bool pairOpen() { return !mineOnlyMode || pairLeftS() > 0; }
+// May this hub connect to that node (v0.18.0)? Its own, yes. Another one only to pair it, to take it over (take), or
+// when someone asked for a check of it.
+static bool mayConnect(const Node &n, bool take) {
+  if (nodeToCloud(n) || n.asked || take) return true;
+  return pairLeftS() > 0 && !n.other && n.rssi >= PAIR_RSSI_MIN;
+}
 
 static int findNode(const char *mac, bool create) {
   for (int i = 0; i < MAX_NODES; i++) if (nodes[i].used && !strcmp(nodes[i].mac, mac)) return i;
@@ -721,8 +758,9 @@ static void handlePacket(const char *mac, int rssi, uint8_t addrType, bool conne
       // Still advertising 8 s after its reading, when a burst lasts 6 s: the node is in its 10-minute link
       // window, so it was just reset or powered up. Check it now, while it can be linked.
       n.windowAt = nowMs | 1;
+      n.other = false;                                    // it may have been freed: worth a look, if pairing is open
       if (!n.updating) n.nextCheckAt = 0;
-      evr(M_NODE, S_ACT_LO, "NODE_LINK_WINDOW", "Node %s is in its link window (just reset or powered up)", mac);
+      if (nodeToCloud(n)) evr(M_NODE, S_ACT_LO, "NODE_LINK_WINDOW", "Node %s is in its link window (just reset or powered up)", mac);
     }
     if (fresh) {
       if (!local) { advFresh++; freshTotal++; }
@@ -734,13 +772,14 @@ static void handlePacket(const char *mac, int rssi, uint8_t addrType, bool conne
         // so 255 -> 0 every 256 readings is the normal wrap, not a restart (v0.11 took it for one).
         if (p.pid <= 2 && gap >= 50 && !n.updating) {
           n.nextCheckAt = 0;
+          n.other = false;
           n.windowAt = nowMs | 1;                  // a restart opens its link window: this record and check stand for it (v0.13.7)
           if (n.updatedAt && nowMs - n.updatedAt < 10UL * 60 * 1000) {   // the restart onto its new firmware (v0.13.7)
             n.updatedAt = 0;
             evr(M_NODE, S_ACT_LO, "NODE_ON_NEW_FW", "Node %s restarted on its new firmware", mac);
           } else {
             n.restarts++;
-            evr(M_NODE, S_WARN_LO, "NODE_RESTARTED", "Node %s restarted", mac);
+            if (nodeToCloud(n)) evr(M_NODE, S_WARN_LO, "NODE_RESTARTED", "Node %s restarted", mac);
           }
         }
       }
@@ -800,9 +839,10 @@ static void handlePacket(const char *mac, int rssi, uint8_t addrType, bool conne
         }
       }
       // Channel 0 is the capacitive probe: factory-calibrated moisture if the node sends it, else its raw count.
+      // Another hub's node keeps no readings here (v0.18.0): nv stays 0, so a card it had goes away below.
       uint16_t vals[4]; bool fc[4]; int nv = 0;
-      if (p.hasMoist) { float m = p.moist < 0 ? 0 : p.moist > 100 ? 100 : p.moist; vals[nv] = (uint16_t)lroundf(m * 100); fc[nv++] = true; }
-      for (int c = 0; c < p.nCounts && nv < 4; c++) { vals[nv] = (uint16_t)(p.counts[c] > 65535 ? 65535 : p.counts[c]); fc[nv++] = false; }
+      if (toCloud && p.hasMoist) { float m = p.moist < 0 ? 0 : p.moist > 100 ? 100 : p.moist; vals[nv] = (uint16_t)lroundf(m * 100); fc[nv++] = true; }
+      for (int c = 0; toCloud && c < p.nCounts && nv < 4; c++) { vals[nv] = (uint16_t)(p.counts[c] > 65535 ? 65535 : p.counts[c]); fc[nv++] = false; }
       for (int c = 0; c < nv; c++) {
         int si = findSensor(ni, c, true);
         if (si < 0) continue;
@@ -823,7 +863,7 @@ static void handlePacket(const char *mac, int rssi, uint8_t addrType, bool conne
       // A probe this node no longer sends (the rod probe, after a node update to 0.12): drop its card and
       // stop listing it in the upload. Its readings already queued still go to the cloud.
       for (int k = 0; k < MAX_SENSORS; k++) if (sensors[k].used && sensors[k].node == ni && sensors[k].ch >= nv) {
-        evr(M_NODE, S_WARN_LO, "NODE_PROBE_GONE", "Node %s no longer sends probe %u (%s): card removed", mac, sensors[k].ch, sensors[k].name);
+        if (toCloud) evr(M_NODE, S_WARN_LO, "NODE_PROBE_GONE", "Node %s no longer sends probe %u (%s): card removed", mac, sensors[k].ch, sensors[k].name);
         sensors[k].used = false;
       }
     }
@@ -1080,18 +1120,18 @@ static void uploadBatch() {
 
 // ---------------- web ----------------
 // The dashboard and diagnostics pages: gzipped when the build made pages_gz.h (about 30 KB less flash).
-static void sendAppPage(bool diag) {
+static void sendAppPage() {
 #if GW_PAGES_GZ
   server.sendHeader("Content-Encoding", "gzip");
-  server.send_P(200, "text/html", (PGM_P)(diag ? DIAG_PAGE_GZ : PAGE_GZ), diag ? DIAG_PAGE_GZ_LEN : PAGE_GZ_LEN);
+  server.send_P(200, "text/html", (PGM_P)PAGE_GZ, PAGE_GZ_LEN);
 #else
-  server.send_P(200, "text/html", diag ? DIAG_PAGE : PAGE);
+  server.send_P(200, "text/html", PAGE);
 #endif
 }
 
 static void handleRoot() {
   if (!cfg.ssid.length()) { server.sendHeader("Location", "/setup"); server.send(302, "text/plain", ""); return; }
-  sendAppPage(false);
+  sendAppPage();
 }
 
 static void handleLive() {
@@ -1103,6 +1143,7 @@ static void handleLive() {
   j += ",\"fw\":\""; j += FW_VERSION; j += '"';
   j += ",\"trial\":"; j += trialActive ? "true" : "false";
   j += ",\"pin\":"; j += strlen(ADMIN_PIN) ? "true" : "false";
+  j += ",\"lock\":"; j += cfg.otapw.length() ? "true" : "false";   // the page asks before it opens the password box (v0.18.0)
   j += ",\"rssi\":"; j += (int)WiFi.RSSI();
   j += ",\"ip\":\""; j += WiFi.localIP().toString();
   j += "\",\"cloud\":{\"enabled\":"; j += cfg.url.length() ? "true" : "false";
@@ -1366,7 +1407,7 @@ static void pairSet(uint32_t seconds, bool fromCloud, const char *why) {
   xSemaphoreTake(lock, portMAX_DELAY);
   for (int i = 0; i < MAX_NODES; i++) {
     Node &n = nodes[i];
-    if (n.used && !n.local && !n.updating && !mineHas(n.mac) && n.windowAt && now - n.windowAt < 600000) n.nextCheckAt = 0;
+    if (n.used && !n.local && !n.updating && !mineHas(n.mac)) n.nextCheckAt = 0;   // mayConnect() picks the near ones (v0.18.0)
   }
   xSemaphoreGive(lock);
   if (!wasOpen) evr(M_NODE, S_ACT_HI, "PAIR_OPEN", "Pairing open for %lu s (%s): new sensors next to the hub link now", (unsigned long)seconds, why);
@@ -1498,10 +1539,14 @@ static const char *setCross(const GwsList &l) {
   return nullptr;
 }
 
+static bool listenHard = false;                     // a reading is due: listen three quarters of the time (v0.18.0)
+static uint32_t listenHardN = 0;
+static uint16_t scanWindow() { uint16_t hard = HUB_SCAN_INTERVAL_MS / 4 * 3; return listenHard && hard > HUB_SCAN_WINDOW_MS ? hard : HUB_SCAN_WINDOW_MS; }
+
 static void setLiveApply() {                        // the settings that need a call to take effect now
   if (cpuBoosts == 0) setCpuFrequencyMhz(HUB_CPU_MHZ ? HUB_CPU_MHZ : HUB_CPU_FAST_MHZ);
   if (WiFi.getMode() & WIFI_STA) WiFi.setSleep((wifi_ps_type_t)HUB_WIFI_PS);
-  if (scan) { scan->setInterval(HUB_SCAN_INTERVAL_MS); scan->setWindow(HUB_SCAN_WINDOW_MS); }   // in force at the scan's next start (each upload)
+  if (scan) { scan->setInterval(HUB_SCAN_INTERVAL_MS); scan->setWindow(scanWindow()); }   // in force at the scan's next start (within 10 s)
   xSemaphoreTake(lock, portMAX_DELAY);
   for (int i = 0; i < MAX_SENSORS; i++) if (sensors[i].used && sensors[i].fcal) applyMode(sensors[i], true);   // soil mapping defaults
   xSemaphoreGive(lock);
@@ -1703,7 +1748,7 @@ static void applyCloudDo(const String &resp) {
   else if (cmd == "blink") ledBlink(20);
   else if (cmd == "check") {
     xSemaphoreTake(lock, portMAX_DELAY);
-    for (Node &n : nodes) if (n.used && !n.local) { n.nextCheckAt = 0; n.asked = true; }
+    for (Node &n : nodes) if (n.used && !n.local && nodeToCloud(n)) { n.nextCheckAt = 0; n.asked = true; }   // its own (v0.18.0)
     xSemaphoreGive(lock);
   }
 }
@@ -2311,7 +2356,7 @@ static String htmlEsc(const String &s) {
 static void sendPage(int code, const String &body) {
   String h = FPSTR(PAGE_HEAD);
   h += body;
-  h += "<p class=note>Firmware "; h += FW_VERSION; h += " · <a href=/>Dashboard</a> · <a href=/diag>Diagnostics</a> · <a href=/update>Update</a> · <a href=/setup>Settings</a></p></body></html>";
+  h += "<p class=note>Firmware "; h += FW_VERSION; h += " · <a href=/>Hub page</a> · <a href=/update>Firmware</a> · <a href=/setup>Wi-Fi and password</a></p></body></html>";
   server.send(code, "text/html", h);
 }
 
@@ -3080,10 +3125,12 @@ static uint32_t nodeFailed(int i, const char *why) {
 }
 
 static char authWhy[48] = "";                     // why the last proof failed (v0.12.2), for the status and log
+static bool authRefused = false;                     // ... and that it was the node saying no, not a lost connection (v0.18.0)
 static bool nodeAuthWith(BLERemoteService *gw, const uint8_t *key);
 static bool nodeAuth(BLERemoteService *gw) { return nodeAuthWith(gw, nodeKey); }
 static bool nodeAuthWith(BLERemoteService *gw, const uint8_t *key) {   // prove a key: HMAC over the node's fresh nonce
   BLERemoteCharacteristic *cn = gw->getCharacteristic(BLEUUID(GW_NONCE)), *ca = gw->getCharacteristic(BLEUUID(GW_AUTH));
+  authRefused = false;
   if (!cn || !ca) { strlcpy(authWhy, "failed: no link service", sizeof authWhy); return false; }
   String n = cn->readValue();
   const uint8_t *raw = cn->readRawData();
@@ -3093,6 +3140,7 @@ static bool nodeAuthWith(BLERemoteService *gw, const uint8_t *key) {   // prove 
   uint32_t t0 = millis();
   bool ok = ca->writeValue(tag, 16, true);
   uint32_t dt = millis() - t0;
+  authRefused = !ok && nodeClient->isConnected() && dt <= 20000;
   if (!ok) snprintf(authWhy, sizeof authWhy, !nodeClient->isConnected() ? "lost the connection after %.1f s"
                                             : dt > 20000 ? "got no reply in %.0f s" : "was refused in %.1f s", dt / 1000.0f);
   return ok;
@@ -3397,10 +3445,17 @@ static uint32_t nodeCheck(int i, const char *mac, uint8_t type, float volt, bool
       if (wrote) {
         nodeStatus(i, "linking failed: key written, but its proof %s", authWhy);
         opEnd(false, S_WARN_HI, "not linked: key written, but its proof %s; trying again in 2 min", authWhy);
+      } else if (linked && (!authRefused || (mineHas(mac) && ++nodes[i].refused < 2))) {
+        // A lost connection proves nothing, and one refusal could be a radio error: ask its own node again (v0.18.0).
+        nodeStatus(i, "couldn't prove the link (%s): trying again", authWhy);
+        opEnd(false, S_WARN_LO, "its proof %s; trying again in 2 min", authWhy);
+        return 120000;
       } else if (linked) {
         mineSet(mac, false);
-        nodeStatus(i, "linked to another hub: hold its button 10 s to free it, then Add a sensor");
-        opEnd(false, S_WARN_LO, "linked to another hub (proof %s): hold its button 10 s to free it, then Add a sensor in the app", authWhy);
+        nodes[i].other = true;
+        nodes[i].refused = 0;
+        nodeStatus(i, "linked to another hub: left alone (to bring it here: Move on the admin site)");
+        opEnd(false, S_WARN_LO, "linked to another hub (proof %s): this hub leaves it alone from now on", authWhy);
       } else if (window && pairOpen() && !near) {
         nodeStatus(i, "too far to pair (%d dBm): bring it next to the hub", (int)sig);
         opEnd(false, S_WARN_LO, "not linked: too far to pair (%d dBm, needs %d)", (int)sig, (int)PAIR_RSSI_MIN);
@@ -3411,7 +3466,9 @@ static uint32_t nodeCheck(int i, const char *mac, uint8_t type, float volt, bool
       }
       return wrote ? 120000 : (window && !linked) ? 120000 : 3600000;
     }
-    if (proven && !give && !take) setSoon = nodeSettingsStep(i, gw, mac);   // v0.16.0
+    if (proven && take) { handFinish(take, 't'); take = nullptr; }   // moved here by hand already: tell the cloud (v0.18.0)
+    if (proven) nodes[i].refused = 0;
+    if (proven && !give) setSoon = nodeSettingsStep(i, gw, mac);   // v0.16.0
     if (proven && wrote) {                         // linked: update on a later connection, once the node has saved the key
       nodes[i].linkedAt = millis() | 1;
       nodeDisconnect();
@@ -3536,6 +3593,10 @@ static void nodeUpdaterLoop() {
       if (n.fails >= 4) { n.rescueAt = 0; strlcpy(n.st, "stuck in its bootloader: flash it over USB", sizeof n.st); stuck = i; continue; }
       pick = i; rescue = true;
     } else if (n.connectable && sinceMs(now, n.lastSeen) < 2500 && (!n.nextCheckAt || (int32_t)(now - n.nextCheckAt) >= 0)) {
+      if (!mayConnect(n, handFor(n.mac, 't') != nullptr)) {
+        if (pairLeftS() && !n.other && n.windowAt && now - n.windowAt < 600000) snprintf(n.st, sizeof n.st, "too far to pair (%d dBm): bring it next to the hub", (int)n.rssi);
+        continue;
+      }
       pick = i;
     }
   }
@@ -3610,7 +3671,7 @@ static String activityNow() {
   return "Listening for nodes";
 }
 
-static void handleDiagPage() { if (setupAuthOk()) sendAppPage(true); }
+static void handleDiagPage() { server.sendHeader("Location", "/"); server.send(302, "text/plain", ""); }   // part of the one page since v0.18.0
 
 static void handleDiagCheck() {                    // POST i=<node>: check that node at its next burst
   if (!setupAuthOk()) return;
@@ -3620,6 +3681,69 @@ static void handleDiagCheck() {                    // POST i=<node>: check that 
   nodes[i].asked = true;
   evr(M_OPS, S_CMD, "CMD_NODE_CHECK", "Node %s: check asked for on the diagnostics page", nodes[i].mac + 9);
   server.send(200, "application/json", "{\"ok\":true}");
+}
+
+// The page's buttons and settings (v0.18.0). The X-GW header keeps another web page from pressing them: a browser won't
+// send it across sites without asking this hub first, and the hub doesn't answer that.
+static bool pagePost() {
+  if (!setupAuthOk()) return false;
+  if (server.header("X-GW").length()) return true;
+  server.send(400, "text/plain", "Use the buttons on the hub's page.");
+  return false;
+}
+static void handleDo() {                           // POST a=upload|check|blink|pair|unpair|restart
+  if (!pagePost()) return;
+  String a = server.arg("a");
+  if (a == "upload") uploadSoon = true;
+  else if (a == "check") {
+    xSemaphoreTake(lock, portMAX_DELAY);
+    for (Node &n : nodes) if (n.used && !n.local && nodeToCloud(n)) { n.nextCheckAt = 0; n.asked = true; }
+    xSemaphoreGive(lock);
+  }
+  else if (a == "pair") pairSet(PAIR_MAX_S / 3 * 2, false, "the hub's page");
+  else if (a == "unpair") pairSet(0, false, "the hub's page");
+  else if (a == "restart") doRestartAt = (millis() + 1200) | 1;
+  else if (a != "blink") { server.send(400, "text/plain", "Unknown action."); return; }
+  evr(M_OPS, S_CMD, "CMD_PAGE", "Hub page: %s", a.c_str());
+  server.send(200, "application/json", "{\"ok\":true}");
+  if (a == "blink") ledBlink(20);                  // after the answer: it takes 5 s
+}
+// GET: every setting of the hub. POST c="id=value,id=,...": change those (no value: back to the default), on trial when
+// a change could cut the hub off. Refused while the admin site manages them: it would put its own back.
+static void handleSettingsApi() {
+  if (server.method() == HTTP_POST) {
+    if (!pagePost()) return;
+    if (setRec.ver) { server.send(409, "text/plain", "These are managed on the admin site (version " + String(setRec.ver) + "). Change them there."); return; }
+    GwsList l = setRec.cur;
+    String c = server.arg("c");
+    for (int p = 0; p < (int)c.length();) {
+      int e = c.indexOf(',', p), q = c.indexOf('=', p);
+      if (e < 0) e = c.length();
+      if (q < p || q >= e) { server.send(400, "text/plain", "That list didn't parse."); return; }
+      const GwSet *st = gwsById(SETS, N_SETS, (uint8_t)c.substring(p, q).toInt());
+      String v = c.substring(q + 1, e);
+      if (!st) { server.send(400, "text/plain", "Unknown setting."); return; }
+      if (v.length()) gwsSetIn(l, st->id, v.toFloat()); else gwsDelIn(l, st->id);
+      p = e + 1;
+    }
+    const char *why = setCommit(l, 0, true);
+    if (why) { server.send(400, "text/plain", why); return; }
+    evr(M_OPS, S_CMD, "SET_PAGE", "Hub page: settings changed (%s)%s", c.c_str(), setRec.trial ? ", on trial" : "");
+  } else if (!setupAuthOk()) return;
+  String j = "{";
+  jsonKV(j, "ver", (long)setRec.ver); jsonKB(j, "trial", setRec.trial); jsonKV(j, "trialS", setRec.trial ? (long)((SET_TRIAL_MS - (millis() - setTrialAt)) / 1000) : 0L);
+  j += "\"s\":[";                                  // [id, key, value, default, least, most, could cut it off]
+  for (int i = 0; i < N_SETS; i++) {
+    const GwSet &x = SETS[i];
+    char v[16], d[16], lo[16], hi[16];
+    gwsFmt(v, sizeof v, gwsGet(x)); gwsFmt(d, sizeof d, x.def); gwsFmt(lo, sizeof lo, x.min); gwsFmt(hi, sizeof hi, x.max);
+    char row[140];
+    snprintf(row, sizeof row, "%s[%u,\"%s\",%s,%s,%s,%s,%d]", i ? "," : "", x.id, x.key, v, d, lo, hi, (x.flags & GWS_RADIO) ? 1 : 0);
+    j += row;
+  }
+  j += "]}";
+  server.sendHeader("Cache-Control", "no-store");
+  server.send(200, "application/json", j);
 }
 
 static void handleDiagApi() {
@@ -3717,7 +3841,9 @@ static void handleDiagApi() {
   jsonKV(j, "gw", (long)advTotal);
   jsonKV(j, "fresh", (long)freshTotal);
   jsonKV(j, "intervalMs", (long)HUB_SCAN_INTERVAL_MS);   // v0.15.6: the real values (before, 100 and 50 were shown for 160 and 80)
-  jsonKV(j, "windowMs", (long)HUB_SCAN_WINDOW_MS);
+  jsonKV(j, "windowMs", (long)scanWindow());
+  jsonKB(j, "hard", listenHard); jsonKV(j, "hardN", (long)listenHardN);
+  jsonKV(j, "pairS", (long)pairLeftS());
   jsonKV(j, "clears", (long)scanClears);
   jsonKB(j, "job", jobBusy);
   jsonKV(j, "jobNode", jobBusy && jobNode >= 0 ? nodes[jobNode].mac : "");
@@ -3791,7 +3917,7 @@ static void handleDiagApi() {
     // health (v0.12): the last hour, the last 16 gaps between readings, and the cloud
     long hrx = 0, hlost = 0, hadv = 0, hrssi = 0;
     for (int k = 0; k < H_SLOTS; k++) { hrx += n.hRx[k]; hlost += n.hLost[k]; hadv += n.hAdv[k]; hrssi += n.hRssi[k]; }
-    jsonKB(j, "local", n.local);
+    jsonKB(j, "local", n.local); jsonKB(j, "mine", nodeToCloud(n)); jsonKB(j, "other", n.other);
     jsonKV(j, "hRx", hrx); jsonKV(j, "hLost", hlost); jsonKV(j, "hAdv", hadv);
     jsonKV(j, "hRssi", hadv ? lroundf((float)hrssi / hadv) : 0L);
     uint16_t g[DT_LEN];
@@ -4196,6 +4322,9 @@ void setup() {
   server.on("/diag", HTTP_GET, handleDiagPage);
   server.on("/api/diag", HTTP_GET, handleDiagApi);
   server.on("/api/diag/check", HTTP_POST, handleDiagCheck);
+  server.on("/api/do", HTTP_POST, handleDo);
+  server.on("/api/settings", handleSettingsApi);
+  { static const char *keep[] = {"X-GW"}; server.collectHeaders(keep, 1); }
   server.on("/update", HTTP_GET, handleUpdatePage);
   server.on("/update", HTTP_POST, handleUpdateDone, handleUpdateUpload);
   server.on("/update/node", HTTP_POST, handleNodeFwDone, handleNodeFwUpload);   // a signed node bundle (v0.14.0)
@@ -4395,7 +4524,28 @@ void loop() {
   if (!(lsMask & LS_ON) && Serial.available()) serviceLocalSerial();   // no sensor task: still answer serial commands
   if (now - lastDayPush >= DAY_BUCKET_MS) pushDay();
   if (now - hSlotAt >= H_SLOT_MS) rotateHealthSlot();
-  if (!jobBusy && !otaBusy && uploadDue(now, connected)) { lastUpload = now; uploadSoon = false; uploadBatch(); }   // waits for a node job, then goes at once (v0.17.0)
+  // Listen hard while a reading is due (v0.18.0). An upload holds the loop and the radio for seconds, so one that is due
+  // waits for that reading too, 12 s at most.
+  static uint32_t lastDueLook = 0, heldAt = 0;
+  static bool dueSoon = false;
+  if (now - lastDueLook >= 100) {
+    lastDueLook = now;
+    xSemaphoreTake(lock, portMAX_DELAY);
+    bool want = !jobBusy && !otaBusy && anyDue(now, 3000, 4000);
+    dueSoon = anyDue(now, 7000, 4000);
+    xSemaphoreGive(lock);
+    if (want != listenHard && !jobBusy && !otaBusy) {
+      listenHard = want;
+      if (want) listenHardN++;
+      scan->stop();
+      delay(5);
+      scan->setWindow(scanWindow());
+      scan->start(0, nullptr, false);
+    }
+  }
+  if (jobBusy || otaBusy || !uploadDue(now, connected)) heldAt = 0;
+  else if (dueSoon && (!heldAt || now - heldAt < 12000)) { if (!heldAt) heldAt = now | 1; }
+  else { heldAt = 0; lastUpload = now; uploadSoon = false; uploadBatch(); }   // waits for a node job, then goes at once (v0.17.0)
   if (doRestartAt && (int32_t)(now - doRestartAt) >= 0 && !jobBusy && !otaBusy) { delay(100); ESP.restart(); }
   setTrialLoop();                                  // v0.16.0: keep or roll back settings on trial
 
