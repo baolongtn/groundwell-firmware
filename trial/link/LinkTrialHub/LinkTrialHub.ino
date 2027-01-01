@@ -62,12 +62,6 @@ static const char *SET_NAME[GS_SETS] = {"high priority", "+ wake at once", "+ Bl
 static const bool  SET_WAKE[GS_SETS] = {false, true, false, true, true, true};
 enum : uint8_t { S_TURNS = 4, S_NOWIFI = 5 };
 static const uint32_t TUNE_MS = 61700; static const int TUNE_TURNS = 42;
-// Turn k of the tuning: 16 with Bluetooth on, 20 with it off, 6 with the Wi-Fi off too. Then the hub restarts.
-static void tunePlan(int k, uint8_t &set, uint8_t &busy) {
-  if (k < 16) { set = k & 1; busy = k >> 1 & 1; }
-  else if (k < 36) { int m = (k - 16) % 5; set = m < 4 ? 2 + (m & 1) : S_TURNS; busy = m < 4 ? m >> 1 : 1; }
-  else { set = S_NOWIFI; busy = 0; }
-}
 static uint8_t  setNow = 1;                        // the one in use outside tuning (Bluetooth is on then: 0 or 1)
 static int      tuneK = -1;                        // tuning: which turn, or -1
 static bool     bleOff = false;
@@ -141,6 +135,12 @@ class OnAdvert : public BLEAdvertisedDeviceCallbacks {
 };
 
 // ---------------- turns ----------------
+// Turn k of the tuning: 16 with Bluetooth on, 20 with it off, 6 with the Wi-Fi off too. Then the hub restarts.
+static void tunePlan(int k, uint8_t &set, uint8_t &busy) {
+  if (k < 16) { set = k & 1; busy = k >> 1 & 1; }
+  else if (k < 36) { int m = (k - 16) % 5; set = m < 4 ? 2 + (m & 1) : S_TURNS; busy = m < 4 ? m >> 1 : 1; }
+  else { set = S_NOWIFI; busy = 0; }
+}
 static const char *linkName(uint8_t l) { return l == GL_BLE ? "Bluetooth" : l == GL_PRIV ? "private" : "nothing"; }
 static void startTurn(uint32_t now) {
   if (!waiting) turnsDone++;
