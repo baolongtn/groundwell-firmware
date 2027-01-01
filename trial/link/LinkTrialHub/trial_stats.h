@@ -43,6 +43,7 @@ class TrialStats {
   }
 
   void heard(uint8_t link, const GtMsg &m, int8_t rssi, uint32_t now) {
+    if (!m.boot) return;                                        // a node calling for the hub: answered, not counted
     GsNode *d = find(m.node);
     if (!d) return;
     if (d->used && d->boot == m.boot) {                         // an old copy the Bluetooth library hands over again: no news

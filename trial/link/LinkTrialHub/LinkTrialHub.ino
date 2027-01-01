@@ -1,14 +1,15 @@
 /*
   groundwell link trial, hub side. A TEST BUILD, not hub firmware: it reads no plants and sends nothing to the cloud.
 
-  It listens to the trial node (LinkTrialNode) over Bluetooth and over a private IEEE 802.15.4 link, in turns of 3 minutes,
+  It listens to the trial node (node firmware 0.20.0.1, node/GroundwellNode/link_trial.h) over Bluetooth and over a private IEEE 802.15.4 link, in turns of 3 minutes,
   and counts the readings each one loses. Every other pair of turns it also loads its own Wi-Fi (320 kbit/s), because Wi-Fi,
   Bluetooth and 802.15.4 share one radio in the ESP32-C6. Bluetooth listens 75% of the time, which is what hub 0.18.0 and
   later do when a reading is due; Wi-Fi power saving and the 80 MHz clock are the hub's own.
 
   Put it on a spare hub through the hub's own page (/update): it then sits in the spare slot and the normal firmware stays in
-  the other one. "Back to normal firmware" on the page, or holding the button 10 s, switches back. So does crashing three
-  times. It reads the saved Wi-Fi and writes only its own results ("gwtrial", cleared on the way back) and the update note.
+  the other one. Until a node calls, it waits on the private link. "Back to normal firmware" on the page, or holding the
+  button 10 s, ends the trial: it tells the node to go back (the "frame pending" bit in the radio's answers), waits until
+  the node has left, 3 minutes at most, and switches back. Crashing three times switches back at once. It reads the saved Wi-Fi and writes only its own results ("gwtrial", cleared on the way back) and the update note.
 
   Page: http://gw-trial.local or the hub's IP address. Serial (115200) prints one line per turn.
 */
@@ -27,7 +28,7 @@
 #include "trial_packet.h"
 #include "trial_stats.h"
 
-static const uint32_t TURN_MS = 180000;
+static const uint32_t TURN_MS = 183700;              // not a whole number of the node's 10 s cycles, or the same reading would fall on every change
 static const int      BTN1 = BOOT_PIN, BTN2 = D9;
 static const char    *BUILD = "link trial 1";
 
@@ -40,6 +41,9 @@ static WebServer server(80);
 static WiFiUDP udp;
 static uint32_t turnN = 0, turnAt = 0, runAt = 0;
 static uint8_t  nowLink = GL_NONE, nowBusy = 0;
+static bool     waiting = true;                    // no node has joined yet: stay on the private link, where nodes call
+static uint32_t backAt = 0, backHeard = 0;         // going back: since when, and the last frame from a node since then
+static String   backNote;
 static String   spot = "first spot";
 
 struct Row { char name[20]; uint16_t node, mins; GsCell cell[2][2]; };
@@ -95,6 +99,7 @@ class OnAdvert : public BLEAdvertisedDeviceCallbacks {
 // ---------------- turns ----------------
 static const char *linkName(uint8_t l) { return l == GL_BLE ? "Bluetooth" : l == GL_PRIV ? "private" : "nothing"; }
 static void startTurn(uint32_t now) {
+  if (waiting || backAt) turnN = 1;                // private, Wi-Fi quiet
   if (nowLink == GL_BLE) scan->stop();
   if (nowLink == GL_PRIV) privListen(false);
   st.listen(GL_NONE, 0, now);
@@ -148,8 +153,8 @@ static void jrow(String &j, const String &name, uint16_t node, uint16_t mins, co
 }
 static void handleData() {
   uint32_t now = millis(); String j; j.reserve(2400); char t[200];
-  snprintf(t, sizeof t, "{\"link\":%u,\"busy\":%u,\"left\":%lu,\"up\":%lu,\"rssi\":%d,\"wch\":%d,\"spot\":", nowLink, nowBusy, (unsigned long)((TURN_MS - min(now - turnAt, TURN_MS)) / 1000), (unsigned long)(now / 1000), WiFi.RSSI(), WiFi.channel());
-  j = t; j += jstr(spot); j += ",\"live\":[";
+  snprintf(t, sizeof t, "{\"wait\":%d,\"back\":%d,\"link\":%u,\"busy\":%u,\"left\":%lu,\"up\":%lu,\"rssi\":%d,\"wch\":%d,\"spot\":", waiting, backAt != 0, nowLink, nowBusy, (unsigned long)((TURN_MS - min(now - turnAt, TURN_MS)) / 1000), (unsigned long)(now / 1000), WiFi.RSSI(), WiFi.channel());
+  j = t; j += jstr(spot); j += ",\"note\":"; j += jstr(backNote); j += ",\"live\":[";
   bool any = false;
   for (auto &d : st.node) if (d.used) {
     if (any) j += ","; any = true;
@@ -187,7 +192,29 @@ static bool goBack(String &why) {
   Preferences o; if (o.begin("gwota", false)) { o.putBool("trial", false); o.putString("note", "Back from the link trial."); o.end(); }
   return true;
 }
+static void tellNodes() {                          // from now on every answer to a node says "go back"
+  esp_ieee802154_set_pending_mode(ESP_IEEE802154_AUTO_PENDING_ENHANCED);
+  for (auto &d : st.node) if (d.used) {            // both byte orders: no harm, and no doubt
+    uint8_t a[2] = {(uint8_t)(d.id & 255), (uint8_t)(d.id >> 8)}, b[2] = {a[1], a[0]};
+    esp_ieee802154_add_pending_addr(a, true); esp_ieee802154_add_pending_addr(b, true);
+  }
+}
+static bool nodeLive(uint32_t now) { for (auto &d : st.node) if (d.used && TrialStats::quietS(d, now) < 1200) return true; return false; }
 static void restartSoon() { delay(600); crashes = 0; ESP.restart(); }
+static void backBegin(uint32_t now) {
+  if (backAt) return;
+  Serial.println("Going back: telling the node first.");
+  backAt = now ? now : 1; backHeard = 0; backNote = "";
+  tellNodes(); startTurn(now);
+}
+static void backTick(uint32_t now) {
+  if (!backAt) return;
+  bool left = backHeard && now - backHeard > 25000, none = !nodeLive(now);
+  if (!left && !none && now - backAt < 180000) return;
+  Serial.println(left ? "The node has left." : "No sign that the node left: click its button near the hub.");
+  String why; if (goBack(why)) restartSoon();
+  backAt = 0; backNote = why; Serial.println(why);
+}
 
 static const char PAGE[] PROGMEM = R"PG(<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1"><title>groundwell link trial</title>
 <style>body{font:16px/1.45 system-ui,sans-serif;margin:0;background:#fff9f4;color:#3b2f24}main{max-width:860px;margin:auto;padding:18px}h1{font-size:22px;margin:0}h2{font-size:17px;margin:22px 0 6px}
@@ -201,8 +228,8 @@ const sum=(a,b)=>[a[0]+b[0],a[1]+b[1],a[1]+b[1]?(a[2]*a[1]+b[2]*b[1])/(a[1]+b[1]
 const V=['Not enough readings yet. Leave it about 6 hours per spot.','No clear difference.','Private loses fewer readings.','Private loses more readings.'],K=['s','','g','r'];
 function T(r){const R=(n,c)=>'<tr><td>'+n+'<td>'+c[0]+'<td>'+(c[0]-c[1])+'<td>'+P(c)+'<td>'+(c[1]?c[2].toFixed(1):'-')+'<td>'+(c[1]?Math.round(c[3])+' dBm':'-');const c=r.c;
 return'<div class=o><table><tr><th><th>Readings<th>Lost<th>Lost %<th>First copy heard<th>Signal'+R('<b>Bluetooth</b>',sum(c[0],c[1]))+R('<b>Private</b>',sum(c[2],c[3]))+R('Bluetooth, Wi-Fi quiet',c[0])+R('Private, Wi-Fi quiet',c[2])+R('Bluetooth, Wi-Fi busy',c[1])+R('Private, Wi-Fi busy',c[3])+'</table></div><p class="v '+K[r.v]+'">'+V[r.v]+'</p>'+(r.v?'<p class=s>Private minus Bluetooth: '+(r.d>0?'+':'')+r.d.toFixed(1)+' points, give or take '+r.m.toFixed(1)+'.</p>':'')}
-async function go(){try{const d=await(await fetch('/data',{cache:'no-store'})).json();$('now').textContent='Now listening to '+['Bluetooth','private'][d.link]+', Wi-Fi '+(d.busy?'busy':'quiet')+', '+d.left+' s left in this turn. Hub Wi-Fi channel '+d.wch+', '+d.rssi+' dBm.';
-$('live').innerHTML=d.live.map(r=>'<div class=c><h2>Node '+E(r.node)+' at '+E(r.name)+'</h2><p class=s>'+r.mins+' min. Last heard '+r.ago+' s ago'+(r.held?', <b>'+r.held+' readings missed since then</b>':'')+'. Supply '+(r.mv/1000).toFixed(2)+' V.</p>'+T(r)+'</div>').join('')||'<div class=c>No trial node heard yet. Load LinkTrialNode.uf2 on the node and give it 6 minutes.</div>';
+async function go(){try{const d=await(await fetch('/data',{cache:'no-store'})).json();if(d.note)$('msg').textContent=d.note;$('now').textContent=d.back?'Telling the node to go back to its normal firmware.':d.wait?'Waiting for the node to call. It calls every 15 minutes, or when you click its button.':'Now listening to '+['Bluetooth','private'][d.link]+', Wi-Fi '+(d.busy?'busy':'quiet')+', '+d.left+' s left in this turn. Hub Wi-Fi channel '+d.wch+', '+d.rssi+' dBm.';
+$('live').innerHTML=d.live.map(r=>'<div class=c><h2>Node '+E(r.node)+' at '+E(r.name)+'</h2><p class=s>'+r.mins+' min. Last heard '+r.ago+' s ago'+(r.held?', <b>'+r.held+' readings missed since then</b>':'')+'. Supply '+(r.mv/1000).toFixed(2)+' V.</p>'+T(r)+'</div>').join('')||'<div class=c>No node has joined yet.</div>';
 $('kept').innerHTML=d.kept.length?'<h2>Earlier spots</h2>'+d.kept.map(r=>'<details class=c><summary>'+E(r.name)+', node '+E(r.node)+', '+r.mins+' min: Bluetooth '+P(sum(r.c[0],r.c[1]))+', private '+P(sum(r.c[2],r.c[3]))+' lost</summary>'+T(r)+'</details>').join(''):''}catch(e){$('now').textContent='No answer from the hub. Trying again.'}}
 $('sp').onclick=async()=>{const n=$('nm').value.trim();if(!n){$('msg').textContent='Type a name for the new spot first.';return}await fetch('/spot',{method:'POST',body:new URLSearchParams({name:n})});$('nm').value='';go()};
 $('bk').onclick=async()=>{if(!confirm('Go back to the normal hub firmware? This clears the results on the hub. Download the numbers first.'))return;const r=await fetch('/back',{method:'POST'});$('msg').textContent=await r.text()};
@@ -214,7 +241,7 @@ static void addRoutes() {
   server.on("/data", HTTP_GET, handleData);
   server.on("/csv", HTTP_GET, handleCsv);
   server.on("/spot", HTTP_POST, [] { String n = server.arg("name"); n.replace("\"", "'"); n.trim(); if (!n.length()) { server.send(400, "text/plain", "No name."); return; } keepSpot(); spot = n.substring(0, 19); server.send(200, "text/plain", "ok"); });
-  server.on("/back", HTTP_POST, [] { String why; if (goBack(why)) { server.send(200, "text/plain", "Going back. The hub's normal page is there again in about 30 seconds."); restartSoon(); } else server.send(409, "text/plain", why); });
+  server.on("/back", HTTP_POST, [] {  server.send(200, "text/plain", "Telling the node to go back first: 1 to 3 minutes. Then this page stops answering, and about 30 seconds later the hub's normal page is there again."); backBegin(millis()); });
 }
 
 void setup() {
@@ -250,10 +277,16 @@ void setup() {
 void loop() {
   static bool up = false; static uint32_t clearedAt = 0, heldAt = 0, savedAt = 0;
   Heard h;
-  while (xQueueReceive(q, &h, 0) == pdTRUE) st.heard(h.link, h.m, h.rssi, h.ms);
+  bool joined = false;
+  while (xQueueReceive(q, &h, 0) == pdTRUE) {
+    st.heard(h.link, h.m, h.rssi, h.ms);
+    if (h.m.boot) { joined = true; if (backAt && h.link == GL_PRIV) backHeard = h.ms; }
+  }
   uint32_t now = millis();
   st.tick(now);
-  if (now - turnAt >= TURN_MS) startTurn(now);
+  if (waiting && joined) { waiting = false; runAt = now; Serial.println("A node has joined: taking turns from now on."); startTurn(now); }
+  if (!waiting && !backAt && now - turnAt >= TURN_MS) startTurn(now);
+  backTick(now);
   if (nowLink == GL_BLE && now - clearedAt > 10000) { clearedAt = now; scan->clearResults(); }     // as the normal hub does
 
   bool on = WiFi.status() == WL_CONNECTED;
@@ -267,7 +300,7 @@ void loop() {
   }
   if (digitalRead(BTN1) == LOW || digitalRead(BTN2) == LOW) {
     if (!heldAt) heldAt = now ? now : 1;
-    else if (now - heldAt > 10000) { String why; Serial.println("Button held: back to the normal firmware."); if (goBack(why)) restartSoon(); Serial.println(why); heldAt = now; }
+    else if (now - heldAt > 10000) { Serial.println("Button held: back to the normal firmware."); backBegin(now); heldAt = now; }
   } else heldAt = 0;
   delay(2);
 }

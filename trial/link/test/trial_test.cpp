@@ -63,5 +63,6 @@ int main() {
   o = run(1, .5, .5, 1, 5, 40); CK(gsVerdict(gsSum(o.b[0], o.b[1]), gsSum(o.p[0], o.p[1])) == GV_MORE, "verdict: an hour isn't enough");
   { TrialStats s; s.listen(GL_BLE, 0, 0); GtMsg a{7, 1, 5, 500, 2, 3000, 0, 0, 0}; s.heard(GL_BLE, a, -70, 10500); uint32_t k = s.node[0].anchorMs;
     s.heard(GL_BLE, a, -70, 10900); a.seq = 4; s.heard(GL_BLE, a, -70, 11000); CK(k == 10000 && s.node[0].anchorMs == k && s.node[0].anchorSeq == 5, "old copies handed over again change nothing"); }
+  { TrialStats s; s.listen(GL_PRIV, 0, 0); GtMsg a{7, 0, 0, 0, 0, 3000, 0, 0, 0}; s.heard(GL_PRIV, a, -70, 500); CK(!s.node[0].used, "a call for the hub isn't counted"); }
   printf(bad ? "%d FAILED\n" : "all passed\n", bad); return bad != 0;
 }

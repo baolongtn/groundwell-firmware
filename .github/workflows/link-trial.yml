@@ -1,10 +1,11 @@
 name: link trial
 
-# Builds the two link trial sketches (trial/link). Test builds only: nothing here signs, releases or deploys anything.
+# Builds the two link trial files: the node firmware with the trial in it (node/GroundwellNode/link_trial.h) and the hub's
+# trial sketch (trial/link). Nothing here is released: no hub is offered these files. The node file is signed with the
+# release key, as every build's is, because a hub only takes a signed node file on its /update page.
 on:
   push:
     branches: [link-trial]
-    paths: ['trial/link/**', '.github/workflows/link-trial.yml']
   workflow_dispatch:
 
 permissions:
@@ -18,10 +19,11 @@ jobs:
       - name: Host tests
         run: |
           set -e
-          cmp trial/link/LinkTrialNode/trial_packet.h trial/link/LinkTrialHub/trial_packet.h
+          cmp node/GroundwellNode/trial_packet.h trial/link/LinkTrialHub/trial_packet.h
           cmp hub/GroundwellHub/partitions.csv trial/link/LinkTrialHub/partitions.csv
           g++ -std=c++17 -O2 -Wall -Wextra -Werror -o /tmp/trial trial/link/test/trial_test.cpp
           /tmp/trial
+          bash trial/link/test/node_state_test.sh
           g++ -O2 -o /tmp/ota_check_test tools/ota_check_test.cpp 2>/dev/null || g++ -O2 -Wall -o /tmp/ota_check_test tools/ota_check_test.cpp
       - uses: arduino/setup-arduino-cli@v2
       - name: Board packages
@@ -35,18 +37,37 @@ jobs:
           arduino-cli core install Seeeduino:nrf52
           arduino-cli core list
           pip install --quiet adafruit-nrfutil
-      - name: Node
+      - name: Node (EVT1 board, normal firmware plus the trial)
         run: |
-          arduino-cli compile --warnings default --fqbn Seeeduino:nrf52:xiaonRF52840 --output-dir build/node trial/link/LinkTrialNode
+          set -o pipefail
+          mkdir -p build out
+          arduino-cli compile --warnings default --fqbn Seeeduino:nrf52:xiaonRF52840 \
+            --build-property "compiler.cpp.extra_flags=-DGW_BOARD=BOARD_EVT1 -DGW_LINK_TRIAL" \
+            --output-dir build/node node/GroundwellNode 2>&1 | tee build/node.log
           curl -sSL -o uf2conv.py https://raw.githubusercontent.com/microsoft/uf2/master/utils/uf2conv.py
           curl -sSL -o uf2families.json https://raw.githubusercontent.com/microsoft/uf2/master/utils/uf2families.json
-          mkdir -p out
-          python3 uf2conv.py -c -f 0xADA52840 -o out/LinkTrialNode.uf2 build/node/LinkTrialNode.ino.hex
+          python3 uf2conv.py -c -f 0xADA52840 -o out/node-link-trial.uf2 build/node/GroundwellNode.ino.hex
+          grep -rhoE "HardFault_Handler[^;]*" ~/.arduino15/packages/Seeeduino/hardware/nrf52/*/cores/nRF5/*.c* | head -3 || true
+      - name: Sign the node file, and check it the way the hub does
+        env:
+          FW_SIGNING_KEY: ${{ secrets.FW_SIGNING_KEY }}
+        run: |
+          python3 tools/fw_sign.py pubkey
+          python3 - <<'PY'
+          import sys; sys.path.insert(0, "tools"); import fw_sign
+          with fw_sign.Key() as k:
+              b, sha, d, n = fw_sign.node_bundle("build/node/GroundwellNode.ino.zip", "0.20.0.1-evt1", k)
+              open("/tmp/key.der", "wb").write(k.pub_der())
+          open("out/node-link-trial.bin", "wb").write(b); print("node file", len(b), "bytes, image", n)
+          PY
+          sudo apt-get install -y -qq libmbedtls-dev > /dev/null
+          g++ -std=c++17 -O2 -Wall -Wextra -I hub/GroundwellHub -o /tmp/nc trial/link/test/node_file_test.cpp -lmbedcrypto
+          /tmp/nc /tmp/key.der out/node-link-trial.bin 0.20.0-evt1
       - name: Hub
         run: |
           arduino-cli compile --warnings default --fqbn esp32:esp32:XIAO_ESP32C6:PartitionScheme=huge_app --build-property upload.maximum_size=1966080 --output-dir build/hub trial/link/LinkTrialHub
-          cp build/hub/LinkTrialHub.ino.bin out/LinkTrialHub.bin
-          /tmp/ota_check_test out/LinkTrialHub.bin=accept    # the normal hub's /update page takes it
+          cp build/hub/LinkTrialHub.ino.bin out/hub-link-trial.bin
+          /tmp/ota_check_test out/hub-link-trial.bin=accept    # the normal hub's /update page takes it
           ls -l out
       - uses: actions/upload-artifact@v4
         with:

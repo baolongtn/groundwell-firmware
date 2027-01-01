@@ -246,7 +246,11 @@
       I2C sensors  (LIGHT_I2C) SDA -> A4, SCL -> A5
 */
 
+#ifdef GW_LINK_TRIAL
+static const char *FW_VERSION = "0.20.0.1";    // link trial (link_trial.h): newer than 0.20.0, older than any release after it
+#else
 static const char *FW_VERSION = "0.20.0";      // EVT1 builds report "0.15.0-evt1" (see fwText)
+#endif
 
 // ---------------- board choice (v0.13) ----------------
 #define BOARD_PROTO    1                         // XIAO with a v2.0 capacitive probe and breakout sensors (wiring above)
@@ -1325,6 +1329,9 @@ static void leaveUsb() {
   delay(USB_GONE_MS);
 #endif
 }
+#ifdef GW_LINK_TRIAL
+#include "link_trial.h"
+#endif
 static void buttonRestart(bool wipe) {
   if (wipe) {
 #if GW_NRF52
@@ -1336,6 +1343,9 @@ static void buttonRestart(bool wipe) {
     blink(LED_GREEN, 3);
   } else {
     Serial.println("Button: restarting");
+#ifdef GW_LINK_TRIAL
+    ltClick();
+#endif
   }
   Serial.flush();
   delay(100);
@@ -2190,6 +2200,9 @@ static void dfuCtrlCb(uint16_t conn_hdl, BLECharacteristic *chr, ble_gatts_evt_w
   reply.params.write.p_data = request->data;
   if (sd_ble_gatts_rw_authorize_reply(conn_hdl, &reply) != NRF_SUCCESS) replyErrs++;
   if (request->data[0] != 1) return;                 // 1 = START DFU
+#ifdef GW_LINK_TRIAL
+  ltSet(0);                                          // whatever comes next starts afresh
+#endif
 
   // Hand the connection data to the bootloader (at 0x20007F80) so it keeps the same address and the client
   // can reconnect. (The hub links and updates in separate connections, so a new link key is already saved.)
@@ -2360,6 +2373,10 @@ void setup() {
   pinMode(PIN_DHT_POWER, OUTPUT_STRONG);             // DHT11 VCC on D3 (v0.13): up to 2.5 mA while measuring
   dht.begin();
   dhtPowerOff();                                     // off until the first reading
+#endif
+#ifdef GW_LINK_TRIAL
+  ltBoot();                                          // runs the trial if the trial hub answers
+  if (ltState() == LT_DONE) snprintf(fwText, sizeof fwText, "0.19.9-%s", GW_BOARD_NAME);   // so the hub sends the normal firmware
 #endif
   storeBegin();
   loadCal();
@@ -2563,6 +2580,9 @@ void loop() {
 #endif
 #if GW_NRF52
     serviceLink();
+#ifdef GW_LINK_TRIAL
+    ltTick(Bluefruit.connected() || setRec.trial || btn.held || Serial);
+#endif
 #else
     serviceBurst();
 #endif
