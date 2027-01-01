@@ -22,6 +22,9 @@
 #include <BLEDevice.h>
 #include <BLEScan.h>
 #include <BLEAdvertisedDevice.h>
+extern "C" {
+#include <esp_coex_i154.h>                         // it has no C++ guard of its own
+}
 #include <esp_ieee802154.h>
 #include <esp_coexist.h>
 #include <esp_ota_ops.h>
