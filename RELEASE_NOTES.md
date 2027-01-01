@@ -1,5 +1,8 @@
 ## What changed
 
+**Hub 0.19.1 and node 0.17.1**
+- A click of SW1 now acts like the XIAO's reset button on USB too: the serial port goes away and comes back. Before, the computer could lose the board until you unplugged it. Nothing else changes.
+
 **Hub 0.19.0**
 - Runs cooler: its Bluetooth receiver rests between readings. It listens when a node is due, while you add a sensor, and while a node is missing.
 - Shows the chip's temperature on its page (Details) and on the admin site.
