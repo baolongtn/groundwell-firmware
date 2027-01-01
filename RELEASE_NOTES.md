@@ -2,6 +2,7 @@
 
 **Hub 0.21.0 and node 0.19.0: install both, and change the coin cells of EVT1 nodes afterwards**
 - Fixes a battery drain on EVT1 boards. An unused 24 MHz oscillator was powered all the time, about 6 mA by the board's design figure. It is now off, on nodes and on hubs.
+- Hub: a button restart no longer drops USB, so the serial port keeps working on Windows.
 - A status light, dark in normal running. Hub: slow blink, its setup hotspot is open; fast blink, joining Wi-Fi or installing; double blink, listening for a new sensor; three quick blinks, it worked; one long blink every 10 s, cut off for 10 minutes.
 - Node: a double flash every 2 s while it waits for a hub, for 10 minutes at most, and one flash at each fast reading. Its button now answers in green only: one blink at 3 s, two at 10 s, three for a factory reset.
 
