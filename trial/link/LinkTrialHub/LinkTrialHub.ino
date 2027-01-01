@@ -23,6 +23,7 @@
 #include <BLEScan.h>
 #include <BLEAdvertisedDevice.h>
 #include <esp_ieee802154.h>
+#include <esp_coexist.h>
 #include <esp_ota_ops.h>
 #include <esp_mac.h>
 #include "trial_packet.h"
@@ -30,7 +31,7 @@
 
 static const uint32_t TURN_MS = 183700;              // not a whole number of the node's 10 s cycles, or the same reading would fall on every change
 static const int      BTN1 = BOOT_PIN, BTN2 = D9;
-static const char    *BUILD = "link trial 1";
+static const char    *BUILD = "link trial 2";
 
 struct Heard { uint8_t link; GtMsg m; int8_t rssi; uint32_t ms; };
 static QueueHandle_t q;
@@ -74,6 +75,8 @@ static void privBegin() {
   esp_ieee802154_set_promiscuous(false);
   esp_ieee802154_set_rx_when_idle(false);
   esp_ieee802154_sleep();
+  esp_err_t e = esp_coex_wifi_i154_enable();       // trial 2: one antenna for Wi-Fi and the private link, shared by priority
+  if (e != ESP_OK) Serial.printf("Sharing the antenna with Wi-Fi couldn't be switched on (%d)\n", (int)e);
 }
 static void privListen(bool on) {
   esp_ieee802154_set_rx_when_idle(on);
@@ -104,7 +107,7 @@ static void startTurn(uint32_t now) {
   if (nowLink == GL_PRIV) privListen(false);
   st.listen(GL_NONE, 0, now);
   nowLink = turnN & 1; nowBusy = (turnN >> 1) & 1; turnAt = now; turnN++;
-  if (nowLink == GL_BLE) { scan->clearResults(); scan->start(0, nullptr, false); } else privListen(true);
+  if (nowLink == GL_BLE) { scan->clearResults(); scan->start(0, nullptr, false); } else if (!waiting) privListen(true);   // waiting: waitTick decides
   st.listen(nowLink, nowBusy, millis());
   Serial.printf("turn %lu: %s, Wi-Fi %s. Copies heard so far: Bluetooth %lu, private %lu (others' frames %lu). Free memory %lu\n", (unsigned long)turnN, linkName(nowLink),
                 nowBusy ? "busy" : "quiet", (unsigned long)rxBle, (unsigned long)rx154, (unsigned long)rx154Other, (unsigned long)ESP.getFreeHeap());
@@ -201,6 +204,18 @@ static void tellNodes() {                          // from now on every answer t
 }
 static bool nodeLive(uint32_t now) { for (auto &d : st.node) if (d.used && TrialStats::quietS(d, now) < 1200) return true; return false; }
 static void restartSoon() { delay(600); crashes = 0; ESP.restart(); }
+// Before a node has joined (trial 2): the private link listens all the time once the Wi-Fi is up. Until then it leaves the
+// antenna to the Wi-Fi every other 30 s, so the page comes up even if the two don't share well.
+static void waitTick(uint32_t now, bool wifi) {
+  static int8_t on = -1; static uint32_t said = 0;
+  if (!waiting || backAt) return;
+  bool want = wifi || (now / 30000) % 2;
+  if (on != (int8_t)want) { on = want; privListen(want); }
+  if (now - said >= 15000) {
+    said = now;
+    Serial.printf("Waiting for a node. Wi-Fi %s (status %d), private link %s, calls heard %lu\n", wifi ? WiFi.localIP().toString().c_str() : "not connected", (int)WiFi.status(), want ? "listening" : "resting", (unsigned long)rx154);
+  }
+}
 static void backBegin(uint32_t now) {
   if (backAt) return;
   Serial.println("Going back: telling the node first.");
@@ -275,6 +290,7 @@ void loop() {
   bool on = WiFi.status() == WL_CONNECTED;
   if (on && !up) { Serial.printf("Page: http://%s or http://gw-trial.local\n", WiFi.localIP().toString().c_str()); MDNS.begin("gw-trial"); MDNS.addService("http", "tcp", 80); server.begin(); }
   up = on;
+  waitTick(now, on);
   if (on) server.handleClient();
   wifiLoad(now);
   if (crashes && now > 600000) crashes = 0;
