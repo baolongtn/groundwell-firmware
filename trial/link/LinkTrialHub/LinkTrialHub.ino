@@ -26,6 +26,7 @@ extern "C" {
 #include <esp_coex_i154.h>                         // it has no C++ guard of its own
 }
 #include <esp_ieee802154.h>
+#include <hal/ieee802154_ll.h>
 #include <esp_coexist.h>
 #include <esp_ota_ops.h>
 #include <esp_mac.h>
@@ -36,7 +37,7 @@ static const uint32_t TURN_MS = 183700;              // not a whole number of th
 static const uint32_t SHORT_MS = 43700;              // the first 8 turns are short: every switch is tried within 6 minutes
 static uint32_t turnMs = SHORT_MS, turnsDone = 0;
 static const int      BTN1 = BOOT_PIN, BTN2 = D9;
-static const char    *BUILD = "link trial 4";
+static const char    *BUILD = "link trial 5";
 
 struct Heard { uint8_t link; GtMsg m; int8_t rssi; uint32_t ms; uint8_t raw[1 + 9 + GT_LEN + 2]; };   // raw: a private frame as it came
 static QueueHandle_t q;
@@ -51,13 +52,26 @@ static bool     waiting = true;                    // no node has joined yet: st
 static uint32_t backAt = 0, backHeard = 0;         // going back: since when, and the last frame from a node since then
 static String   backNote;
 static String   spot = "first spot";
-// Settings of the private link (trial 4). Wi-Fi and the private link share one antenna; the driver lets Wi-Fi win by default.
-// "restarts" switches the receiver off and on twice a second, in case losing the antenna leaves it deaf.
-static const char *SET_NAME[GS_SETS] = {"normal", "normal, restarts", "high priority", "high priority, restarts"};
-static const uint32_t TUNE_MS = 61700; static const int TUNE_TURNS = 40;
-static uint8_t  setNow = 0;                        // the one in use
+// Settings of the private link, all at high priority (trial 4 showed that helps). Trial 5 looks for what is left:
+//   wake at once: when Wi-Fi takes the antenna, the radio stops listening and Espressif's driver doesn't ask to be told, so
+//                 it may stay deaf until something else restarts it. Here it is told, and listens again at once.
+//   Bluetooth off: others saw this chip's receiving stall while its Bluetooth was on but idle. A private hub has none.
+//   take turns:    the hub knows when the node will call and sends nothing over Wi-Fi until it has (Wi-Fi busy otherwise).
+//   Wi-Fi off:     the yardstick. What is still lost here isn't the antenna's fault.
+static const char *SET_NAME[GS_SETS] = {"high priority", "+ wake at once", "+ Bluetooth off", "+ both", "+ both, take turns", "+ both, Wi-Fi off"};
+static const bool  SET_WAKE[GS_SETS] = {false, true, false, true, true, true};
+enum : uint8_t { S_TURNS = 4, S_NOWIFI = 5 };
+static const uint32_t TUNE_MS = 61700; static const int TUNE_TURNS = 42;
+// Turn k of the tuning: 16 with Bluetooth on, 20 with it off, 6 with the Wi-Fi off too. Then the hub restarts.
+static void tunePlan(int k, uint8_t &set, uint8_t &busy) {
+  if (k < 16) { set = k & 1; busy = k >> 1 & 1; }
+  else if (k < 36) { int m = (k - 16) % 5; set = m < 4 ? 2 + (m & 1) : S_TURNS; busy = m < 4 ? m >> 1 : 1; }
+  else { set = S_NOWIFI; busy = 0; }
+}
+static uint8_t  setNow = 1;                        // the one in use outside tuning (Bluetooth is on then: 0 or 1)
 static int      tuneK = -1;                        // tuning: which turn, or -1
-static GsCell   tuneRes[GS_SETS][2]; static bool tuneHave = false;
+static bool     bleOff = false;
+static GsCell   tuneRes[GS_SETS][2]; static bool tuneHave = false; static uint8_t tuneDone = 0;   // turns done when it ended
 
 struct Row { char name[20]; uint16_t node, mins; GsCell cell[2][2]; };
 static const int ROWS = 8;
@@ -87,6 +101,7 @@ static void privBegin() {
   esp_ieee802154_set_channel(GT_CHANNEL);
   esp_ieee802154_set_panid(GT_PAN);
   esp_ieee802154_set_short_address(GT_HUB_ADDR);
+  privBest();
   uint8_t mac[8] = {0}; esp_read_mac(mac, ESP_MAC_IEEE802154); esp_ieee802154_set_extended_address(mac);
   esp_ieee802154_set_coordinator(false);
   esp_ieee802154_set_promiscuous(false);
@@ -95,15 +110,19 @@ static void privBegin() {
   esp_err_t e = esp_coex_wifi_i154_enable();       // trial 2: one antenna for Wi-Fi and the private link, shared by priority
   if (e != ESP_OK) Serial.printf("Sharing the antenna with Wi-Fi couldn't be switched on (%d)\n", (int)e);
 }
-static void privSet(uint8_t i) {                   // takes effect when the receiver is next switched on
-  bool hi = i >= 2;
-  esp_ieee802154_coex_config_t c; c.idle = IEEE802154_IDLE; c.txrx = hi ? IEEE802154_HIGH : IEEE802154_LOW; c.txrx_at = hi ? IEEE802154_HIGH : IEEE802154_MIDDLE;
+static const ieee802154_ll_rx_abort_events WAKE_EVENT = (ieee802154_ll_rx_abort_events)BIT(IEEE802154_RX_ABORT_BY_COEX_BREAK - 1);
+static bool wakeOn = true;
+static void privBest() {                           // private receiving ahead of ordinary Wi-Fi
+  esp_ieee802154_coex_config_t c; c.idle = IEEE802154_IDLE; c.txrx = IEEE802154_HIGH; c.txrx_at = IEEE802154_HIGH;
   esp_ieee802154_set_coex_config(c);
-  esp_coex_ieee802154_ack_pti_set(hi ? IEEE802154_HIGH : IEEE802154_MIDDLE);
+  esp_coex_ieee802154_ack_pti_set(IEEE802154_HIGH);
 }
-static void privListen(bool on) { if (on) esp_ieee802154_receive(); else esp_ieee802154_sleep(); }
+static void privListen(bool on) {
+  ieee802154_ll_disable_rx_abort_events(WAKE_EVENT);       // not while switching
+  if (on) { esp_ieee802154_receive(); if (wakeOn) ieee802154_ll_enable_rx_abort_events(WAKE_EVENT); } else esp_ieee802154_sleep();
+}
 // Empties the library's list of devices. Only safe while the scan is stopped and its last event is done (trial 2 crashed here).
-static void bleScan(bool on) { scan->stop(); delay(10); scan->clearResults(); if (on) scan->start(0, nullptr, false); }
+static void bleScan(bool on) { if (bleOff) return; scan->stop(); delay(10); scan->clearResults(); if (on) scan->start(0, nullptr, false); }
 
 // ---------------- Bluetooth ----------------
 class OnAdvert : public BLEAdvertisedDeviceCallbacks {
@@ -132,12 +151,26 @@ static void startTurn(uint32_t now) {
   st.listen(GL_NONE, 0, now);
   nowLink = turnN & 1; nowBusy = (turnN >> 1) & 1; turnAt = now; turnN++;
   st.set = setNow;
-  if (tuneK >= 0 && !backAt) { nowLink = GL_PRIV; st.set = tuneK % GS_SETS; nowBusy = tuneK / GS_SETS & 1; turnMs = TUNE_MS; tuneK++; }
-  if (nowLink == GL_PRIV) privSet(st.set);
+  if (tuneK >= 0 && !backAt) {
+    nowLink = GL_PRIV; turnMs = TUNE_MS; tunePlan(tuneK, st.set, nowBusy);
+    if (st.set >= 2 && !bleOff) { bleOff = true; BLEDevice::deinit(false); Serial.println("Bluetooth is off for the rest of the tuning."); }
+    if (st.set == S_NOWIFI && WiFi.getMode() != WIFI_OFF) { Serial.println("Wi-Fi is off for 6 minutes."); WiFi.disconnect(true); }
+    tuneK++;
+  }
+  wakeOn = SET_WAKE[st.set];
   if (nowLink == GL_BLE) bleScan(true); else if (!waiting) privListen(true);   // waiting: waitTick decides
   st.listen(nowLink, nowBusy, millis());
   Serial.printf("turn %lu: %s (%s), Wi-Fi %s. Copies heard so far: Bluetooth %lu, private %lu (others' frames %lu). Free memory %lu\n", (unsigned long)turnN, linkName(nowLink), nowLink == GL_PRIV ? SET_NAME[st.set] : "-",
                 nowBusy ? "busy" : "quiet", (unsigned long)rxBle, (unsigned long)rx154, (unsigned long)rx154Other, (unsigned long)ESP.getFreeHeap());
+}
+// "Take turns": is a node about to call? From 0.2 s before its first private copy until the hub has it, or it gives up.
+static bool wifiHold(uint32_t now) {
+  if (nowLink != GL_PRIV || st.set != S_TURNS) return false;
+  for (auto &d : st.node) if (d.used && now - d.lastMs < 600000) {
+    uint32_t in = (now - d.anchorMs) % GT_CYCLE_MS, seq = d.anchorSeq + (now - d.anchorMs) / GT_CYCLE_MS;
+    if (in >= GT_PRIV_AT_MS - 200 && in < GT_PRIV_END_MS && d.seen[GL_PRIV][seq % 16] != seq + 1) return true;
+  }
+  return false;
 }
 // Wi-Fi load: to the router's "discard" port, so nobody has to answer. Busy: 40 packets of 1000 bytes a second. Quiet: a
 // short burst every 2 minutes, about what the normal hub's upload takes.
@@ -145,7 +178,7 @@ static void wifiLoad(uint32_t now) {
   static uint32_t last = 0, burstAt = 0; static uint8_t left = 0; static uint8_t junk[1000];
   if (WiFi.status() != WL_CONNECTED) return;
   if (!nowBusy && now - burstAt >= 120000) { burstAt = now; left = 20; }
-  if (!(nowBusy || left) || now - last < 25) return;
+  if (!(nowBusy || left) || now - last < 25 || wifiHold(now)) return;
   last = now; if (left) left--;
   if (udp.beginPacket(WiFi.gatewayIP(), 9)) { udp.write(junk, sizeof junk); udp.endPacket(); }
 }
@@ -154,7 +187,9 @@ static void wifiLoad(uint32_t now) {
 static void resultsSave() { Preferences p; if (p.begin("gwtrial", false)) { p.putBytes("rows", &saved, sizeof saved); p.end(); } }
 static void resultsLoad() {
   Preferences p; memset(&saved, 0, sizeof saved);
-  if (p.begin("gwtrial", true)) { setNow = p.getUChar("set", 0) % GS_SETS; if (p.getBytesLength("rows") == sizeof saved) p.getBytes("rows", &saved, sizeof saved); p.end(); }
+  if (p.begin("gwtrial", true)) { setNow = p.getUChar("set5", 1) & 1; spot = p.getString("spot", spot);
+    if (p.getBytesLength("tune5") == sizeof tuneRes) { p.getBytes("tune5", tuneRes, sizeof tuneRes); tuneDone = p.getUChar("tuneK", 0); tuneHave = true; }
+    if (p.getBytesLength("rows") == sizeof saved) p.getBytes("rows", &saved, sizeof saved); p.end(); }
   if (saved.magic != SAVED_MAGIC || saved.n > ROWS) { memset(&saved, 0, sizeof saved); saved.magic = SAVED_MAGIC; }
 }
 static void rowAdd(const Row &r) { if (saved.n == ROWS) { memmove(saved.r, saved.r + 1, sizeof(Row) * (ROWS - 1)); saved.n--; } saved.r[saved.n++] = r; }
@@ -182,13 +217,16 @@ static void liveRescue(bool crashed) {             // after a crash the counts s
   live.magic = 0;
 }
 
-static void tuneStart() { if (waiting || backAt || tuneK >= 0) return; keepSpot(); memset(tuneRes, 0, sizeof tuneRes); tuneHave = false; tuneK = 0; startTurn(millis()); }
 static void tuneCopy() { for (auto &d : st.node) if (d.used && gsSum(d.cell[1][0], d.cell[1][1]).due) { memcpy(tuneRes, d.by, sizeof tuneRes); return; } }
-static void tuneEnd() {                            // keep the best setting, and start a clean count with it
-  tuneCopy(); GsCell c[GS_SETS]; for (int i = 0; i < GS_SETS; i++) c[i] = gsSum(tuneRes[i][0], tuneRes[i][1]);
-  setNow = gsPick(c); tuneHave = true; tuneK = -1; st.clearCells(); runAt = millis(); live.magic = 0;
-  Preferences p; if (p.begin("gwtrial", false)) { p.putUChar("set", setNow); p.end(); }
-  Serial.printf("Tuning done: %s\n", SET_NAME[setNow]);
+static void tuneKeep() { Preferences p; if (p.begin("gwtrial", false)) { p.putBytes("tune5", tuneRes, sizeof tuneRes); p.putUChar("tuneK", tuneK); p.putUChar("set5", setNow); p.putString("spot", spot); p.end(); } }
+static void tuneStart() { if (waiting || backAt || tuneK >= 0) return; keepSpot(); memset(tuneRes, 0, sizeof tuneRes); tuneHave = false; tuneK = 0; startTurn(millis()); }
+static void tuneEnd() {                            // the results are kept in flash; a restart brings Bluetooth and Wi-Fi back
+  tuneCopy();
+  GsCell a = gsSum(tuneRes[0][0], tuneRes[0][1]), b = gsSum(tuneRes[1][0], tuneRes[1][1]);
+  if (a.due > 20 && b.due > 20) setNow = (float)b.got / b.due + .02f >= (float)a.got / a.due;
+  tuneKeep(); live.magic = 0;
+  for (int i = 0; i < GS_SETS; i++) { GsCell c = gsSum(tuneRes[i][0], tuneRes[i][1]); Serial.printf("TUNED %s: %lu of %lu lost\n", SET_NAME[i], (unsigned long)(c.due - c.got), (unsigned long)c.due); }
+  Serial.println("Tuning done. Restarting to bring Bluetooth and Wi-Fi back."); Serial.flush(); delay(300); ESP.restart();
 }
 
 static String jstr(const String &s) { String o = "\""; for (char c : s) { if (c == '"' || c == '\\') o += '\\'; if ((uint8_t)c >= 32) o += c; } return o + "\""; }
@@ -217,7 +255,7 @@ static void handleData() {
   j += "],\"kept\":[";
   for (int i = 0; i < saved.n; i++) { if (i) j += ","; jrow(j, saved.r[i].name, saved.r[i].node, saved.r[i].mins, saved.r[i].cell); j += "}"; }
   if (tuneK >= 0) tuneCopy();
-  snprintf(t, sizeof t, "],\"set\":%u,\"tune\":%d,\"tuneLeft\":%lu,\"sets\":[", setNow, tuneK >= 0 ? 1 : tuneHave ? 2 : 0, tuneK >= 0 ? (unsigned long)((TUNE_TURNS - tuneK) * (TUNE_MS / 1000) / 60 + 1) : 0UL); j += t;
+  snprintf(t, sizeof t, "],\"set\":%u,\"tune\":%d,\"tuneLeft\":%lu,\"sets\":[", setNow, tuneK >= 0 ? 1 : !tuneHave ? 0 : tuneDone >= TUNE_TURNS ? 2 : 3, tuneK >= 0 ? (unsigned long)((TUNE_TURNS - tuneK) * (TUNE_MS / 1000) / 60 + 1) : 0UL); j += t;
   for (int i = 0; i < GS_SETS; i++) {
     const GsCell &a = tuneRes[i][0], &b = tuneRes[i][1];
     snprintf(t, sizeof t, "%s[\"%s\",[%lu,%lu,%.2f,0],[%lu,%lu,%.2f,0]]", i ? "," : "", SET_NAME[i], (unsigned long)a.due, (unsigned long)a.got, a.got ? (float)a.tries / a.got : 0, (unsigned long)b.due, (unsigned long)b.got, b.got ? (float)b.tries / b.got : 0); j += t;
@@ -294,7 +332,7 @@ static void addRoutes() {
   server.on("/data", HTTP_GET, handleData);
   server.on("/csv", HTTP_GET, handleCsv);
   server.on("/spot", HTTP_POST, [] { String n = server.arg("name"); n.replace("\"", "'"); n.trim(); if (!n.length()) { server.send(400, "text/plain", "No name."); return; } keepSpot(); spot = n.substring(0, 19); server.send(200, "text/plain", "ok"); });
-  server.on("/tune", HTTP_POST, [] { if (waiting || backAt || tuneK >= 0) { server.send(409, "text/plain", tuneK >= 0 ? "Tuning is running already." : "No node has joined yet."); return; } tuneStart(); server.send(200, "text/plain", "Tuning: about 40 minutes. Leave the node where it is."); });
+  server.on("/tune", HTTP_POST, [] { if (waiting || backAt || tuneK >= 0) { server.send(409, "text/plain", tuneK >= 0 ? "Tuning is running already." : "No node has joined yet."); return; } tuneStart(); server.send(200, "text/plain", "Tuning: about 45 minutes. Leave the node where it is. For the last 6 minutes the hub is off the Wi-Fi."); });
   server.on("/back", HTTP_POST, [] {  server.send(200, "text/plain", "Telling the node to go back first: 1 to 3 minutes. Then this page stops answering, and about 30 seconds later the hub's normal page is there again."); backBegin(millis()); });
 }
 
@@ -343,9 +381,7 @@ void loop() {
   uint32_t now = millis();
   st.tick(now);
   if (waiting && joined) { waiting = false; runAt = now; Serial.println("A node has joined: taking turns from now on."); startTurn(now); }
-  if (!waiting && !backAt && now - turnAt >= turnMs) { if (tuneK >= TUNE_TURNS) tuneEnd(); startTurn(now); }
-  static uint32_t againAt = 0;
-  if (nowLink == GL_PRIV && !waiting && !backAt && (st.set & 1) && now - againAt >= 500) { againAt = now; privListen(false); privListen(true); }
+  if (!waiting && !backAt && now - turnAt >= turnMs) { if (tuneK >= 0) { st.listen(GL_NONE, 0, now); tuneCopy(); tuneKeep(); } if (tuneK >= TUNE_TURNS) tuneEnd(); startTurn(now); }
   backTick(now);
   if (nowLink == GL_BLE && now - clearedAt > 10000) { clearedAt = now; bleScan(true); }     // as the normal hub does
 

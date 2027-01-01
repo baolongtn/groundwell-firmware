@@ -11,7 +11,7 @@
 
 enum : uint8_t { GL_BLE = 0, GL_PRIV = 1, GL_NONE = 2 };
 
-static const int GS_SETS = 4;         // settings of the private link that can be tried against each other
+static const int GS_SETS = 6;         // settings of the private link that can be tried against each other
 struct GsCell { uint32_t due, got, tries; int32_t rssi; };     // tries: which copy came through first (1 = the first one), summed over got
 struct GsNode {
   uint16_t id, boot;
