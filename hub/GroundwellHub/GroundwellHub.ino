@@ -238,7 +238,6 @@
 #include <WebServer.h>
 #include <ESPmDNS.h>
 #include <Preferences.h>
-#include <soc/usb_serial_jtag_struct.h>   // leaveUsb()
 #include <HTTPClient.h>
 #include <WiFiClientSecure.h>
 #include <BLEDevice.h>
@@ -2023,15 +2022,9 @@ static void factoryReset() {
   prefs.clear();                                   // namespace "groundwell": the hub page's node settings
   setPrefs.clear();                                // namespace "gwset": settings from the admin site back to their defaults (v0.16.0)
 }
-// Leave USB for a moment before a button restart (v0.19.2), so a computer sees the board go and come back, as it does
-// after the XIAO's reset button. ESP.restart() alone leaves the USB side as it was. Serial.begin() turns it on again.
-static const uint32_t USB_GONE_MS = 600;
-static void leaveUsb() {
-  USB_SERIAL_JTAG.conf0.pad_pull_override = 1;
-  USB_SERIAL_JTAG.conf0.dp_pullup = 0;
-  USB_SERIAL_JTAG.conf0.usb_pad_enable = 0;
-  delay(USB_GONE_MS);
-}
+// A plain restart, on purpose: this chip's USB port stays up through it, and a serial window keeps running. 0.19.2 and
+// 0.20.0 dropped USB for 600 ms first, to look like the XIAO's reset button. On Bao's Windows PC the port then came back
+// dead (SetCommState: error 31) until the cable was pulled (GW-0002, 2027-01-01). Don't bring that back.
 static void buttonRestart(bool wipe) {
   if (otaBusy || jobBusy) {                        // never cut a firmware write short; try again when it's done
     evr(M_HUB, S_WARN_LO, "BTN_BUSY", "Button: %s skipped, an update is running", wipe ? "factory reset" : "restart");
@@ -2045,7 +2038,7 @@ static void buttonRestart(bool wipe) {
     evr(M_HUB, S_ACT_HI, "BTN_RESTART", "Button: restart");
   }
   delay(300);
-  leaveUsb();
+  Serial.flush();
   ESP.restart();
 }
 
