@@ -65,7 +65,7 @@ int main() {
     s.heard(GL_BLE, a, -70, 10900); a.seq = 4; s.heard(GL_BLE, a, -70, 11000); CK(k == 10000 && s.node[0].anchorMs == k && s.node[0].anchorSeq == 5, "old copies handed over again change nothing"); }
   { TrialStats s; uint32_t seq = 0; bool same = true; uint32_t t = 0;                 // settings in turns: set 0 loses every 2nd, the others none
     for (int k = 0; k < 80; k++) { s.set = k % GS_SETS; s.listen(GL_PRIV, k / GS_SETS & 1, t); uint32_t end = t + 61700;
-      for (; seq * 10000 + 9000 < end; seq++) { if (seq * 10000 + 5000 < t) continue; if (k % GS_SETS == 0 && seq % 2) continue;
+      for (; seq * 10000 + GT_PRIV_END_MS <= end; seq++) { if (seq * 10000 + 5000 < t) continue; if (k % GS_SETS == 0 && seq % 2) continue;
         GtMsg a{7, 1, seq, 5000, (uint8_t)(k % GS_SETS == 1 ? 3 : 0), 3000, 0, 0, 0}; s.tick(seq * 10000 + 5000); s.heard(GL_PRIV, a, -70, seq * 10000 + 5000); }
       t = end; s.tick(t); }
     GsNode &d = s.node[0]; GsCell c[GS_SETS]; uint32_t due = 0, got = 0; for (int i = 0; i < GS_SETS; i++) { c[i] = gsSum(d.by[i][0], d.by[i][1]); due += c[i].due; got += c[i].got; same &= i ? loss(c[i]) == 0 : loss(c[i]) > 35 && loss(c[i]) < 65; }
