@@ -30,10 +30,12 @@
 #include "trial_stats.h"
 
 static const uint32_t TURN_MS = 183700;              // not a whole number of the node's 10 s cycles, or the same reading would fall on every change
+static const uint32_t SHORT_MS = 43700;              // the first 8 turns are short: every switch is tried within 6 minutes
+static uint32_t turnMs = SHORT_MS, turnsDone = 0;
 static const int      BTN1 = BOOT_PIN, BTN2 = D9;
-static const char    *BUILD = "link trial 2";
+static const char    *BUILD = "link trial 3";
 
-struct Heard { uint8_t link; GtMsg m; int8_t rssi; uint32_t ms; };
+struct Heard { uint8_t link; GtMsg m; int8_t rssi; uint32_t ms; uint8_t raw[1 + 9 + GT_LEN + 2]; };   // raw: a private frame as it came
 static QueueHandle_t q;
 static volatile uint32_t rx154 = 0, rx154Other = 0, rxBle = 0;
 static TrialStats st;
@@ -53,13 +55,18 @@ static struct { uint32_t magic; uint8_t n; Row r[ROWS]; } saved;
 static const uint32_t SAVED_MAGIC = 0x67543031;
 
 RTC_NOINIT_ATTR static uint32_t crashMagic, crashes;
+RTC_NOINIT_ATTR static struct { uint32_t magic; Row r; uint32_t sum; } live;   // the running counts, kept through a crash (not a power cut)
+static uint32_t liveSum() { uint32_t x = 0x9E3779B9; const uint8_t *p = (const uint8_t *)&live.r; for (size_t i = 0; i < sizeof live.r; i++) x = (x ^ p[i]) * 16777619u; return x; }
+static uint32_t crashesSeen = 0;
 
 // ---------------- the private link ----------------
 // Called by the radio's interrupt for each good frame sent to us. The radio has already answered it by itself.
+// It only copies: the loop reads the frame (trial 3), so nothing in here needs the flash, which may be busy.
 extern "C" void IRAM_ATTR esp_ieee802154_receive_done(uint8_t *frame, esp_ieee802154_frame_info_t *info) {
-  Heard h; BaseType_t woke = pdFALSE;
-  if (gt154Parse(frame, h.m)) {
-    h.link = GL_PRIV; h.rssi = info->rssi; h.ms = (uint32_t)(esp_timer_get_time() / 1000); rx154 = rx154 + 1;
+  BaseType_t woke = pdFALSE;
+  if (frame[0] == sizeof(Heard::raw) - 1) {
+    Heard h; h.link = GL_PRIV; h.rssi = info->rssi; h.ms = (uint32_t)(esp_timer_get_time() / 1000);
+    memcpy(h.raw, frame, sizeof h.raw);
     xQueueSendFromISR(q, &h, &woke);
   } else rx154Other = rx154Other + 1;
   esp_ieee802154_receive_handle_done(frame);
@@ -73,15 +80,14 @@ static void privBegin() {
   uint8_t mac[8] = {0}; esp_read_mac(mac, ESP_MAC_IEEE802154); esp_ieee802154_set_extended_address(mac);
   esp_ieee802154_set_coordinator(false);
   esp_ieee802154_set_promiscuous(false);
-  esp_ieee802154_set_rx_when_idle(false);
+  esp_ieee802154_set_rx_when_idle(true);           // always (trial 3): with false the radio's interrupt may switch the radio off itself, and that can crash
   esp_ieee802154_sleep();
   esp_err_t e = esp_coex_wifi_i154_enable();       // trial 2: one antenna for Wi-Fi and the private link, shared by priority
   if (e != ESP_OK) Serial.printf("Sharing the antenna with Wi-Fi couldn't be switched on (%d)\n", (int)e);
 }
-static void privListen(bool on) {
-  esp_ieee802154_set_rx_when_idle(on);
-  if (on) esp_ieee802154_receive(); else esp_ieee802154_sleep();
-}
+static void privListen(bool on) { if (on) esp_ieee802154_receive(); else esp_ieee802154_sleep(); }
+// Empties the library's list of devices. Only safe while the scan is stopped and its last event is done (trial 2 crashed here).
+static void bleScan(bool on) { scan->stop(); delay(10); scan->clearResults(); if (on) scan->start(0, nullptr, false); }
 
 // ---------------- Bluetooth ----------------
 class OnAdvert : public BLEAdvertisedDeviceCallbacks {
@@ -102,12 +108,14 @@ class OnAdvert : public BLEAdvertisedDeviceCallbacks {
 // ---------------- turns ----------------
 static const char *linkName(uint8_t l) { return l == GL_BLE ? "Bluetooth" : l == GL_PRIV ? "private" : "nothing"; }
 static void startTurn(uint32_t now) {
+  if (!waiting) turnsDone++;
+  turnMs = turnsDone > 8 ? TURN_MS : SHORT_MS;
   if (waiting || backAt) turnN = 1;                // private, Wi-Fi quiet
-  if (nowLink == GL_BLE) scan->stop();
+  if (nowLink == GL_BLE) bleScan(false);
   if (nowLink == GL_PRIV) privListen(false);
   st.listen(GL_NONE, 0, now);
   nowLink = turnN & 1; nowBusy = (turnN >> 1) & 1; turnAt = now; turnN++;
-  if (nowLink == GL_BLE) { scan->clearResults(); scan->start(0, nullptr, false); } else if (!waiting) privListen(true);   // waiting: waitTick decides
+  if (nowLink == GL_BLE) bleScan(true); else if (!waiting) privListen(true);   // waiting: waitTick decides
   st.listen(nowLink, nowBusy, millis());
   Serial.printf("turn %lu: %s, Wi-Fi %s. Copies heard so far: Bluetooth %lu, private %lu (others' frames %lu). Free memory %lu\n", (unsigned long)turnN, linkName(nowLink),
                 nowBusy ? "busy" : "quiet", (unsigned long)rxBle, (unsigned long)rx154, (unsigned long)rx154Other, (unsigned long)ESP.getFreeHeap());
@@ -130,6 +138,7 @@ static void resultsLoad() {
   if (p.begin("gwtrial", true)) { if (p.getBytesLength("rows") == sizeof saved) p.getBytes("rows", &saved, sizeof saved); p.end(); }
   if (saved.magic != SAVED_MAGIC || saved.n > ROWS) { memset(&saved, 0, sizeof saved); saved.magic = SAVED_MAGIC; }
 }
+static void rowAdd(const Row &r) { if (saved.n == ROWS) { memmove(saved.r, saved.r + 1, sizeof(Row) * (ROWS - 1)); saved.n--; } saved.r[saved.n++] = r; }
 static uint16_t runMins() { uint32_t m = (millis() - runAt) / 60000; return m > 65535 ? 65535 : m; }
 static void keepSpot() {                           // the counts so far become a line in the table
   for (auto &d : st.node) {
@@ -139,7 +148,18 @@ static void keepSpot() {                           // the counts so far become a
     Row &r = saved.r[saved.n++]; memset(&r, 0, sizeof r);
     strlcpy(r.name, spot.c_str(), sizeof r.name); r.node = d.id; r.mins = runMins(); memcpy(r.cell, d.cell, sizeof r.cell);
   }
-  st.clearCells(); runAt = millis(); resultsSave();
+  st.clearCells(); runAt = millis(); live.magic = 0; resultsSave();
+}
+
+static void liveKeep() {
+  for (auto &d : st.node) if (d.used && gsSum(gsSum(d.cell[0][0], d.cell[0][1]), gsSum(d.cell[1][0], d.cell[1][1])).due) {
+    memset(&live.r, 0, sizeof live.r); strlcpy(live.r.name, spot.c_str(), sizeof live.r.name); live.r.node = d.id; live.r.mins = runMins(); memcpy(live.r.cell, d.cell, sizeof live.r.cell);
+    live.sum = liveSum(); live.magic = SAVED_MAGIC; return;
+  }
+}
+static void liveRescue(bool crashed) {             // after a crash the counts so far become a line of their own
+  if (crashed && live.magic == SAVED_MAGIC && live.sum == liveSum()) { spot = live.r.name; rowAdd(live.r); resultsSave(); Serial.println("The counts from before the crash are kept as an earlier spot."); }
+  live.magic = 0;
 }
 
 static String jstr(const String &s) { String o = "\""; for (char c : s) { if (c == '"' || c == '\\') o += '\\'; if ((uint8_t)c >= 32) o += c; } return o + "\""; }
@@ -156,7 +176,7 @@ static void jrow(String &j, const String &name, uint16_t node, uint16_t mins, co
 }
 static void handleData() {
   uint32_t now = millis(); String j; j.reserve(2400); char t[200];
-  snprintf(t, sizeof t, "{\"wait\":%d,\"back\":%d,\"link\":%u,\"busy\":%u,\"left\":%lu,\"up\":%lu,\"rssi\":%d,\"wch\":%d,\"spot\":", waiting, backAt != 0, nowLink, nowBusy, (unsigned long)((TURN_MS - min(now - turnAt, TURN_MS)) / 1000), (unsigned long)(now / 1000), WiFi.RSSI(), WiFi.channel());
+  snprintf(t, sizeof t, "{\"crash\":%lu,\"wait\":%d,\"back\":%d,\"link\":%u,\"busy\":%u,\"left\":%lu,\"up\":%lu,\"rssi\":%d,\"wch\":%d,\"spot\":", (unsigned long)crashesSeen, waiting, backAt != 0, nowLink, nowBusy, (unsigned long)((turnMs - min(now - turnAt, turnMs)) / 1000), (unsigned long)(now / 1000), WiFi.RSSI(), WiFi.channel());
   j = t; j += jstr(spot); j += ",\"note\":"; j += jstr(backNote); j += ",\"live\":[";
   bool any = false;
   for (auto &d : st.node) if (d.used) {
@@ -248,12 +268,15 @@ void setup() {
   pinMode(BTN1, INPUT_PULLUP); pinMode(BTN2, INPUT_PULLUP);
   esp_reset_reason_t r = esp_reset_reason();
   if (crashMagic != SAVED_MAGIC || r == ESP_RST_POWERON) { crashMagic = SAVED_MAGIC; crashes = 0; }
-  if (r == ESP_RST_PANIC || r == ESP_RST_INT_WDT || r == ESP_RST_TASK_WDT || r == ESP_RST_WDT) crashes++;
+  bool crashed = r == ESP_RST_PANIC || r == ESP_RST_INT_WDT || r == ESP_RST_TASK_WDT || r == ESP_RST_WDT;
+  if (crashed) crashes++;
+  crashesSeen = crashes;
   Serial.printf("\ngroundwell %s (test build). Crashes in a row: %lu\n", BUILD, (unsigned long)crashes);
   if (crashes >= 3) { String why; Serial.println("Crashed three times: back to the normal firmware."); if (goBack(why)) restartSoon(); Serial.println(why); }
 
   q = xQueueCreate(64, sizeof(Heard));
   resultsLoad();
+  liveRescue(crashed);
   Preferences cfg; String ssid, pass;
   if (cfg.begin("gwcfg", true)) { ssid = cfg.getString("ssid", ""); pass = cfg.getString("pass", ""); cfg.end(); }
   WiFi.mode(WIFI_STA); WiFi.setSleep(WIFI_PS_MAX_MODEM); WiFi.setHostname("gw-trial"); WiFi.setAutoReconnect(true);
@@ -277,15 +300,16 @@ void loop() {
   Heard h;
   bool joined = false;
   while (xQueueReceive(q, &h, 0) == pdTRUE) {
+    if (h.link == GL_PRIV) { if (!gt154Parse(h.raw, h.m)) { rx154Other = rx154Other + 1; continue; } rx154 = rx154 + 1; }
     st.heard(h.link, h.m, h.rssi, h.ms);
     if (h.m.boot) { joined = true; if (backAt && h.link == GL_PRIV) backHeard = h.ms; }
   }
   uint32_t now = millis();
   st.tick(now);
   if (waiting && joined) { waiting = false; runAt = now; Serial.println("A node has joined: taking turns from now on."); startTurn(now); }
-  if (!waiting && !backAt && now - turnAt >= TURN_MS) startTurn(now);
+  if (!waiting && !backAt && now - turnAt >= turnMs) startTurn(now);
   backTick(now);
-  if (nowLink == GL_BLE && now - clearedAt > 10000) { clearedAt = now; scan->clearResults(); }     // as the normal hub does
+  if (nowLink == GL_BLE && now - clearedAt > 10000) { clearedAt = now; bleScan(true); }     // as the normal hub does
 
   bool on = WiFi.status() == WL_CONNECTED;
   if (on && !up) { Serial.printf("Page: http://%s or http://gw-trial.local\n", WiFi.localIP().toString().c_str()); MDNS.begin("gw-trial"); MDNS.addService("http", "tcp", 80); server.begin(); }
@@ -293,6 +317,7 @@ void loop() {
   waitTick(now, on);
   if (on) server.handleClient();
   wifiLoad(now);
+  static uint32_t keptAt = 0; if (now - keptAt > 5000) { keptAt = now; liveKeep(); }
   if (crashes && now > 600000) crashes = 0;
   if (now - savedAt > 900000) {                    // every 15 min: a line on the serial port, in case the page is out of reach
     savedAt = now; String s; for (auto &d : st.node) if (d.used) csvRow(s, spot.c_str(), d.id, runMins(), d.cell); Serial.print(s);

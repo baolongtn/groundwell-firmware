@@ -69,6 +69,7 @@ jobs:
           arduino-cli compile --warnings default --fqbn esp32:esp32:XIAO_ESP32C6:PartitionScheme=huge_app --build-property upload.maximum_size=1966080 --output-dir build/hub trial/link/LinkTrialHub
           cp build/hub/LinkTrialHub.ino.bin out/hub-link-trial.bin
           /tmp/ota_check_test out/hub-link-trial.bin=accept    # the normal hub's /update page takes it
+          cp build/hub/LinkTrialHub.ino.elf out/hub-link-trial.elf    # to read a crash report
           ls -l out
       - uses: actions/upload-artifact@v4
         with:
