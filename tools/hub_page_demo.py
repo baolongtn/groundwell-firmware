@@ -23,7 +23,7 @@ def page():
 
 def node(i, mac, **k):
     d = dict(i=i, mac=mac, type="random", probes="", online=True, seenS=3, freshS=21, firstS=51000, adv=11000, rx=850, lost=4, lossX10=4, ivlMs=60010,
-             rssi=-63, rssiMin=-84, rssiMax=-55, mv=3020, pid=22, restarts=0, conn=False, air=True, lux=True, uvOk=False, fw="0.17.0-evt1", st="up to date (0.17.0-evt1)",
+             rssi=-63, rssiMin=-84, rssiMax=-55, mv=3020, pid=22, restarts=0, conn=False, air=True, lux=True, uvOk=False, fw="0.17.1-evt1", st="up to date (0.17.1-evt1)",
              upd=False, pct=0, fails=0, small=False, nextS=40000, checks=2, checkS=9000,
              diag="up=49000;rst=software;n=816;air=sht4x;airfail=0;light=veml6030;cal=1;link=1;win=0;tx=4;ivl=60;con=3;authfail=0;rwerr=0;brd=evt1;ecc=1;cm=1f", diagS=9000,
              set="v=0;t=0;b=evt1;x=0;c=1:60,2:5,3:300,4:250,5:4", setS=9000, setNote="", setWant=0, local=False, mine=True, other=False, hRx=59, hLost=0, hAdv=560, hRssi=-64,
@@ -34,20 +34,20 @@ def node(i, mac, **k):
 
 def diag(since):
     up = int(time.time() - T0); now = int(time.time()); bad = MODE == "bad"
-    own = node(1, H, type="wired to this hub", local=True, mv=3300, rssi=0, hRssi=0, hAdv=0, fw="0.19.0", st="wired to this hub", checks=0, checkS=-1, nextS=0, diag="up=51000;rst=power-on;n=850;air=sht4x;airfail=0;light=veml6030;cal=1;ivl=60", set="", hRx=60)
+    own = node(1, H, type="wired to this hub", local=True, mv=3300, rssi=0, hRssi=0, hAdv=0, fw="0.19.1", st="wired to this hub", checks=0, checkS=-1, nextS=0, diag="up=51000;rst=power-on;n=850;air=sht4x;airfail=0;light=veml6030;cal=1;ivl=60", set="", hRx=60)
     near = node(2, X, mine=False, other=True, rssi=-71, st="linked to another hub: left alone (to bring it here: Move on the admin site)", hRx=40, checks=1)
     nodes = [own, near] if MODE == "new" else [node(0, N, **(dict(hRssi=-88, hAdv=90, hRx=47, hLost=12, lost=40, mv=2640, dtMax=181000, freshS=75, cloudS=2400) if bad else {})), own, near]
     ev = [("WIFI", "WARNING_HI", "NET_STUCK", "Wi-Fi up, but nothing gets through for 22 min (11 uploads failed: connection refused): reconnecting")] if bad else []
-    ev += [("UPDATE", "ACTIVITY_LO", "OP_DONE", "Node 00:00:B6, Routine check: up to date (0.17.0-evt1) (3 s)"), ("OPERATOR", "COMMAND", "CMD_PAGE", "Hub page: check"),
+    ev += [("UPDATE", "ACTIVITY_LO", "OP_DONE", "Node 00:00:B6, Routine check: up to date (0.17.1-evt1) (3 s)"), ("OPERATOR", "COMMAND", "CMD_PAGE", "Hub page: check"),
            ("WIFI", "ACTIVITY_HI", "WIFI_UP", "Wi-Fi up: Home, 192.168.1.67, channel 3, -42 dBm"), ("HUB", "ACTIVITY_HI", "HUB_BOOT", "Hub 0.19.0 started from slot app0 (last reset: power-on), boot 1")]
     recs = [dict(q=len(ev) - k, b=1, ms=51000000 - k * 9000000, e=now - 200 - k * 9000, m=e[0], s=e[1], n=e[2], t=e[3]) for k, e in enumerate(ev) if len(ev) - k > since]
     cnt = {m: [0] * 7 for m in "HUB WIFI CLOUD BLE NODE UPDATE SENSORS OPERATOR".split()}
-    op = dict(node=N, what="Routine check", active=False, ok=True, loud=False, result="up to date (0.17.0-evt1)", startS=9003, endS=9000, bytes=0, total=0, xferMs=0,
+    op = dict(node=N, what="Routine check", active=False, ok=True, loud=False, result="up to date (0.17.1-evt1)", startS=9003, endS=9000, bytes=0, total=0, xferMs=0,
               steps=[dict(n="Connect during its broadcast", st=2, d="connected (its signal -62 dBm)", ms=900), dict(n="Prove the link key", st=2, d="its proof checks out: it holds this hub's key", ms=200)])
-    return dict(now="Resting until the next reading", uptimeS=up, epoch=now, expect=dict(nodeIvlS=60, uploadS=120, staleS=300, minMv=2700, nodeFw="0.17.0-evt1", bundled=True, checkS=86400, hourS=3600, copies=24),
-                hub=dict(fw="0.19.0", id="gw-0001", ident=True, mine="" if MODE == "new" else N, slot="app0", trial=False, set="", reset="power-on", heap=90080, cpuMhz=80, chipX10=412, wifiPs="max", heapMin=48196, heapBlock=71668, sketch=1946528, slotSize=1966080,
-                         nodeFw="0.17.0-evt1", nodeFwLen=176204, nodeFwFrom="kept", fwKey="0123456789abcdef", cfw=dict(set=True, tag="h0.19.0-n0.17.0-evt1", hub="0.19.0", node="0.17.0-evt1", st="up to date with h0.19.0-n0.17.0-evt1", err="", fails=0),
-                         note="Firmware 0.19.0 passed its trial.", crash="", crashMine=False,
+    return dict(now="Resting until the next reading", uptimeS=up, epoch=now, expect=dict(nodeIvlS=60, uploadS=120, staleS=300, minMv=2700, nodeFw="0.17.1-evt1", bundled=True, checkS=86400, hourS=3600, copies=24),
+                hub=dict(fw="0.19.1", id="gw-0001", ident=True, mine="" if MODE == "new" else N, slot="app0", trial=False, set="", reset="power-on", heap=90080, cpuMhz=80, chipX10=412, wifiPs="max", heapMin=48196, heapBlock=71668, sketch=1946528, slotSize=1966080,
+                         nodeFw="0.17.1-evt1", nodeFwLen=176204, nodeFwFrom="kept", fwKey="0123456789abcdef", cfw=dict(set=True, tag="h0.19.0-n0.17.1-evt1", hub="0.19.1", node="0.17.1-evt1", st="up to date with h0.19.0-n0.17.1-evt1", err="", fails=0),
+                         note="Firmware 0.19.1 passed its trial.", crash="", crashMine=False,
                          sens=dict(on=True, board=True, airTOff="-4.40", dht=False, ldr=False, i2c=True, mac=H, air="sht4x", light="veml6030", uv=False, i2cFound=True, cal=True, calAir=3270, calWater=1450, n=850, airFail=0, lastS=33, dtMs=59959, fast=False, cap=2423, ldrAdc=0)),
                 wifi=dict(up=True, ssid="Home", ip="192.168.1.67", rssi=-42, ch=3, bssid="78:20:51:00:00:80", mac="A0:F2:62:00:00:64", host="gw-0001.local", mdns=True, ups=1, downS=-1, hotspot=False, hsName="", fail="", failCode=0, hsClients=0, updatePw=MODE == "locked"),
                 ble=dict(scanning=False, all=10028 + up * 9, gw=136 + up, fresh=18 + up // 30, intervalMs=160, windowMs=40, hard=False, rest=True, dutyX10=47, hardN=840, pairS=max(0, int(PAIR[0] - time.time())), clears=99, job=False, jobNode="", jobS=-1),
@@ -60,10 +60,10 @@ def diag(since):
 def live():
     def s(i, name, mac, raw, **k):
         d = dict(id=i, name=name, kind="Capacitive", fcal=False, ivl=60.0, dft=[3000, 7500], node=mac, raw=raw, pct=round(max(0, min(100, (3400 - raw) * 100 / 1900))), dry=3400, wet=1500, thr=30, volt=3.02, air=True, temp=22.4, rh=46,
-                 luxOk=True, lux=1240, uv=None, ec=612, soilC=20.3, brssi=-63, ageS=21, loss=0.4, wired=False, nfw="0.17.0-evt1", nst="")
+                 luxOk=True, lux=1240, uv=None, ec=612, soilC=20.3, brssi=-63, ageS=21, loss=0.4, wired=False, nfw="0.17.1-evt1", nst="")
         d.update(k); return d
     a = [] if MODE == "new" else [s(0, "Monstera", N, 2310)]
-    return dict(uptime=int(time.time() - T0), fw="0.19.0", trial=False, pin=False, id="gw-0001", lock=MODE == "locked", rssi=-42, ip="192.168.1.67",
+    return dict(uptime=int(time.time() - T0), fw="0.19.1", trial=False, pin=False, id="gw-0001", lock=MODE == "locked", rssi=-42, ip="192.168.1.67",
                 cloud=dict(enabled=True, code=200, ageS=1500 if MODE == "bad" else 45, queued=1, sent=2400), sensors=a + [s(1, "Pothos", H, 2902, wired=True, ec=33500, soilC=21.1, lux=310)], nodes=[])
 
 

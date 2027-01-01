@@ -1,5 +1,5 @@
 /*
-  GROUNDWELL sensor node v0.17.0  (capacitive soil probe + air temperature/humidity + light + UV, one board;
+  GROUNDWELL sensor node v0.17.1  (capacitive soil probe + air temperature/humidity + light + UV, one board;
                                    on the EVT1 board, soil EC and soil temperature too, no UV)
   Board:  Seeed XIAO nRF52840 (plain or Sense)
           Arduino IDE: Boards Manager URL
@@ -46,6 +46,8 @@
   and the hub took each one for a link window and checked the node every 10 minutes). The fast phase is set
   to the burst length. On the ESP32 test node, the DHT11 is read with a bounded timing loop (see readDHT).
 
+  v0.17.1: every reading goes out again. In 0.17.0 the bursts that take no connection, nine in ten for a linked node,
+    were refused by the radio and never sent (see advertise()).
   v0.17.0: a linked node spends its radio on its own hub only.
     - After a restart it no longer broadcasts nonstop for 10 minutes. That is for a node no hub has linked yet.
     - Most bursts take no connection. Listening after each packet for one, and answering phones that ask for a name,
@@ -225,7 +227,7 @@
       I2C sensors  (LIGHT_I2C) SDA -> A4, SCL -> A5
 */
 
-static const char *FW_VERSION = "0.17.0";      // EVT1 builds report "0.15.0-evt1" (see fwText)
+static const char *FW_VERSION = "0.17.1";      // EVT1 builds report "0.15.0-evt1" (see fwText)
 
 // ---------------- board choice (v0.13) ----------------
 #define BOARD_PROTO    1                         // XIAO with a v2.0 capacitive probe and breakout sensors (wiring above)
@@ -2182,15 +2184,21 @@ static void advertise(const uint8_t *svc, uint8_t len) {
   Bluefruit.ScanResponse.clearData();
   Bluefruit.Advertising.addFlags(BLE_GAP_ADV_FLAGS_LE_ONLY_GENERAL_DISC_MODE);
   Bluefruit.Advertising.addData(BLE_GAP_AD_TYPE_SERVICE_DATA, svc, len);
-  if (connectable) Bluefruit.ScanResponse.addName();    // "GW"
+  Bluefruit.ScanResponse.addName();                     // "GW", also when it takes no connection (see below)
 
   Bluefruit.Advertising.setType(connectable ? BLE_GAP_ADV_TYPE_CONNECTABLE_SCANNABLE_UNDIRECTED
-                                            : BLE_GAP_ADV_TYPE_NONCONNECTABLE_NONSCANNABLE_UNDIRECTED);
+                                            : BLE_GAP_ADV_TYPE_NONCONNECTABLE_SCANNABLE_UNDIRECTED);
+  // Scannable on purpose (v0.17.1): the library always attaches a scan response, and the radio refuses one on the
+  // non-scannable type. In 0.17.0 start() failed for that, unseen, and nine readings in ten were never sent.
   Bluefruit.Advertising.setInterval(ADV_INTERVAL_MS * 1000 / 625, ADV_INTERVAL_MS * 1000 / 625);
   Bluefruit.Advertising.restartOnDisconnect(false);
   uint8_t secs = connectable && ADV_BURST_S < DOOR_S ? DOOR_S : ADV_BURST_S;
   Bluefruit.Advertising.setFastTimeout(secs);                   // else the slow phase adds to it (v0.13.5)
-  Bluefruit.Advertising.start(continuous ? 0 : secs);           // 0 = until the next reading replaces it
+  if (!Bluefruit.Advertising.start(continuous ? 0 : secs)) {    // 0 = until the next reading replaces it
+    Serial.println("Broadcast refused by the radio: sending it as a connectable one");
+    Bluefruit.Advertising.setType(BLE_GAP_ADV_TYPE_CONNECTABLE_SCANNABLE_UNDIRECTED);
+    Bluefruit.Advertising.start(secs);
+  }
 }
 
 #else  // GW_ESP32: Arduino Nano ESP32 test node

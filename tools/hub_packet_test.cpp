@@ -340,6 +340,29 @@ int main() {
     CHECK(cCount == cBefore + 1);                         // its air goes to the cloud
   }
 
+  // 12. Wi-Fi up, nothing gets through (v0.19.1)
+  {
+    const uint32_t K = 600000, R = 1800000;
+    for (uint32_t t0 : {70858u, 70859u, 0xFFFFF000u}) {     // even, odd, and just before millis() wraps
+      uint32_t since = 0, kick = 0; int kicks = 0; uint32_t at = 0;
+      CHECK(netStep(t0, false, false, false, K, R, since, kick) == NET_WAIT && !since);
+      for (uint32_t t = 0; t < 2 * R && !at; t += 100) {
+        uint8_t a = netStep(t0 + t, false, true, false, K, R, since, kick);
+        if (a == NET_KICK) kicks++;
+        if (a == NET_RESTART) at = t;
+      }
+      CHECK(at == R && kicks == 2);                         // 0.19.0 restarted at once when t0 was even
+      since = kick = 0; at = 0; kicks = 0;
+      for (uint32_t t = 0; t < 30000000 && !at; t += 1000) {
+        uint8_t a = netStep(t0 + t, false, true, true, K, R, since, kick);
+        if (a == NET_KICK) kicks++;
+        if (a == NET_RESTART) at = t;
+      }
+      CHECK(at == NET_AGAIN_MS && kicks == 35);             // already restarted once: every 6 hours, reconnecting meanwhile
+      CHECK(netStep(t0, true, false, true, K, R, since, kick) == NET_WAIT && since == 0);
+    }
+  }
+
   printf(fails ? "%d FAILURES\n" : "ALL PASS\n", fails);
   return fails ? 1 : 0;
 }
