@@ -1,5 +1,14 @@
 /*
   GROUNDWELL hub v0.16.0
+  v0.19.0: runs cooler.
+    - Bluetooth listening rests between readings. The hub knows when its nodes are due, so it listens hard for a second
+      or two then, and turns the receiver off in between. It was on a quarter of the time, day and night, and was the
+      hub's largest steady load. It listens normally while pairing is open, for 5 minutes after a start, while one of
+      its nodes is missing, in FAST mode or due for a check, and looks round for 70 s every 10 minutes (listenWant).
+      A hub without an identity listens all the time, as before.
+    - The main loop rests 10 ms between rounds, not 2.
+    - Reports the chip's temperature, on its page and in each upload.
+
   v0.18.0: keeps to its own nodes, listens when they speak, and one page that says how everything is.
     - A hub with an identity never connects to a node that isn't its own. Before, it asked every node it heard for a
       proof, after each start and once an hour, which cost the neighbour's node its battery. It connects to one only to
@@ -283,9 +292,9 @@ static const size_t FW_PUBKEY_LEN = GW_FW_KEY ? sizeof FW_PUBKEY : 0;
   #define GW_CRASH_TEST 0      // 1 = rollback test build: crashes 20 s after every boot (the GitHub build makes one)
 #endif
 #if GW_CRASH_TEST
-  #define GW_FW_VERSION "0.18.0-crashtest"
+  #define GW_FW_VERSION "0.19.0-crashtest"
 #else
-  #define GW_FW_VERSION "0.18.0"
+  #define GW_FW_VERSION "0.19.0"
 #endif
 static const char *FW_VERSION = GW_FW_VERSION;
 // Optional secrets.h (git-ignored): WIFI_SSID, WIFI_PASS, CLOUD_URL, INGEST_KEY and optionally OTA_PASS.
@@ -412,6 +421,7 @@ struct Node {
   uint32_t updatedAt;            // when its last update was sent and installed: its restart then is expected (v0.13.7)
   bool local;                    // the hub's own sensors (v0.12)
   bool other;                    // it refused this hub's key: another hub's node, left alone until it restarts (v0.18.0)
+  uint32_t fastAt;               // when it last sent faster than its interval: FAST mode, or just restarted (v0.19.0)
   uint8_t refused;               // proofs refused in a row by a node on this hub's list (v0.18.0)
 };
 
@@ -672,6 +682,31 @@ static uint32_t pairUntil = 0;                       // millis(); 0 = closed
 static bool pairFromCloud = false;                   // opened by the app: the app may also close it
 static uint32_t pairLeftS() { return pairUntil && (int32_t)(pairUntil - millis()) > 0 ? (pairUntil - millis()) / 1000 : 0; }
 static bool pairOpen() { return !mineOnlyMode || pairLeftS() > 0; }
+// What the Bluetooth receiver should do now (v0.19.0; under the lock). Rest, unless there is something to hear.
+// contact: a hand-over is waiting. Plain C, for tools/hub_packet_test.cpp.
+enum { LISTEN_REST, LISTEN_BASE, LISTEN_HARD };
+static const uint32_t LISTEN_BOOT_MS = 300000, LISTEN_SEARCH_MS = 900000, LOOK_MS = 70000, LOOK_EVERY_MS = 600000, LOOK_GONE_MS = 180000;
+static uint8_t listenWant(uint32_t now, bool contact) {
+  if (anyDue(now, 1500, 4500)) return LISTEN_HARD;
+  if (!mineOnlyMode || now < LISTEN_BOOT_MS || pairLeftS() > 0 || contact) return LISTEN_BASE;
+  int heard = 0;
+  bool gone = false;
+  for (int i = 0; i < MAX_NODES; i++) {
+    const Node &n = nodes[i];
+    if (!n.used || n.local || !nodeToCloud(n)) continue;
+    heard++;
+    if (n.updating) continue;
+    uint32_t per = nodeSet[i].repMs ? nodeSet[i].repMs : NODE_INTERVAL_MS, since = now - n.lastFreshAt;
+    if (n.fastAt && now - n.fastAt < 360000) return LISTEN_BASE;
+    if (since > per + 4500) {                            // it missed its moment: look for it, later now and then
+      if (since < per + LISTEN_SEARCH_MS) return LISTEN_BASE;
+      gone = true;
+    } else if (!n.nextCheckAt || (int32_t)(now - n.nextCheckAt) >= 0) return LISTEN_BASE;   // due for a check: a click of its button should be heard
+  }
+  if (heard < mineN) gone = true;                         // on the list, not heard since the start
+  return now % (gone ? LOOK_GONE_MS : LOOK_EVERY_MS) < LOOK_MS ? LISTEN_BASE : LISTEN_REST;
+}
+
 // May this hub connect to that node (v0.18.0)? Its own, yes. Another one only to pair it, to take it over (take), or
 // when someone asked for a check of it.
 static bool mayConnect(const Node &n, bool take) {
@@ -765,9 +800,13 @@ static void handlePacket(const char *mac, int rssi, uint8_t addrType, bool conne
     if (fresh) {
       if (!local) { advFresh++; freshTotal++; }
       n.hRx[hSlot]++;
+      uint32_t per = nodeSet[ni].repMs ? nodeSet[ni].repMs : NODE_INTERVAL_MS, was = n.lastFreshAt ? nowMs - n.lastFreshAt : UINT32_MAX;
+      if (was < per / 2) n.fastAt = nowMs | 1;
       if (p.hasPid && n.havePid) {
         uint8_t gap = (uint8_t)(p.pid - n.lastPid);
-        if (gap > 1 && gap < 50) { n.lost += gap - 1; n.hLost[hSlot] += gap - 1; }   // bigger jumps = node restarted
+        // Several readings in the time of one: it is in FAST mode and the hub was resting. Listen, and nothing was lost.
+        if (gap >= 3 && gap < 50 && was < per + per / 2) n.fastAt = nowMs | 1;
+        else if (gap > 1 && gap < 50) { n.lost += gap - 1; n.hLost[hSlot] += gap - 1; }   // bigger jumps = node restarted
         // Restarted: the id went back to the start (the first packet after a reset is 1). The id is one byte,
         // so 255 -> 0 every 256 readings is the normal wrap, not a restart (v0.11 took it for one).
         if (p.pid <= 2 && gap >= 50 && !n.updating) {
@@ -931,6 +970,7 @@ struct CpuBoost {
 // How long a node may stay quiet before it counts as offline: STALE_MS, or 3 of its own readings if it reports slower.
 static uint32_t staleFor(int i) { uint32_t r = nodeSet[i].repMs; return r && 3 * r > STALE_MS ? 3 * r : STALE_MS; }
 static void applyCloudCfg(const String &resp);
+static void scanOn();
 static bool uploadSoon = false;                     // v0.17.0: something the cloud should hear now
 static uint32_t liveUntil = 0;                      // someone is watching this hub on the admin site until then ("live":seconds)
 static uint32_t doId = 0, doRestartAt = 0;          // the last command from the admin site; saved, so a restart runs once
@@ -1070,7 +1110,7 @@ static void uploadBatch() {
   }
   body = String();   // free the batch before Bluetooth restarts
 
-  scan->start(0, nullptr, false);
+  scanOn();
   lastUploadCode = code;
   lastUploadAt = millis();
   lastUploadMs = lastUploadAt - uploadStart;
@@ -1540,9 +1580,14 @@ static const char *setCross(const GwsList &l) {
   return nullptr;
 }
 
-static bool listenHard = false;                     // a reading is due: listen three quarters of the time (v0.18.0)
-static uint32_t listenHardN = 0;
-static uint16_t scanWindow() { uint16_t hard = HUB_SCAN_INTERVAL_MS / 4 * 3; return listenHard && hard > HUB_SCAN_WINDOW_MS ? hard : HUB_SCAN_WINDOW_MS; }
+static uint8_t listenMode = LISTEN_BASE;            // LISTEN_HARD: three quarters of the time (v0.18.0); LISTEN_REST: off (v0.19.0)
+static uint32_t listenHardN = 0, listenSince = 0;
+static uint64_t listenOnMs = 0;                     // receiver time so far, for the share shown on the page
+static uint16_t scanWindow() { uint16_t hard = HUB_SCAN_INTERVAL_MS / 4 * 3; return listenMode == LISTEN_HARD && hard > HUB_SCAN_WINDOW_MS ? hard : HUB_SCAN_WINDOW_MS; }
+
+static void scanOn() { if (listenMode != LISTEN_REST) scan->start(0, nullptr, false); }   // after a pause: back to what listenMode says
+static uint32_t listenedMs(uint32_t now) { return listenMode == LISTEN_REST ? 0 : (uint32_t)((uint64_t)(now - listenSince) * scanWindow() / HUB_SCAN_INTERVAL_MS); }
+static float chipC = NAN;                           // the chip's own sensor, smoothed over a few minutes (v0.19.0)
 
 static void setLiveApply() {                        // the settings that need a call to take effect now
   if (cpuBoosts == 0) setCpuFrequencyMhz(HUB_CPU_MHZ ? HUB_CPU_MHZ : HUB_CPU_FAST_MHZ);
@@ -1712,7 +1757,9 @@ static void healthReport(String &b, uint32_t freeHeap) {   // under the lock (th
   snprintf(t, sizeof t, ",\"health\":{\"up\":%lu,\"heap\":%lu,\"heapMin\":%lu,\"rssi\":%d,\"wifiUps\":%lu,\"ok\":%lu,\"fail\":%lu,\"nodesOn\":%d,\"nodes\":%d,\"q\":%d,\"upS\":%lu,\"ip\":\"%s\",\"host\":\"%s\",\"reset\":\"",
            (unsigned long)(now / 1000), (unsigned long)freeHeap, (unsigned long)ESP.getMinFreeHeap(), (int)WiFi.RSSI(), (unsigned long)wifiUps,
            (unsigned long)uploadsOk, (unsigned long)uploadsFail, on, all, qCount, (unsigned long)(UPLOAD_MS / 1000), WiFi.localIP().toString().c_str(), hostNm);
-  b += t; addText(b, espResetText(esp_reset_reason())); b += "\"}";
+  b += t; addText(b, espResetText(esp_reset_reason())); b += '"';
+  if (!isnan(chipC)) { b += ",\"chipC\":"; b += String(chipC, 1); }
+  b += '}';
   if (doId && !doTold) { b += ",\"did\":"; b += doId; }
   b += ",\"near\":[";                                // [MAC, dBm, firmware, seconds since heard, linked here, state]
   bool first = true;
@@ -2686,7 +2733,7 @@ static void handleUpdateUpload() {
   } else if (up.status == UPLOAD_FILE_ABORTED) {      // the browser went away: the done handler won't run
     if (Update.isRunning()) Update.abort();
     upErr = "Upload interrupted. Nothing was changed.";
-    if (upOwnsOta) { upOwnsOta = false; otaBusy = false; scan->start(0, nullptr, false); }
+    if (upOwnsOta) { upOwnsOta = false; otaBusy = false; scanOn(); }
     char why[48]; nfwLoad(why, sizeof why);         // whatever is still intact in the spare slot
     evr(M_OPS, S_WARN_LO, "HUB_UPD_ABORTED", "Web update interrupted: nothing changed");
   }
@@ -2697,7 +2744,7 @@ static void handleUpdateDone() {
   if (upErr.length() || !Update.isFinished()) {
     if (!upErr.length()) upErr = "The upload was incomplete. Nothing was changed.";
     if (Update.isRunning()) Update.abort();
-    if (upOwnsOta) { upOwnsOta = false; otaBusy = false; scan->start(0, nullptr, false); }
+    if (upOwnsOta) { upOwnsOta = false; otaBusy = false; scanOn(); }
     server.send(400, "text/plain", upErr + " The hub keeps running " + FW_VERSION + ".");
     evr(M_OPS, S_WARN_HI, "HUB_UPD_FAILED", "Web update failed: %s", upErr.c_str());
     char why[48]; nfwLoad(why, sizeof why);
@@ -2735,7 +2782,7 @@ static void handleNodeFwUpload() {
 
 static void handleNodeFwDone() {
   if (!upAuthed) { server.requestAuthentication(BASIC_AUTH, "groundwell hub", "Update password needed (user admin)"); return; }
-  if (upOwnsOta) { upOwnsOta = false; otaBusy = false; scan->start(0, nullptr, false); }
+  if (upOwnsOta) { upOwnsOta = false; otaBusy = false; scanOn(); }
   if (upErr.length()) {
     char why[48];
     if (!nfw.ok) nfwLoad(why, sizeof why);
@@ -2867,7 +2914,7 @@ static void cloudFwFailed() {                      // after the running step fai
   cfwRetryAt = (millis() + 30UL * 60 * 1000) | 1;
   snprintf(cfwSt, sizeof cfwSt, cfwFails >= 3 ? "failed 3 times; gave up on %s" : "failed on %s; trying again in 30 min", cfw.tag);
   opEnd(false, S_WARN_HI, "%s (%s)", cfwErr, cfwFails >= 3 ? "gave up on this release after 3 tries" : "trying again in 30 min");
-  if (otaBusy) { otaBusy = false; scan->start(0, nullptr, false); }
+  if (otaBusy) { otaBusy = false; scanOn(); }
 }
 
 static void cloudHubUpdate() {
@@ -2944,7 +2991,7 @@ static void cloudNodeFetch() {
   if (!w.keep()) { strlcpy(cfwErr, w.err, sizeof cfwErr); opFail(S_WARN_HI, "%s", cfwErr); cloudFwFailed(); return; }
   opDone("%s kept in the spare slot (%lu KB)", nfw.ver, (unsigned long)(nfw.binLen / 1024));
   otaBusy = false;
-  scan->start(0, nullptr, false);
+  scanOn();
   nodesDueNow();
   snprintf(cfwSt, sizeof cfwSt, "node firmware %s ready; nodes update at their next check", nfw.ver);
   opEnd(true, S_ACT_HI, "node firmware %s kept; each node updates at its next check", nfw.ver);
@@ -3563,7 +3610,7 @@ static void nodeJobTask(void *) {
   nodes[i].lastCheckAt = millis() | 1;
   nodes[i].checks++;
   if (op.loud) uploadSoon = true;                    // linked, updated or failed: the cloud hears it now (v0.17.0)
-  scan->start(0, nullptr, false);
+  scanOn();
   jobBusy = false;
   vTaskDelete(NULL);
 }
@@ -3610,7 +3657,7 @@ static void nodeUpdaterLoop() {
   jobRescue = rescue;
   scan->stop();
   scan->clearResults();
-  if (xTaskCreate(nodeJobTask, "gwnode", 8192, nullptr, 1, nullptr) != pdPASS) { jobBusy = false; scan->start(0, nullptr, false); }
+  if (xTaskCreate(nodeJobTask, "gwnode", 8192, nullptr, 1, nullptr) != pdPASS) { jobBusy = false; scanOn(); }
 }
 
 // ---------------- diagnostics page (v0.11) ----------------
@@ -3668,7 +3715,7 @@ static String activityNow() {
   }
   if (apOn && WiFi.softAPgetStationNum()) return "Setup page in use on the hotspot";
   if (WiFi.status() != WL_CONNECTED) return cfg.ssid.length() ? "Waiting for Wi-Fi" : "Waiting for setup (hotspot open)";
-  return "Listening for nodes";
+  return listenMode == LISTEN_REST ? "Resting until the next reading" : "Listening for nodes";
 }
 
 static void handleDiagPage() { server.sendHeader("Location", "/"); server.send(302, "text/plain", ""); }   // part of the one page since v0.18.0
@@ -3779,6 +3826,7 @@ static void handleDiagApi() {
   { char sb[420]; setText(sb, sizeof sb); jsonKV(j, "set", sb); }   // v0.16.0: its settings readback
   jsonKV(j, "reset", espResetText(esp_reset_reason()));
   jsonKV(j, "heap", (long)ESP.getFreeHeap());
+  jsonKV(j, "chipX10", isnan(chipC) ? -999L : lroundf(chipC * 10));
   jsonKV(j, "cpuMhz", (long)getCpuFrequencyMhz());   // v0.15.6: 80 between uploads
   { wifi_ps_type_t ps = WIFI_PS_NONE; esp_wifi_get_ps(&ps); jsonKV(j, "wifiPs", ps == WIFI_PS_MAX_MODEM ? "max" : ps == WIFI_PS_MIN_MODEM ? "min" : "none"); }
   jsonKV(j, "heapMin", (long)ESP.getMinFreeHeap());
@@ -3842,7 +3890,8 @@ static void handleDiagApi() {
   jsonKV(j, "fresh", (long)freshTotal);
   jsonKV(j, "intervalMs", (long)HUB_SCAN_INTERVAL_MS);   // v0.15.6: the real values (before, 100 and 50 were shown for 160 and 80)
   jsonKV(j, "windowMs", (long)scanWindow());
-  jsonKB(j, "hard", listenHard); jsonKV(j, "hardN", (long)listenHardN);
+  jsonKB(j, "hard", listenMode == LISTEN_HARD); jsonKB(j, "rest", listenMode == LISTEN_REST); jsonKV(j, "hardN", (long)listenHardN);
+  jsonKV(j, "dutyX10", (long)((listenOnMs + listenedMs(now)) * 1000 / (now ? now : 1)));
   jsonKV(j, "pairS", (long)pairLeftS());
   jsonKV(j, "clears", (long)scanClears);
   jsonKB(j, "job", jobBusy);
@@ -4304,7 +4353,7 @@ void setup() {
   scan->setActiveScan(false);                                       // passive: listen only
   scan->setInterval(HUB_SCAN_INTERVAL_MS);                          // milliseconds (the library converts to 0.625 ms units)
   scan->setWindow(HUB_SCAN_WINDOW_MS);                              // 25% duty (v0.15.6, was 50%): cooler, leaves Wi-Fi radio time
-  scan->start(0, nullptr, false);                                   // scan forever in the background
+  scanOn();                                   // scan forever in the background
   cpuIdleClock();                                                   // v0.15.6: 80 MHz from here on, 160 for uploads and downloads
 
   localStart();                                                     // sensors wired to the hub (v0.12), after Bluetooth (its address names them)
@@ -4337,7 +4386,7 @@ void setup() {
     server.send(404, "text/plain", "not found");
   });
   server.begin();
-  lastDayPush = lastUpload = hSlotAt = millis();
+  lastDayPush = lastUpload = hSlotAt = listenSince = millis();
   {                                                // the node firmware to hand out (v0.14.0): kept in the spare slot, or built in
     char why[48];
     bool kept = nfwLoad(why, sizeof why);
@@ -4513,35 +4562,46 @@ void loop() {
   // Bluetooth device list (v0.12.1): the library stores every device it hears, with no limit, until cleared.
   // Clear it every 10 s (only safe while the scan is stopped), so a busy room can't use up the memory.
   static uint32_t lastScanClear = 0;
-  if (now - lastScanClear >= SCAN_CLEAR_MS && !jobBusy && !otaBusy) {
+  if (now - lastScanClear >= SCAN_CLEAR_MS && !jobBusy && !otaBusy && listenMode != LISTEN_REST) {
     lastScanClear = now;
     scan->stop();
     delay(5);                                      // a Bluetooth event already in progress finishes first
     scan->clearResults();
-    scan->start(0, nullptr, false);
+    scanOn();
     scanClears++;
   }
   if (!(lsMask & LS_ON) && Serial.available()) serviceLocalSerial();   // no sensor task: still answer serial commands
   if (now - lastDayPush >= DAY_BUCKET_MS) pushDay();
   if (now - hSlotAt >= H_SLOT_MS) rotateHealthSlot();
-  // Listen hard while a reading is due (v0.18.0). An upload holds the loop and the radio for seconds, so one that is due
-  // waits for that reading too, 12 s at most.
+  // Listen when a reading is due, rest in between (v0.19.0). An upload holds the loop and the radio for seconds, so one
+  // that is due waits for that reading too, 12 s at most.
   static uint32_t lastDueLook = 0, heldAt = 0;
   static bool dueSoon = false;
   if (now - lastDueLook >= 100) {
     lastDueLook = now;
+    bool contact = false;
+    for (const Hand &h : hands) if (h.used && h.op == 't') contact = true;
     xSemaphoreTake(lock, portMAX_DELAY);
-    bool want = !jobBusy && !otaBusy && anyDue(now, 3000, 4000);
-    dueSoon = anyDue(now, 7000, 4000);
+    uint8_t want = listenWant(now, contact);
+    dueSoon = anyDue(now, 6000, 4500);
     xSemaphoreGive(lock);
-    if (want != listenHard && !jobBusy && !otaBusy) {
-      listenHard = want;
-      if (want) listenHardN++;
+    if (want != listenMode && !jobBusy && !otaBusy) {
+      listenOnMs += listenedMs(now);
+      listenSince = now;
+      if (want == LISTEN_HARD) listenHardN++;
       scan->stop();
       delay(5);
+      listenMode = want;
+      if (want == LISTEN_REST) scan->clearResults();
       scan->setWindow(scanWindow());
-      scan->start(0, nullptr, false);
+      scanOn();
     }
+  }
+  static uint32_t lastTemp = 0;
+  if (!lastTemp || now - lastTemp >= 15000) {
+    lastTemp = now | 1;
+    float t = temperatureRead();
+    if (t > -40 && t < 125) chipC = isnan(chipC) ? t : chipC + (t - chipC) / 8;
   }
   if (jobBusy || otaBusy || !uploadDue(now, connected)) heldAt = 0;
   else if (dueSoon && (!heldAt || now - heldAt < 12000)) { if (!heldAt) heldAt = now | 1; }
@@ -4571,5 +4631,5 @@ void loop() {
 #if GW_CRASH_TEST
   if (now > 20000) { Serial.println("Crash test build: crashing on purpose"); delay(50); abort(); }
 #endif
-  delay(2);
+  delay(apOn ? 2 : 10);                              // v0.19.0, was 2: the setup hotspot answers quicker with 2
 }
