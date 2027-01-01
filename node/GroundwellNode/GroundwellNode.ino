@@ -1,5 +1,5 @@
 /*
-  GROUNDWELL sensor node v0.17.1  (capacitive soil probe + air temperature/humidity + light + UV, one board;
+  GROUNDWELL sensor node v0.17.2  (capacitive soil probe + air temperature/humidity + light + UV, one board;
                                    on the EVT1 board, soil EC and soil temperature too, no UV)
   Board:  Seeed XIAO nRF52840 (plain or Sense)
           Arduino IDE: Boards Manager URL
@@ -46,6 +46,9 @@
   and the hub took each one for a link window and checked the node every 10 minutes). The fast phase is set
   to the burst length. On the ESP32 test node, the DHT11 is read with a bounded timing loop (see readDHT).
 
+  v0.17.2: on USB, a click of SW1 is like the XIAO's reset button for the computer too. The bootloader waits half a
+  second with USB off after the reset button, but not after a restart from software, so USB was gone for a few
+  milliseconds only: a computer could drop the serial port and never find it again. The node now leaves USB first.
   v0.17.1: every reading goes out again. In 0.17.0 the bursts that take no connection, nine in ten for a linked node,
     were refused by the radio and never sent (see advertise()).
   v0.17.0: a linked node spends its radio on its own hub only.
@@ -227,7 +230,7 @@
       I2C sensors  (LIGHT_I2C) SDA -> A4, SCL -> A5
 */
 
-static const char *FW_VERSION = "0.17.1";      // EVT1 builds report "0.15.0-evt1" (see fwText)
+static const char *FW_VERSION = "0.17.2";      // EVT1 builds report "0.15.0-evt1" (see fwText)
 
 // ---------------- board choice (v0.13) ----------------
 #define BOARD_PROTO    1                         // XIAO with a v2.0 capacitive probe and breakout sensors (wiring above)
@@ -1250,6 +1253,17 @@ static void sayStarted() {
 // Click: restart, the same as the reset button (the 10-minute link and update window opens again).
 // Held 10 s: factory reset. The node forgets its hub (the link key) and restarts, so the next hub to reach it in the
 // 10 minutes links it. Its factory calibration stays: a node must ship, and stay, calibrated without a plant.
+// Leave USB long enough for the computer to notice (v0.17.2): then it finds the port again after the restart, as it
+// does after the reset button, where the bootloader waits 500 ms with USB off. On a coin cell there is no wait.
+static const uint32_t USB_GONE_MS = 600;
+static void leaveUsb() {
+#if GW_NRF52
+  if (!NRF_USBD->USBPULLUP) return;                  // not on USB
+  NRF_USBD->USBPULLUP = 0;                           // the computer sees the board unplugged
+  __DSB();
+  delay(USB_GONE_MS);
+#endif
+}
 static void buttonRestart(bool wipe) {
   if (wipe) {
 #if GW_NRF52
@@ -1264,6 +1278,7 @@ static void buttonRestart(bool wipe) {
   }
   Serial.flush();
   delay(100);
+  leaveUsb();
 #if GW_NRF52
   NVIC_SystemReset();
 #else

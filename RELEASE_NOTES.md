@@ -1,5 +1,8 @@
 ## What changed
 
+**Hub 0.19.2 and node 0.17.2**
+- A click of SW1 now acts like the XIAO's reset button on USB too: the serial port goes away and comes back. Before, the computer could lose the board until you unplugged it. Nothing else changes.
+
 **Node 0.17.1 (EVT1): install this one.** In 0.17.0 a linked node sent only one reading in ten. The other nine were refused by its radio and lost.
 
 **Hub 0.19.1**

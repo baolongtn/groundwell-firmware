@@ -233,6 +233,7 @@
 #include <WebServer.h>
 #include <ESPmDNS.h>
 #include <Preferences.h>
+#include <soc/usb_serial_jtag_struct.h>   // leaveUsb()
 #include <HTTPClient.h>
 #include <WiFiClientSecure.h>
 #include <BLEDevice.h>
@@ -300,9 +301,9 @@ static const size_t FW_PUBKEY_LEN = GW_FW_KEY ? sizeof FW_PUBKEY : 0;
   #define GW_CRASH_TEST 0      // 1 = rollback test build: crashes 20 s after every boot (the GitHub build makes one)
 #endif
 #if GW_CRASH_TEST
-  #define GW_FW_VERSION "0.19.1-crashtest"
+  #define GW_FW_VERSION "0.19.2-crashtest"
 #else
-  #define GW_FW_VERSION "0.19.1"
+  #define GW_FW_VERSION "0.19.2"
 #endif
 static const char *FW_VERSION = GW_FW_VERSION;
 // Optional secrets.h (git-ignored): WIFI_SSID, WIFI_PASS, CLOUD_URL, INGEST_KEY and optionally OTA_PASS.
@@ -2011,6 +2012,15 @@ static void factoryReset() {
   prefs.clear();                                   // namespace "groundwell": the hub page's node settings
   setPrefs.clear();                                // namespace "gwset": settings from the admin site back to their defaults (v0.16.0)
 }
+// Leave USB for a moment before a button restart (v0.19.2), so a computer sees the board go and come back, as it does
+// after the XIAO's reset button. ESP.restart() alone leaves the USB side as it was. Serial.begin() turns it on again.
+static const uint32_t USB_GONE_MS = 600;
+static void leaveUsb() {
+  USB_SERIAL_JTAG.conf0.pad_pull_override = 1;
+  USB_SERIAL_JTAG.conf0.dp_pullup = 0;
+  USB_SERIAL_JTAG.conf0.usb_pad_enable = 0;
+  delay(USB_GONE_MS);
+}
 static void buttonRestart(bool wipe) {
   if (otaBusy || jobBusy) {                        // never cut a firmware write short; try again when it's done
     evr(M_HUB, S_WARN_LO, "BTN_BUSY", "Button: %s skipped, an update is running", wipe ? "factory reset" : "restart");
@@ -2024,6 +2034,7 @@ static void buttonRestart(bool wipe) {
     evr(M_HUB, S_ACT_HI, "BTN_RESTART", "Button: restart");
   }
   delay(300);
+  leaveUsb();
   ESP.restart();
 }
 
