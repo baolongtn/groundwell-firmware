@@ -4,6 +4,12 @@ For the GROUNDWELL EVT1 board, rev 0.4 (XIAO nRF52840 Plus, CR2032, SHT40, VEML6
 
 Status when this was written (2026-12-06): firmware and the station script pass their host tests and compile in CI, but nothing has run on a real EVT1 board yet. Rev 0.4 is not ordered.
 
+## The easy way: the calibrate site
+
+**calibrate.groundwellgrows.com** (Chrome or Edge on a computer, admins only) does everything below over USB with no Python: flash, self-test, calibrate, a hub's serial and sticker, and pairing a kit. It sends the same commands and uses the same limits as `tools/evt1_station.py`, `factory_cal.py` and `provision_hub.py`, and keeps the record in the cloud instead of CSV files. Its code is in groundwell-cloud (`public/calibrate`, `src/bench.js`). **Change a limit or a reply line here and change it there too** (`public/calibrate/rules.js`). The Python tools stay as the fallback. It has not been tried on a real board yet (2026-12-31).
+
+It flashes a hub from the release's `GroundwellHub.ino.bin` plus `hub-boot.bin` (`tools/hub_boot.py`), and leaves the settings area alone unless you tick "Start clean".
+
 ## What you need
 
 | Item | For |
