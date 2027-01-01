@@ -1,5 +1,9 @@
 ## What changed
 
+**Hub 0.20.0 and node 0.18.0**
+- Factory reset from the admin site (Platform > Data, or a hub's Owner and support tab). A node forgets its hub and its settings and is a new sensor again. A hub forgets its Wi-Fi and opens its setup hotspot. Factory calibration stays, and so do a hub's serial and linked nodes. Holding the button for 10 seconds still does the same.
+- A node is only reset by the hub it is linked to, after that hub has proved its link.
+
 **Hub 0.19.2 and node 0.17.2**
 - A click of SW1 now acts like the XIAO's reset button on USB too: the serial port goes away and comes back. Before, the computer could lose the board until you unplugged it. Nothing else changes.
 
