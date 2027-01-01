@@ -125,6 +125,18 @@ jobs:
           python3 uf2conv.py -c -f 0xADA52840 -o build/node-evt1/GroundwellNode-evt1.uf2 build/node-evt1/GroundwellNode.ino.hex
           cp build/node-evt1/GroundwellNode.ino.zip build/node-evt1/GroundwellNode-evt1.zip
 
+      - name: Build node for the DVT1 board (Raytac MDBT50Q-1MV2)
+        run: |
+          # The same nRF52840 and pins as the XIAO, so the XIAO's board package builds it. Its version ends in -dvt1, and
+          # it goes out as a release of its own: a hub never puts it on an EVT1 node.
+          arduino-cli compile --warnings default --fqbn Seeeduino:nrf52:xiaonRF52840 \
+            --build-property "compiler.cpp.extra_flags=-DGW_BOARD=BOARD_DVT1" \
+            --output-dir build/node-dvt1 node/GroundwellNode 2>&1 | tee build/node-dvt1.log
+          test -f build/node-dvt1/GroundwellNode.ino.zip
+          python3 uf2conv.py -c -f 0xADA52840 -o build/node-dvt1/GroundwellNode-dvt1.uf2 build/node-dvt1/GroundwellNode.ino.hex
+          cp build/node-dvt1/GroundwellNode.ino.zip build/node-dvt1/GroundwellNode-dvt1.zip
+          strings build/node-dvt1/GroundwellNode.ino.elf 2>/dev/null | grep -qx -- '-dvt1' || grep -aq -- '-dvt1' build/node-dvt1/GroundwellNode.ino.hex || echo "::notice::couldn't read the board name back from the DVT1 build"
+
       - name: Build node test variant (Arduino Nano ESP32)
         run: |
           # Same sketch, bench test node: broadcast only, flashed over USB (the hub doesn't update it).
@@ -204,6 +216,7 @@ jobs:
             echo "| Hub app | $HUB | OTA slot holds $OTA_SLOT: $(( HUB * 100 / OTA_SLOT ))% of it, $(( OTA_SLOT - HUB )) bytes free |"
             echo "| Node app | $NODE | breadboard: flashed over USB or nRF Connect |"
             echo "| Node app, EVT1 board | $EVT1 | sent by the hub (node-fw.bin in the release) |"
+            echo "| Node app, DVT1 board | $(grep -oP 'Sketch uses \K[0-9]+' build/node-dvt1.log || echo "?") | in its own -dvt1 pre-release |"
             echo "| Node app, Arduino Nano ESP32 test node | $NANO | flashed over USB |"
             if [ -n "${HUB_FLAGS:-}" ]; then echo; echo "**Hub built with ${HUB_FLAGS}:** it didn't fit one update slot with its I2C sensors, so this build leaves them out (the capacitive probe, DHT11 and photoresistor still work)."; fi
           } >> "$GITHUB_STEP_SUMMARY"
@@ -216,6 +229,8 @@ jobs:
           if [ -z "$FW_SIGNING_KEY" ]; then echo "No FW_SIGNING_KEY: no signed release"; exit 0; fi
           python3 tools/fw_sign.py release build/hub/GroundwellHub.ino.bin build/node-evt1/GroundwellNode.ino.zip build/release --board evt1
           cp build/node-evt1/GroundwellNode-evt1.uf2 build/node-evt1/GroundwellNode-evt1.zip build/release/   # the same build, for USB and for a phone
+          python3 tools/fw_sign.py release build/hub/GroundwellHub.ino.bin build/node-dvt1/GroundwellNode.ino.zip build/release/dvt1 --board dvt1   # DVT1: a release of its own, same hub image
+          cp build/node-dvt1/GroundwellNode-dvt1.uf2 build/node-dvt1/GroundwellNode-dvt1.zip build/release/dvt1/
           python3 tools/hub_boot.py build/hub/GroundwellHub.ino.merged.bin build/hub/GroundwellHub.ino.bin build/release   # what a blank hub needs under its app (calibrate site)
           # The hub just built checks what was just signed, with the same code (fw_sign.h) and key
           (umask 077; printf '%s\n' "$FW_SIGNING_KEY" > /tmp/k.pem); openssl pkey -in /tmp/k.pem -pubout -outform DER > /tmp/key.der; rm -f /tmp/k.pem
@@ -246,6 +261,8 @@ jobs:
             build/node/GroundwellNode.uf2
             build/node-evt1/GroundwellNode-evt1.uf2
             build/node-evt1/GroundwellNode-evt1.zip
+            build/node-dvt1/GroundwellNode-dvt1.uf2
+            build/node-dvt1/GroundwellNode-dvt1.zip
             build/node-nano-esp32/GroundwellNode-nano-esp32.bin
             build/node-nano-esp32/GroundwellNode-nano-esp32.merged.bin
           if-no-files-found: warn
@@ -265,6 +282,18 @@ jobs:
         with:
           name: groundwell-release-${{ github.sha }}
           path: release
+      - name: Publish DVT1 (its own release, marked pre-release)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # A pre-release is never GitHub's "latest", which is what the cloud offers to hubs: EVT1 homes never see this one.
+          if [ ! -f release/dvt1/release.json ]; then echo "::notice::No signed DVT1 release"; exit 0; fi
+          TAG=$(python3 -c "import json;print(json.load(open('release/dvt1/release.json'))['tag'])")
+          if gh release view "$TAG" -R "$GITHUB_REPOSITORY" > /dev/null 2>&1; then echo "::notice::Release $TAG already exists"; exit 0; fi
+          printf 'For the DVT1 boards only. Built, not yet run on a DVT1 board.\n\nThe hub image is the same one as in the EVT1 release of this version. node-fw.bin and GroundwellNode-dvt1 are for the DVT1 node (Raytac MDBT50Q-1MV2): hubs refuse to put them on an EVT1 node. A new module needs the XIAO nRF52840 bootloader loaded once over SWD first.\n' > notes-dvt1.md
+          gh release create "$TAG" -R "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "DVT1: $TAG" --prerelease --latest=false \
+            --notes-file notes-dvt1.md release/dvt1/release.json release/dvt1/GroundwellHub.ino.bin release/dvt1/node-fw.bin release/dvt1/GroundwellNode-dvt1.uf2 release/dvt1/GroundwellNode-dvt1.zip
+
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
