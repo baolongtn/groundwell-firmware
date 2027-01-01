@@ -92,6 +92,7 @@ static void bleMode() {
 static void bleSend(uint8_t len) {                 // one copy on each of the three advertising channels
   static const uint8_t ch[3] = {37, 38, 39}, mhz[3] = {2, 26, 80};
   (void)len;
+  __asm volatile("" ::: "memory"); __DMB();
   for (int i = 0; i < 3; i++) {
     NRF_RADIO->FREQUENCY = mhz[i]; NRF_RADIO->DATAWHITEIV = ch[i];
     NRF_RADIO->PACKETPTR = (uint32_t)txBuf;
@@ -113,8 +114,10 @@ static void privMode() {
   NRF_RADIO->FREQUENCY = 5 + 5 * (GT_CHANNEL - 11);
 }
 // Sends txBuf and waits for the hub's answer. Its "frame pending" bit is the hub saying: the trial is over, go back.
+static uint16_t dSent = 0, dBusy = 0, dStuck = 0, dAnswer = 0, dOther = 0, dBadSum = 0;   // what came of each try, for the serial line
 static uint8_t privSend(uint8_t sn) {
   uint8_t ok = 0;
+  __asm volatile("" ::: "memory"); __DMB();        // txBuf is in memory before the radio reads it
   taskENTER_CRITICAL();                            // 3 ms at most: the answer comes 0.2 ms after our last bit
   NRF_RADIO->PACKETPTR = (uint32_t)txBuf;
   NRF_RADIO->SHORTS = RADIO_SHORTS_RXREADY_CCASTART_Msk | RADIO_SHORTS_CCAIDLE_TXEN_Msk | RADIO_SHORTS_CCABUSY_DISABLE_Msk |
@@ -122,14 +125,21 @@ static uint8_t privSend(uint8_t sn) {
   NRF_RADIO->EVENTS_DISABLED = 0; NRF_RADIO->EVENTS_PHYEND = 0; NRF_RADIO->EVENTS_CCABUSY = 0;
   NRF_RADIO->TASKS_RXEN = 1;                       // listen first: another 802.15.4 device may be sending
   uint32_t n = 0; while (!NRF_RADIO->EVENTS_DISABLED && ++n < 30000) {}          // 3 ms or more (micros() stands still in here)
+  if (NRF_RADIO->EVENTS_CCABUSY) dBusy++; else if (!NRF_RADIO->EVENTS_PHYEND) dStuck++;
   if (NRF_RADIO->EVENTS_PHYEND) {
+    dSent++;
     NRF_RADIO->PACKETPTR = (uint32_t)rxBuf; rxBuf[0] = 0;
-    NRF_RADIO->SHORTS = RADIO_SHORTS_RXREADY_START_Msk | RADIO_SHORTS_PHYEND_DISABLE_Msk;
+    // END, not PHYEND: on the nRF52840 PHYEND only comes when sending. 0.20.0.1 waited for it and never saw an answer.
+    NRF_RADIO->SHORTS = RADIO_SHORTS_RXREADY_START_Msk | RADIO_SHORTS_END_DISABLE_Msk;
+    NRF_RADIO->EVENTS_END = 0; NRF_RADIO->EVENTS_CRCERROR = 0;
     NRF_RADIO->EVENTS_DISABLED = 0; NRF_RADIO->EVENTS_CRCOK = 0; NRF_RADIO->EVENTS_PHYEND = 0;
     NRF_RADIO->TASKS_RXEN = 1;
     for (n = 0; !NRF_RADIO->EVENTS_DISABLED && ++n < 12000;) {}                  // 1.1 ms or more: 0.19 ms pause + 0.35 ms answer
+    __DMB(); __asm volatile("" ::: "memory");      // the radio wrote rxBuf behind the compiler's back
+    if (NRF_RADIO->EVENTS_CRCERROR) dBadSum++;
     if (NRF_RADIO->EVENTS_DISABLED && NRF_RADIO->EVENTS_CRCOK && rxBuf[0] == 5 && (rxBuf[1] & 7) == 2 && rxBuf[3] == sn)
       ok = rxBuf[1] & 0x10 ? LT_GO_BACK : LT_ANSWER;
+    if (ok) dAnswer++; else if (NRF_RADIO->EVENTS_CRCOK) dOther++;
   }
   taskEXIT_CRITICAL();
   radioOff();
@@ -227,6 +237,8 @@ static void ltBoot() {
   guardOn();
   // The hub waits on the private link until it knows a node, so a short call finds it. Later it takes turns, 3 minutes each.
   uint8_t ans = in && n >= LT_STARTS_MAX ? LT_GO_BACK : ltCall(in ? 200000 : 20000);
+  Serial.printf("Link trial: called for the hub: %s. Sent %u, channel busy %u, radio stuck %u, answers %u, other frames %u, damaged %u\n",
+                ans == LT_ANSWER ? "it answered" : ans == LT_GO_BACK ? "trial over" : "no answer", dSent, dBusy, dStuck, dAnswer, dOther, dBadSum);
   if (ans == LT_ANSWER) { ltSet(LT_IN << 6 | (in ? n + 1 : 1)); ltRun(); }
   if (in || ans == LT_GO_BACK) ltSet(LT_DONE << 6);
   guardOff(); radioReset(); NRF_RADIO->POWER = 0; NRF_RADIO->POWER = 1; hfOff();

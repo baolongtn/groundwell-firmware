@@ -14,7 +14,7 @@ static uint8_t ltGet() { return reg; } static void ltSet(uint8_t v) { reg = v; }
 static uint8_t ltState() { return reg >> 6; } static void flash(int) {} static void randomSeed(uint32_t) {} static uint32_t ltRandom() { return 1; }
 static uint8_t sn154; static void guardOn() {} static void guardOff() {} static void radioReset() {} static void hfOff() {} static void delay(int) {}
 static uint8_t ltCall(uint32_t ms) { return hub(ms); } static void ltRestart() { throw Reset(); } static void ltRun() { ran = true; throw Reset(); }
-struct { void println(const char *) {} void flush() {} } Serial; struct { uint32_t POWER; } radio_, *NRF_RADIO = &radio_;
+struct { void println(const char *) {} void flush() {} template <class... A> void printf(A...) {} } Serial; static int dSent, dBusy, dStuck, dAnswer, dOther, dBadSum; struct { uint32_t POWER; } radio_, *NRF_RADIO = &radio_;
 C
 sed -n '/^\/\/ At every start, before/,$p' "$H"
 cat <<'C'

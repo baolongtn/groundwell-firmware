@@ -57,7 +57,7 @@ jobs:
           python3 - <<'PY'
           import sys; sys.path.insert(0, "tools"); import fw_sign
           with fw_sign.Key() as k:
-              b, sha, d, n = fw_sign.node_bundle("build/node/GroundwellNode.ino.zip", "0.20.0.1-evt1", k)
+              b, sha, d, n = fw_sign.node_bundle("build/node/GroundwellNode.ino.zip", "0.20.0.2-evt1", k)
               open("/tmp/key.der", "wb").write(k.pub_der())
           open("out/node-link-trial.bin", "wb").write(b); print("node file", len(b), "bytes, image", n)
           PY

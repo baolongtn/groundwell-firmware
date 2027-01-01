@@ -20,7 +20,7 @@ Get them from the newest "link trial" run under Actions: the file `link-trial` a
 ## Start
 1. Open `http://gw-0002.local/update`. Under **Nodes**, upload `node-link-trial.bin`.
 2. Click the node's button. The hub sends the file over Bluetooth, about 4 minutes. Wait until the hub's Nodes page shows
-   the node on **0.20.0.1-evt1**. Until the trial starts it works as a normal node.
+   the node on **0.20.0.2-evt1**. Until the trial starts it works as a normal node.
 3. Only then: same `/update` page, at the top, upload `hub-link-trial.bin`. (It takes the place the node file was kept in.)
 4. Open `http://gw-trial.local` (or the hub's old IP address). Click the node's button. It calls the hub and joins within
    20 seconds. Without a click it calls every 15 minutes.
