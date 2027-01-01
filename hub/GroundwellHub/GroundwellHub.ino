@@ -5,6 +5,9 @@
       It is the XIAO's yellow LED and, on the hub's own board (rev 0.5), a green one on D10 under the clear tip.
     - D10 was held low to keep the 24 MHz oscillator off. On EVT1 rev 0.4 low turns it ON (Q1 is a P-FET): about
       6 mA all the time. It now rests high: oscillator off on rev 0.4, light off on rev 0.5.
+    - A firmware download that stalls goes on where it stopped (cloudFetch). After a failure the hub tries again in 5 min,
+      then 30, and at once when the release is asked for again on the admin site ("fwAt").
+    - A button restart keeps USB up (see buttonRestart).
   v0.20.0: factory reset from the admin site.
     - "reset" in an upload reply: the hub says so in its next upload, then does what holding its button for 10 s does
       (forgets Wi-Fi and settings; identity, node links and calibration stay) and opens its setup hotspot.
@@ -2903,7 +2906,7 @@ static void handleNodeFwDone() {
 // the Worker (/api/fw/file), which serves the GitHub release. The connection isn't what's trusted: the release
 // key's signature is. A hub image goes into the spare slot and runs on trial; node firmware waits for the trial
 // to pass (the spare slot holds the old hub until then), then is kept there and the nodes update from it.
-struct CloudFw { bool set; char tag[40], hub[16], hubSha[65], hubSig[161], node[16]; uint32_t hubSize, nodeSize; };
+struct CloudFw { uint32_t at; bool set; char tag[40], hub[16], hubSha[65], hubSig[161], node[16]; uint32_t hubSize, nodeSize; };
 static CloudFw cfw;
 static char cfwSt[72] = "no release asked for", cfwErr[96] = "", cfwFailTag[40] = "";
 static uint8_t cfwFails = 0;
@@ -2946,56 +2949,80 @@ static void cloudFwParse(const String &r) {
   else c.node[0] = 0;
   if (c.nodeSize < NFW_HDR_LEN + 1024 || c.nodeSize > NFW_HDR_LEN + 801u * 1024) c.node[0] = 0;
   c.set = true;
+  c.at = replyNum(r, "fwAt");                        // v0.21.0: when it was asked for. Asked again: start afresh, now
+  if (cfw.set && c.at != cfw.at) { cfwFails = 0; cfwRetryAt = 0; cfwFailTag[0] = 0; }
   cfw = c;
 }
 
+// ---- cloud fetch (host-tested: tools/fetch_test.cpp) ----
 // One release file from the Worker into sink (FwSink: fw_sign.h). False, with err set, on any problem.
+// v0.21.0: a connection that fails or goes quiet is opened again and the file goes on where it stopped ("from"; a cloud
+// that doesn't know it sends the whole file, and the part we have is skipped). It gives up after FETCH_TRIES in a row
+// that brought nothing, or FETCH_MAX_MS in all: the hub hears no nodes meanwhile. GW-0001 lost half a file this way.
+static const int FETCH_TRIES = 5;
+static const uint32_t FETCH_MAX_MS = 8UL * 60 * 1000, FETCH_QUIET_MS = 20000;
 static bool cloudFetch(const char *f, uint32_t size, FwSink sink, void *ctx, char *err, size_t en) {
   int at = cfg.url.indexOf("/api/ingest");
   if (at < 0) { snprintf(err, en, "the cloud URL doesn't end in /api/ingest"); return false; }
   String url = cfg.url.substring(0, at) + "/api/fw/file?tag=" + cfw.tag + "&f=" + f;
   CpuBoost fast;                                   // v0.15.6: full clock for the download and its checks
-  WiFiClientSecure tls;
-  tlsTrust(tls);                                   // checked like uploads: this request carries the hub's secret too
-  tls.setHandshakeTimeout(15);
-  HTTPClient http;
-  http.setTimeout(15000);
-  http.setConnectTimeout(10000);
-  http.setReuse(false);
-  if (!http.begin(tls, url)) { snprintf(err, en, "couldn't start the download"); return false; }
-  http.addHeader("Authorization", authToken());
-  int code = http.GET();
-  if (code != 200) {
-    if (code < 0) snprintf(err, en, "download failed: %s", HTTPClient::errorToString(code).c_str());
-    else snprintf(err, en, "the cloud answered HTTP %d", code);
-    http.end();
-    return false;
-  }
-  int len = http.getSize();
-  if (len != (int)size) { snprintf(err, en, "the cloud sent %d bytes; the release says %lu", len, (unsigned long)size); http.end(); return false; }
-  auto *s = http.getStreamPtr();
   static uint8_t buf[2048];
-  uint32_t got = 0, last = millis(), served = millis();
-  while (got < size) {
-    if (millis() - served > 250) { served = millis(); server.handleClient(); }   // /diag stays live: watch it download
-    size_t av = s->available();
-    if (!av) {
-      if (!http.connected() || millis() - last > 20000) break;
-      delay(2);
-      continue;
+  uint32_t got = 0, began = millis();
+  for (int dry = 0;;) {                            // dry: connections in a row that brought nothing
+    uint32_t had = got;
+    {
+      esp_task_wdt_reset();
+      WiFiClientSecure tls;
+      tlsTrust(tls);                               // checked like uploads: this request carries the hub's secret too
+      tls.setHandshakeTimeout(15);
+      HTTPClient http;
+      http.setTimeout(15000);
+      http.setConnectTimeout(10000);
+      http.setReuse(false);
+      if (!http.begin(tls, got ? url + "&from=" + String((unsigned long)got) : url)) { snprintf(err, en, "couldn't start the download"); return false; }
+      http.addHeader("Authorization", authToken());
+      int code = http.GET();
+      if (code > 0 && code != 200) { snprintf(err, en, "the cloud answered HTTP %d", code); http.end(); if (code < 500) return false; }
+      else if (code < 0) { snprintf(err, en, "download failed: %s", HTTPClient::errorToString(code).c_str()); http.end(); }
+      else {
+        uint32_t len = http.getSize(), skip = 0;
+        if (len == size) skip = got;
+        else if (len != size - got) { snprintf(err, en, "the cloud sent %ld bytes; the release says %lu", (long)len, (unsigned long)size); http.end(); return false; }
+        auto *s = http.getStreamPtr();
+        uint32_t last = millis(), served = millis();
+        while (got < size) {
+          if (millis() - served > 250) { served = millis(); server.handleClient(); }   // /diag stays live: watch it download
+          size_t av = s->available();
+          if (!av) {
+            if (!http.connected() || millis() - last > FETCH_QUIET_MS) break;
+            esp_task_wdt_reset();
+            delay(2);
+            continue;
+          }
+          int r = s->read(buf, av < sizeof buf ? av : sizeof buf);
+          if (r <= 0) continue;
+          last = millis();
+          esp_task_wdt_reset();
+          uint32_t old = skip < (uint32_t)r ? skip : (uint32_t)r;   // bytes we have already
+          skip -= old;
+          if ((uint32_t)r == old) continue;
+          if ((uint32_t)r - old > size - got) { snprintf(err, en, "the cloud sent more than %lu bytes", (unsigned long)size); http.end(); return false; }
+          if (!sink(buf + old, r - old, ctx)) { http.end(); return false; }
+          got += r - old;
+          opProgress(got, size);
+        }
+        http.end();
+        if (got == size) { err[0] = 0; return true; }
+        snprintf(err, en, "the download stopped at %lu of %lu bytes", (unsigned long)got, (unsigned long)size);
+      }
     }
-    int r = s->read(buf, av < sizeof buf ? av : sizeof buf);
-    if (r <= 0) continue;
-    last = millis();
-    if (!sink(buf, r, ctx)) { http.end(); return false; }
-    got += r;
-    opProgress(got, size);
-    esp_task_wdt_reset();
+    dry = got > had ? 0 : dry + 1;
+    if (dry >= FETCH_TRIES || millis() - began > FETCH_MAX_MS) return false;
+    evr(M_UPDATE, S_ACT_LO, "FETCH_AGAIN", "%s: connecting again", err);
+    for (uint32_t t = millis(), w = 3000UL * (dry + 1); millis() - t < w;) { server.handleClient(); esp_task_wdt_reset(); delay(5); }
   }
-  http.end();
-  if (got != size) { snprintf(err, en, "the download stopped at %lu of %lu bytes", (unsigned long)got, (unsigned long)size); return false; }
-  return true;
 }
+// ---- end cloud fetch ----
 
 struct HubSink { FwSha sha; char *err; size_t en; };
 static bool hubSink(const uint8_t *d, size_t n, void *ctx) {
@@ -3010,12 +3037,18 @@ static bool nodeSink(const uint8_t *d, size_t n, void *ctx) {
   return w.feed(d, n);
 }
 
-static void cloudFwFailed() {                      // after the running step failed: retry in 30 min, 3 tries per release
+static void cloudFwFailed() {                      // after the running step failed: retry in 5, then 30 min, 3 tries per release
   if (strcmp(cfwFailTag, cfw.tag)) { strlcpy(cfwFailTag, cfw.tag, sizeof cfwFailTag); cfwFails = 0; }
   cfwFails++;
-  cfwRetryAt = (millis() + 30UL * 60 * 1000) | 1;
-  snprintf(cfwSt, sizeof cfwSt, cfwFails >= 3 ? "failed 3 times; gave up on %s" : "failed on %s; trying again in 30 min", cfw.tag);
-  opEnd(false, S_WARN_HI, "%s (%s)", cfwErr, cfwFails >= 3 ? "gave up on this release after 3 tries" : "trying again in 30 min");
+  int mins = cfwFails == 1 ? 5 : 30;
+  cfwRetryAt = (millis() + mins * 60UL * 1000) | 1;
+  if (cfwFails >= 3) {
+    snprintf(cfwSt, sizeof cfwSt, "failed 3 times; gave up on %s", cfw.tag);
+    opEnd(false, S_WARN_HI, "%s (gave up on this release after 3 tries)", cfwErr);
+  } else {
+    snprintf(cfwSt, sizeof cfwSt, "failed on %s; trying again in %d min", cfw.tag, mins);
+    opEnd(false, S_WARN_HI, "%s (trying again in %d min)", cfwErr, mins);
+  }
   if (otaBusy) { otaBusy = false; scanOn(); }
 }
 

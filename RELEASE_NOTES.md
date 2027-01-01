@@ -5,6 +5,7 @@
 - Hub: a button restart no longer drops USB, so the serial port keeps working on Windows.
 - A status light, dark in normal running. Hub: slow blink, its setup hotspot is open; fast blink, joining Wi-Fi or installing; double blink, listening for a new sensor; three quick blinks, it worked; one long blink every 10 s, cut off for 10 minutes.
 - Node: a double flash every 2 s while it waits for a hub, for 10 minutes at most, and one flash at each fast reading. Its button now answers in green only: one blink at 3 s, two at 10 s, three for a factory reset.
+- The hub's firmware downloads survive a bad connection: a download that stalls goes on where it stopped. After a failure the hub tries again in 5 minutes, and "Try again" on the admin site starts it at its next upload.
 
 **Hub 0.20.0 and node 0.18.0**
 - Factory reset from the admin site (Platform > Data, or a hub's Owner and support tab). A node forgets its hub and its settings and is a new sensor again. A hub forgets its Wi-Fi and opens its setup hotspot. Factory calibration stays, and so do a hub's serial and linked nodes. Holding the button for 10 seconds still does the same.

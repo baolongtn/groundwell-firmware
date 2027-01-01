@@ -70,6 +70,9 @@ jobs:
           python3 -c "s=open('../node/GroundwellNode/GroundwellNode.ino').read(); a=s.index('// ---- link door'); b=s.index('// ---- end link door'); open('link_door.inc','w').write(s[a:b])"
           g++ -std=c++17 -Wall -o /tmp/door link_door_test.cpp
           /tmp/door
+          python3 -c "s=open('../hub/GroundwellHub/GroundwellHub.ino').read(); a=s.index('// ---- cloud fetch'); b=s.index('// ---- end cloud fetch'); open('cloud_fetch.inc','w').write(s[a:b])"
+          g++ -std=c++17 -Wall -o /tmp/fetch fetch_test.cpp
+          /tmp/fetch
           python3 -c "s=open('../hub/GroundwellHub/GroundwellHub.ino').read(); a=s.index('// ---- status light (host'); b=s.index('// ---- end status light'); open('hub_led.inc','w').write(s[a:b])"
           g++ -std=c++17 -Wall -Wextra -o /tmp/led led_test.cpp
           /tmp/led
