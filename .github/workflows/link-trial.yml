@@ -1,0 +1,54 @@
+name: link trial
+
+# Builds the two link trial sketches (trial/link). Test builds only: nothing here signs, releases or deploys anything.
+on:
+  push:
+    branches: [link-trial]
+    paths: ['trial/link/**', '.github/workflows/link-trial.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Host tests
+        run: |
+          set -e
+          cmp trial/link/LinkTrialNode/trial_packet.h trial/link/LinkTrialHub/trial_packet.h
+          cmp hub/GroundwellHub/partitions.csv trial/link/LinkTrialHub/partitions.csv
+          g++ -std=c++17 -O2 -Wall -Wextra -Werror -o /tmp/trial trial/link/test/trial_test.cpp
+          /tmp/trial
+          g++ -O2 -o /tmp/ota_check_test tools/ota_check_test.cpp 2>/dev/null || g++ -O2 -Wall -o /tmp/ota_check_test tools/ota_check_test.cpp
+      - uses: arduino/setup-arduino-cli@v2
+      - name: Board packages
+        run: |
+          arduino-cli config init
+          arduino-cli config add board_manager.additional_urls https://espressif.github.io/arduino-esp32/package_esp32_index.json
+          arduino-cli config add board_manager.additional_urls https://files.seeedstudio.com/arduino/package_seeeduino_boards_index.json
+          arduino-cli core update-index
+          ESP32_V=$(arduino-cli core search esp32:esp32 --all | grep -oE '\b3\.[0-9]+\.[0-9]+\b' | sort -uV | tail -1)
+          arduino-cli core install "esp32:esp32@$ESP32_V"
+          arduino-cli core install Seeeduino:nrf52
+          arduino-cli core list
+          pip install --quiet adafruit-nrfutil
+      - name: Node
+        run: |
+          arduino-cli compile --warnings default --fqbn Seeeduino:nrf52:xiaonRF52840 --output-dir build/node trial/link/LinkTrialNode
+          curl -sSL -o uf2conv.py https://raw.githubusercontent.com/microsoft/uf2/master/utils/uf2conv.py
+          curl -sSL -o uf2families.json https://raw.githubusercontent.com/microsoft/uf2/master/utils/uf2families.json
+          mkdir -p out
+          python3 uf2conv.py -c -f 0xADA52840 -o out/LinkTrialNode.uf2 build/node/LinkTrialNode.ino.hex
+      - name: Hub
+        run: |
+          arduino-cli compile --warnings default --fqbn esp32:esp32:XIAO_ESP32C6:PartitionScheme=huge_app --build-property upload.maximum_size=1966080 --output-dir build/hub trial/link/LinkTrialHub
+          cp build/hub/LinkTrialHub.ino.bin out/LinkTrialHub.bin
+          /tmp/ota_check_test out/LinkTrialHub.bin=accept    # the normal hub's /update page takes it
+          ls -l out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: link-trial
+          path: out/
