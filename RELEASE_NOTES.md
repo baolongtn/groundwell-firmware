@@ -1,7 +1,15 @@
 ## What changed
 
-**Hub 0.19.1 and node 0.17.1**
+**Hub 0.19.2 and node 0.17.2**
 - A click of SW1 now acts like the XIAO's reset button on USB too: the serial port goes away and comes back. Before, the computer could lose the board until you unplugged it. Nothing else changes.
+
+**Node 0.17.1 (EVT1): install this one.** In 0.17.0 a linked node sent only one reading in ten. The other nine were refused by its radio and lost.
+
+**Hub 0.19.1**
+- Finishes node updates. A Bluetooth link could get stuck on the hub after an update, so the node was never confirmed and showed as "Updating" for good.
+- No longer restarts by mistake after three failed uploads.
+- Keeps trying when Wi-Fi is up but nothing gets through: it turns Wi-Fi off and on, and restarts again every 6 hours.
+- The setup page gives a Wi-Fi its full time to connect.
 
 **Hub 0.19.0**
 - Runs cooler: its Bluetooth receiver rests between readings. It listens when a node is due, while you add a sensor, and while a node is missing.

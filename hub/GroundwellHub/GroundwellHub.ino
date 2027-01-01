@@ -1,5 +1,13 @@
 /*
   GROUNDWELL hub v0.16.0
+  v0.19.1: three repairs.
+    - A Bluetooth connection that ended at the wrong moment left the library believing it was still connected. Every later
+      check then failed at once ("no connection", 0 ms) until the hub restarted, so an updated node was never confirmed
+      (GW-0001, 2026-12-31). The client is now checked before each use and replaced when stuck (clientReady).
+    - Timers marked "now | 1" can lie 1 ms ahead, and the time since then wrapped round to 49 days. The hub restarted
+      after its third failed upload instead of after 30 minutes, and the setup page gave up on a Wi-Fi at once.
+    - Nothing gets through: after the one restart the hub tried nothing but reconnecting, for good. It now also turns
+      Wi-Fi off and on, and restarts again every 6 hours (netStep).
   v0.19.0: runs cooler.
     - Bluetooth listening rests between readings. The hub knows when its nodes are due, so it listens hard for a second
       or two then, and turns the receiver off in between. It was on a quarter of the time, day and night, and was the
@@ -293,9 +301,9 @@ static const size_t FW_PUBKEY_LEN = GW_FW_KEY ? sizeof FW_PUBKEY : 0;
   #define GW_CRASH_TEST 0      // 1 = rollback test build: crashes 20 s after every boot (the GitHub build makes one)
 #endif
 #if GW_CRASH_TEST
-  #define GW_FW_VERSION "0.19.1-crashtest"
+  #define GW_FW_VERSION "0.19.2-crashtest"
 #else
-  #define GW_FW_VERSION "0.19.1"
+  #define GW_FW_VERSION "0.19.2"
 #endif
 static const char *FW_VERSION = GW_FW_VERSION;
 // Optional secrets.h (git-ignored): WIFI_SSID, WIFI_PASS, CLOUD_URL, INGEST_KEY and optionally OTA_PASS.
@@ -682,6 +690,18 @@ static const uint32_t PAIR_MAX_S     = 900;          // longest window anyone ca
 static uint32_t pairUntil = 0;                       // millis(); 0 = closed
 static bool pairFromCloud = false;                   // opened by the app: the app may also close it
 static uint32_t pairLeftS() { return pairUntil && (int32_t)(pairUntil - millis()) > 0 ? (pairUntil - millis()) / 1000 : 0; }
+// ---- net watch (host-tested: tools/hub_packet_test.cpp) ----
+// Wi-Fi up, but uploads get no answer: what to do now (v0.19.1). restarted: a restart for this was already tried.
+enum { NET_WAIT, NET_KICK, NET_RESTART };
+static const uint32_t NET_AGAIN_MS = 6UL * 60 * 60 * 1000;
+static uint8_t netStep(uint32_t now, bool good, bool bad, bool restarted, uint32_t kickMs, uint32_t rebootMs, uint32_t &since, uint32_t &kickAt) {
+  if (good) { since = 0; return NET_WAIT; }
+  if (!since) { if (bad) since = kickAt = now ? now : 1; return NET_WAIT; }
+  if (now - since >= (restarted && rebootMs < NET_AGAIN_MS ? NET_AGAIN_MS : rebootMs)) return NET_RESTART;
+  if (bad && now - kickAt >= kickMs) { kickAt = now; return NET_KICK; }
+  return NET_WAIT;
+}
+// ---- end net watch ----
 static bool pairOpen() { return !mineOnlyMode || pairLeftS() > 0; }
 // What the Bluetooth receiver should do now (v0.19.0; under the lock). Rest, unless there is something to hear.
 // contact: a hand-over is waiting. Plain C, for tools/hub_packet_test.cpp.
@@ -1807,7 +1827,7 @@ static void setReport(String &body) {               // under the lock (the uploa
   setText(b, sizeof b);
   body += ",\"hset\":\""; body += b; body += '"';
   uint32_t now = millis();
-  bool full = !nsetFullAt || now - nsetFullAt > 30UL * 60 * 1000;
+  bool full = !nsetFullAt || sinceMs(now, nsetFullAt) > 30UL * 60 * 1000;
   int n = 0;
   for (int i = 0; i < MAX_NODES; i++) {
     NodeSetSt &st = nodeSet[i];
@@ -1992,7 +2012,7 @@ static void factoryReset() {
   prefs.clear();                                   // namespace "groundwell": the hub page's node settings
   setPrefs.clear();                                // namespace "gwset": settings from the admin site back to their defaults (v0.16.0)
 }
-// Leave USB for a moment before a button restart (v0.19.1), so a computer sees the board go and come back, as it does
+// Leave USB for a moment before a button restart (v0.19.2), so a computer sees the board go and come back, as it does
 // after the XIAO's reset button. ESP.restart() alone leaves the USB side as it was. Serial.begin() turns it on again.
 static const uint32_t USB_GONE_MS = 600;
 static void leaveUsb() {
@@ -3112,6 +3132,41 @@ static void nodeStatus(int i, const char *fmt, ...) {   // the node's status lin
   xSemaphoreGive(lock);
 }
 
+static void btStuckRestart() {
+  evr(M_HUB, S_FATAL, "BT_STUCK", "Bluetooth can't connect any more: restarting the hub");
+  delay(200);
+  ESP.restart();
+}
+
+static void nodeDisconnect() {
+  if (nodeClient->isConnected()) nodeClient->disconnect();
+  for (uint32_t t = millis(); nodeClient->isConnected() && millis() - t < 3000;) delay(20);
+}
+
+// Is the client free (v0.19.1)? If a connection ends in the instant connect() is finishing, the library misses the end:
+// it then says "connected" for good and refuses every new connection. Replace the client; if the radio still holds the
+// connection after a polite goodbye, only a restart of the hub clears it.
+static bool clientReady() {
+  nodeDisconnect();
+#if defined(CONFIG_NIMBLE_ENABLED)
+  uint16_t h = nodeClient->getConnId();
+  if (h != BLE_HS_CONN_HANDLE_NONE) {
+    ble_gap_terminate(h, BLE_ERR_REM_USER_CONN_TERM);
+    for (uint32_t t = millis(); nodeClient->getConnId() != BLE_HS_CONN_HANDLE_NONE && millis() - t < 6000;) delay(20);
+  }
+  if (nodeClient->getConnId() == BLE_HS_CONN_HANDLE_NONE) {
+    if (!nodeClient->isConnected()) return true;
+    delete nodeClient;                             // the radio has no connection, so nothing calls back into it
+    nodeClient = BLEDevice::createClient();
+    if (nodeClient) { evr(M_BLE, S_WARN_LO, "BT_CLIENT_NEW", "Bluetooth link stuck after a lost connection: replaced"); return true; }
+  }
+  btStuckRestart();
+  return false;
+#else
+  return !nodeClient->isConnected();
+#endif
+}
+
 static bool nodeConnect(const char *mac, uint8_t type, bool plusOne, uint32_t ms) {
   char m[18];
   strlcpy(m, mac, sizeof m);
@@ -3123,14 +3178,9 @@ static bool nodeConnect(const char *mac, uint8_t type, bool plusOne, uint32_t ms
 #if defined(CONFIG_BLUEDROID_ENABLED)
   esp_ble_gattc_cache_refresh(a.getNative());     // same address, different services once it's the bootloader
 #endif
-  if (!nodeClient->connect(a, type, ms)) return false;
+  if (!clientReady() || !nodeClient->connect(a, type, ms)) return false;
   nodeClient->getServices();                       // fresh lookup: the client would otherwise reuse the last list
   return true;
-}
-
-static void nodeDisconnect() {
-  if (nodeClient->isConnected()) nodeClient->disconnect();
-  for (uint32_t t = millis(); nodeClient->isConnected() && millis() - t < 3000;) delay(20);
 }
 
 // Restart a bootloader stuck mid-update and connect to it again (v0.13.3). The restart command must be a write
@@ -3357,14 +3407,19 @@ static uint32_t nodeSettingsStep(int i, BLERemoteService *gw, const char *mac) {
 
 static uint32_t nodeCheck(int i, const char *mac, uint8_t type, float volt, bool small) {
   opStep("Connect during its broadcast");
+  static uint8_t atOnce = 0;                       // refused by this hub's own Bluetooth, not missed: three in a row
+  uint32_t t0 = millis();
   if (!nodeConnect(mac, type, false, 5000)) {     // missed its burst: try again shortly, not a failure
+    uint32_t took = millis() - t0;
+    atOnce = took < 100 ? atOnce + 1 : 0;
+    if (atOnce >= 3) btStuckRestart();
     uint8_t m = nodes[i].missed < 255 ? ++nodes[i].missed : 255;
-    opFail(op.loud ? S_WARN_LO : S_DIAG, "no connection in 5 s; trying again in 2 min");
+    opFail(op.loud ? S_WARN_LO : S_DIAG, "no connection in %.1f s; trying again in 2 min", took / 1000.0);
     if (m == 5) opEnd(false, S_WARN_LO, "couldn't connect 5 times in a row: is it too far from the hub?");
     else opEnd(false, op.loud ? S_WARN_LO : S_DIAG, "missed its broadcast (%u in a row)", m);
     return 120000;
   }
-  nodes[i].missed = 0;
+  nodes[i].missed = atOnce = 0;
   opDone("connected (its signal %d dBm)", (int)nodes[i].rssi);
   opStep("Read its version and state");
   String ver, info;
@@ -3652,7 +3707,7 @@ static void nodeUpdaterLoop() {
       pick = i; rescue = true;
     } else if (n.connectable && sinceMs(now, n.lastSeen) < 2500 && (!n.nextCheckAt || (int32_t)(now - n.nextCheckAt) >= 0)) {
       if (!mayConnect(n, handFor(n.mac, 't') != nullptr)) {
-        if (pairLeftS() && !n.other && n.windowAt && now - n.windowAt < 600000) snprintf(n.st, sizeof n.st, "too far to pair (%d dBm): bring it next to the hub", (int)n.rssi);
+        if (pairLeftS() && !n.other && n.windowAt && sinceMs(now, n.windowAt) < 600000) snprintf(n.st, sizeof n.st, "too far to pair (%d dBm): bring it next to the hub", (int)n.rssi);
         continue;
       }
       pick = i;
@@ -4439,7 +4494,7 @@ void loop() {
     if (mdnsUp) MDNS.addService("http", "tcp", 80);
     wifiRebootMark = 0;
   }
-  if (!connected && wasConnected) { wifiDownAt = now | 1; evr(M_WIFI, S_WARN_HI, "WIFI_DOWN", "Wi-Fi down"); }
+  if (!connected && wasConnected) { wifiDownAt = now ? now : 1; evr(M_WIFI, S_WARN_HI, "WIFI_DOWN", "Wi-Fi down"); }
   wasConnected = connected;
 
   // Online/offline events per node (not while the scan is paused for a node job or an update)
@@ -4492,7 +4547,7 @@ void loop() {
       setupSt = SETUP_OK;
       apCloseAt = (now + 600000) | 1;                // the hotspot stays 10 minutes for "Finish setup"
       evr(M_WIFI, S_ACT_HI, "SETUP_WIFI_OK", "Setup page: joined %s", cfg.ssid.c_str());
-    } else if (now - setupStAt > SETUP_TEST_MS || wifiAuthFails >= 2) {
+    } else if (sinceMs(now, setupStAt) > SETUP_TEST_MS || wifiAuthFails >= 2) {
       setupSt = SETUP_FAIL;
       WiFi.disconnect(false);
       evr(M_WIFI, S_WARN_LO, "SETUP_WIFI_FAIL", "Setup page: couldn't join %s (reason %u)", cfg.ssid.c_str(), (unsigned)wifiFailReason);
@@ -4517,7 +4572,7 @@ void loop() {
     WiFi.begin(cfg.ssid.c_str(), cfg.pass.c_str());
   }
   if (apOn) {
-    if (apClients) apIdleSince = 0; else if (!apIdleSince) apIdleSince = now | 1;
+    if (apClients) apIdleSince = 0; else if (!apIdleSince) apIdleSince = now ? now : 1;
     bool buttonWindow = apCloseAt && (int32_t)(apCloseAt - now) > 0;
     if (connected && !buttonWindow && apIdleSince && now - apIdleSince >= 120000) closeSetup();
   }
@@ -4547,23 +4602,22 @@ void loop() {
   // at 05:24 without crashing, and stayed that way until it was restarted by hand at 10:46. Wi-Fi can report
   // "connected" while no traffic passes, and nothing above acts on that. The sign: uploads failing with no reply
   // at all (a network error, not an HTTP error from the cloud). Reconnect every 10 min; after 30 min, restart the
-  // hub, once until an upload works again (the readings waiting in memory are lost then, so not in a loop).
+  // hub (the readings waiting in memory are lost then). If that didn't help, the next restart waits 6 hours.
   static uint32_t netBadSince = 0, lastNetKick = 0;
-  bool netErr = lastUploadCode < 0 && lastUploadCode != -100 && uploadFailStreak >= 3;
-  if (lastUploadGood) { netBadSince = 0; netRebootMark = 0; }
-  else if (connected && netErr) {
-    if (!netBadSince) netBadSince = lastNetKick = now | 1;
-    if (now - lastNetKick >= NET_KICK_MS) {
-      lastNetKick = now;
-      evr(M_WIFI, S_WARN_HI, "NET_STUCK", "Wi-Fi up, but nothing gets through for %lu min (%u uploads failed: %s): reconnecting",
-          (unsigned long)((now - netBadSince) / 60000), (unsigned)uploadFailStreak, lastUploadErr);
-      WiFi.disconnect();
-      WiFi.begin(cfg.ssid.c_str(), cfg.pass.c_str());
-    }
-  }
-  if (netBadSince && now - netBadSince >= NET_REBOOT_MS && netRebootMark != NET_REBOOT_MAGIC && !otaBusy && !jobBusy) {
+  static uint8_t netKicks = 0;
+  bool netErr = connected && lastUploadCode < 0 && lastUploadCode != -100 && uploadFailStreak >= 3;
+  if (lastUploadGood) { netRebootMark = 0; netKicks = 0; }
+  uint8_t net = netStep(now, lastUploadGood, netErr, netRebootMark == NET_REBOOT_MAGIC, NET_KICK_MS, NET_REBOOT_MS, netBadSince, lastNetKick);
+  if (net == NET_KICK) {
+    evr(M_WIFI, S_WARN_HI, "NET_STUCK", "Wi-Fi up, but nothing gets through for %lu min (%u uploads failed: %s): reconnecting",
+        (unsigned long)((now - netBadSince) / 60000), (unsigned)uploadFailStreak, lastUploadErr);
+    bool full = ++netKicks > 1 && !apOn;             // a plain reconnect didn't help: Wi-Fi off and on
+    WiFi.disconnect(full);
+    if (full) { delay(300); WiFi.setHostname(hostNm); WiFi.mode(WIFI_STA); WiFi.setSleep((wifi_ps_type_t)HUB_WIFI_PS); }
+    WiFi.begin(cfg.ssid.c_str(), cfg.pass.c_str());
+  } else if (net == NET_RESTART && !otaBusy && !jobBusy) {
     netRebootMark = NET_REBOOT_MAGIC;
-    evr(M_HUB, S_FATAL, "NET_REBOOT", "Nothing has got through for %lu min (%s): restarting the hub, once until an upload works",
+    evr(M_HUB, S_FATAL, "NET_REBOOT", "Nothing has got through for %lu min (%s): restarting the hub",
         (unsigned long)((now - netBadSince) / 60000), lastUploadErr);
     delay(200);
     ESP.restart();
@@ -4610,12 +4664,12 @@ void loop() {
   }
   static uint32_t lastTemp = 0;
   if (!lastTemp || now - lastTemp >= 15000) {
-    lastTemp = now | 1;
+    lastTemp = now ? now : 1;
     float t = temperatureRead();
     if (t > -40 && t < 125) chipC = isnan(chipC) ? t : chipC + (t - chipC) / 8;
   }
   if (jobBusy || otaBusy || !uploadDue(now, connected)) heldAt = 0;
-  else if (dueSoon && (!heldAt || now - heldAt < 12000)) { if (!heldAt) heldAt = now | 1; }
+  else if (dueSoon && (!heldAt || now - heldAt < 12000)) { if (!heldAt) heldAt = now ? now : 1; }
   else { heldAt = 0; lastUpload = now; uploadSoon = false; uploadBatch(); }   // waits for a node job, then goes at once (v0.17.0)
   if (doRestartAt && (int32_t)(now - doRestartAt) >= 0 && !jobBusy && !otaBusy) { delay(100); ESP.restart(); }
   setTrialLoop();                                  // v0.16.0: keep or roll back settings on trial
