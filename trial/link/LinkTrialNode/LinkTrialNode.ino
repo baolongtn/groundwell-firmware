@@ -16,6 +16,7 @@
 
   The radio is driven directly (RADIO registers). Bluefruit and the SoftDevice stay off, so nothing else uses it.
 */
+#include <initializer_list>
 #include <Arduino.h>
 #include "trial_packet.h"
 
