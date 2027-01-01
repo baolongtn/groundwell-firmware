@@ -63,6 +63,7 @@ jobs:
           pip install pyserial
           python3 evt1_station_test.py
           python3 provision_hub_test.py
+          python3 hub_boot_test.py
           python3 -c "s=open('../hub/GroundwellHub/GroundwellHub.ino').read(); a=s.index('// ---- hotspot password'); b=s.index('// ---- end hotspot password'); open('hub_hotspot.inc','w').write(s[a:b])"
           g++ -std=c++17 -Wall -o /tmp/hotspotpw hotspot_pw_test.cpp -lmbedcrypto
           /tmp/hotspotpw
@@ -209,6 +210,7 @@ jobs:
           if [ -z "$FW_SIGNING_KEY" ]; then echo "No FW_SIGNING_KEY: no signed release"; exit 0; fi
           python3 tools/fw_sign.py release build/hub/GroundwellHub.ino.bin build/node-evt1/GroundwellNode.ino.zip build/release --board evt1
           cp build/node-evt1/GroundwellNode-evt1.uf2 build/node-evt1/GroundwellNode-evt1.zip build/release/   # the same build, for USB and for a phone
+          python3 tools/hub_boot.py build/hub/GroundwellHub.ino.merged.bin build/hub/GroundwellHub.ino.bin build/release   # what a blank hub needs under its app (calibrate site)
           # The hub just built checks what was just signed, with the same code (fw_sign.h) and key
           (umask 077; printf '%s\n' "$FW_SIGNING_KEY" > /tmp/k.pem); openssl pkey -in /tmp/k.pem -pubout -outform DER > /tmp/key.der; rm -f /tmp/k.pem
           openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 2>/dev/null | openssl pkey -pubout -outform DER > /tmp/other.der
@@ -264,6 +266,11 @@ jobs:
           if [ ! -f release/release.json ]; then echo "::notice::No signed release (the FW_SIGNING_KEY secret isn't set): nothing published"; exit 0; fi
           TAG=$(python3 -c "import json;print(json.load(open('release/release.json'))['tag'])")
           if gh release view "$TAG" -R "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            # hub-boot.bin came after this release: add it once. Nothing that was published changes, and the app stays the signed one.
+            if ! gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' | grep -qx hub-boot.bin.sha256; then
+              gh release upload "$TAG" -R "$GITHUB_REPOSITORY" --clobber release/hub-boot.bin release/hub-boot.bin.sha256
+              echo "::notice::Added hub-boot.bin to release $TAG"
+            fi
             echo "::notice::Release $TAG already exists: bump the hub or node version to publish a new one"; exit 0
           fi
           HUB=$(python3 -c "import json;print(json.load(open('release/release.json'))['hub']['ver'])")
@@ -271,4 +278,4 @@ jobs:
           printf 'Hub %s, node %s. Signed with the GROUNDWELL release key.\n\nInstall it from the cloud dashboard (Updates > Install). Without the cloud: upload GroundwellHub.ino.bin on the hub'"'"'s /update page, then node-fw.bin there too.\n\nNode firmware here is for the EVT1 board: node-fw.bin (from the hub), GroundwellNode-evt1.uf2 (USB: double-tap reset, coin cell out), GroundwellNode-evt1.zip (nRF Connect). Breadboard nodes are not updated by this release.\n' "$HUB" "$NODE" > notes-end.md
           cat RELEASE_NOTES.md notes-end.md > notes.md
           gh release create "$TAG" -R "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "GROUNDWELL hub $HUB, node $NODE" \
-            --notes-file notes.md --latest release/release.json release/GroundwellHub.ino.bin release/node-fw.bin release/GroundwellNode-evt1.uf2 release/GroundwellNode-evt1.zip
+            --notes-file notes.md --latest release/release.json release/GroundwellHub.ino.bin release/node-fw.bin release/GroundwellNode-evt1.uf2 release/GroundwellNode-evt1.zip release/hub-boot.bin release/hub-boot.bin.sha256
