@@ -247,6 +247,80 @@ int main() {
   mineEdit("AA:BB:CC:DD:EE:7E", true);
   fakeMs += 1000; handlePacket("AA:BB:CC:DD:EE:7E", -60, 1, true, pkt(1, true, 0));
   CHECK(findNode("AA:BB:CC:DD:EE:7E", false) >= 0);
+  // 10b. Another hub's node (v0.18.0): no readings kept, no connection; its own node: always.
+  CHECK(findSensor(nn, 0, false) < 0 && findSensor(findNode(MINE, false), 0, false) >= 0);
+  Node &ng = nodes[nn];
+  ng.rssi = -50;
+  CHECK(!mayConnect(ng, false) && mayConnect(nodes[findNode(MINE, false)], false));
+  CHECK(mayConnect(ng, true));                            // a move from the admin site
+  ng.asked = true; CHECK(mayConnect(ng, false)); ng.asked = false;
+  pairUntil = fakeMs + 60000;                             // pairing open: only a near one, and not one that said no
+  CHECK(mayConnect(ng, false));
+  ng.rssi = -80; CHECK(!mayConnect(ng, false)); ng.rssi = -50;
+  ng.other = true; CHECK(!mayConnect(ng, false));
+  for (int k = 10; k <= 100; k += 45) { fakeMs += 60000; handlePacket(NEIGH, -50, 1, true, pkt((uint8_t)k, true, 0)); }
+  size_t ev0 = events.size();
+  fakeMs += 60000; handlePacket(NEIGH, -50, 1, true, pkt(1, true, 0));   // it restarted: it may have been freed
+  pairUntil = fakeMs + 60000;
+  CHECK(!ng.other && mayConnect(ng, false) && events.size() == ev0);     // and nobody else's restart fills this hub's log
+  pairUntil = 0;
+  // A node that leaves this hub takes its card along.
+  mineEdit(MINE, false); fakeMs += 60000; handlePacket(MINE, -60, 1, true, pkt(9, true, 0));
+  CHECK(findSensor(findNode(MINE, false), 0, false) < 0);
+  mineEdit(MINE, true); fakeMs += 60000; handlePacket(MINE, -60, 1, true, pkt(10, true, 0));
+  CHECK(findSensor(findNode(MINE, false), 0, false) >= 0);
+
+  // 10c. When to listen hard: around the moment a reading is due, and not for a node that went away.
+  CHECK(!readingDue(1000, 60000, 3000, 4000) && !readingDue(56900, 60000, 3000, 4000));
+  CHECK(readingDue(57000, 60000, 3000, 4000) && readingDue(60000, 60000, 3000, 4000) && readingDue(64000, 60000, 3000, 4000));
+  CHECK(!readingDue(64100, 60000, 3000, 4000) && readingDue(117500, 60000, 3000, 4000));   // missed one: the next
+  CHECK(!readingDue(600000, 60000, 3000, 4000));          // ten periods: away
+  CHECK(!readingDue(4900, 5000, 3000, 4000));             // FAST: normal listening
+  CHECK(readingDue(1798000, 1800000, 3000, 4000));        // a 30 minute node
+  nodeSet[findNode(MINE, false)].repMs = 60000;
+  int due = 0, any = 0;
+  for (uint32_t t = 0; t < 60000; t += 100) { any++; if (anyDue(fakeMs + t, 3000, 4000)) due++; }
+  CHECK(due >= 28 && due <= 32);                          // 3 s of the 60, while readings arrive on time
+
+  // 10d. When the receiver may rest (v0.19.0). Only MINE is on the list; everything else here is a neighbour's.
+  {
+    mineEdit("AA:BB:CC:DD:EE:7E", false);                 // its other node, from the cases above
+    int m = findNode(MINE, false);
+    auto at = [&](uint32_t sinceMs, bool contact = false) { fakeMs = nodes[m].lastFreshAt + sinceMs; return listenWant(fakeMs, contact); };
+    auto hear = [&](uint8_t pid) { handlePacket(MINE, -60, 1, false, pkt(pid, true, 0)); };
+    fakeMs = 3600000u * 20 + LOOK_MS + 5000;              // 20 h up, just past a look round
+    hear(20); fakeMs += 60000; hear(21);
+    nodes[m].fastAt = 0; nodes[m].nextCheckAt = (fakeMs + 7200000) | 1;
+    CHECK(at(1000) == LISTEN_REST && at(30000) == LISTEN_REST && at(58000) == LISTEN_REST);
+    CHECK(at(58600) == LISTEN_HARD && at(64000) == LISTEN_HARD);
+    CHECK(at(70000) == LISTEN_BASE);                      // it missed its moment: look for it
+    CHECK(at(30000, true) == LISTEN_BASE);                // a move is waiting
+    pairUntil = nodes[m].lastFreshAt + 40000; CHECK(at(30000) == LISTEN_BASE); pairUntil = 0;
+    nodes[m].nextCheckAt = 0; CHECK(at(30000) == LISTEN_BASE); nodes[m].nextCheckAt = (fakeMs + 7200000) | 1;
+    mineOnlyMode = false; CHECK(at(30000) == LISTEN_BASE); mineOnlyMode = true;
+    // a day of readings on time: how much of it the receiver is on
+    nodes[m].nextCheckAt = (fakeMs + 900000000u) | 1;     // no check due in this stretch
+    uint8_t pid = 22; double on = 0, all = 0; uint32_t lost0 = nodes[m].lost;
+    fakeMs = nodes[m].lastFreshAt;
+    uint32_t next = fakeMs + 60000;
+    for (uint32_t k = 0; k < 864000; k++) {
+      fakeMs += 100; all++;
+      uint8_t w = listenWant(fakeMs, false);
+      on += w == LISTEN_HARD ? 0.75 : w == LISTEN_BASE ? 0.25 : 0;
+      if (fakeMs >= next + 300) { hear(pid++); next += 60000; }   // its second copy gets through
+    }
+    CHECK(nodes[m].lost == lost0);
+    printf("receiver on %.1f%% of a day with one node (25%% before)\n", 100 * on / all);
+    CHECK(on / all < 0.06);
+    // FAST mode, met while resting: 12 readings in a minute. Listen, and count nothing as lost.
+    at(60000); hear((uint8_t)(nodes[m].lastPid + 12));
+    CHECK(nodes[m].lost == lost0 && at(5000) == LISTEN_BASE && at(355000) != LISTEN_REST);
+    fakeMs = nodes[m].lastFreshAt + 60000; hear((uint8_t)(nodes[m].lastPid + 1));
+    // gone for an hour: a look round every 3 minutes, not all the time
+    nodes[m].fastAt = 0; on = all = 0;
+    for (uint32_t t = 3600000; t < 7200000; t += 1000) { all++; if (at(t) == LISTEN_BASE) on++; CHECK(at(t) != LISTEN_HARD); }
+    CHECK(on / all > 0.35 && on / all < 0.42);
+  }
   mineOnlyMode = false;
   CHECK(nodeToCloud(nodes[nn]));                          // a hub without its own identity sends every node, as before
 
@@ -264,6 +338,29 @@ int main() {
     CHECK(findSensor(ha, 0, false) < 0);                  // no probe card for it
     CHECK(findNode(NA, false) < 0);                       // a node with no soil reading is still ignored
     CHECK(cCount == cBefore + 1);                         // its air goes to the cloud
+  }
+
+  // 12. Wi-Fi up, nothing gets through (v0.19.1)
+  {
+    const uint32_t K = 600000, R = 1800000;
+    for (uint32_t t0 : {70858u, 70859u, 0xFFFFF000u}) {     // even, odd, and just before millis() wraps
+      uint32_t since = 0, kick = 0; int kicks = 0; uint32_t at = 0;
+      CHECK(netStep(t0, false, false, false, K, R, since, kick) == NET_WAIT && !since);
+      for (uint32_t t = 0; t < 2 * R && !at; t += 100) {
+        uint8_t a = netStep(t0 + t, false, true, false, K, R, since, kick);
+        if (a == NET_KICK) kicks++;
+        if (a == NET_RESTART) at = t;
+      }
+      CHECK(at == R && kicks == 2);                         // 0.19.0 restarted at once when t0 was even
+      since = kick = 0; at = 0; kicks = 0;
+      for (uint32_t t = 0; t < 30000000 && !at; t += 1000) {
+        uint8_t a = netStep(t0 + t, false, true, true, K, R, since, kick);
+        if (a == NET_KICK) kicks++;
+        if (a == NET_RESTART) at = t;
+      }
+      CHECK(at == NET_AGAIN_MS && kicks == 35);             // already restarted once: every 6 hours, reconnecting meanwhile
+      CHECK(netStep(t0, true, false, true, K, R, since, kick) == NET_WAIT && since == 0);
+    }
   }
 
   printf(fails ? "%d FAILURES\n" : "ALL PASS\n", fails);

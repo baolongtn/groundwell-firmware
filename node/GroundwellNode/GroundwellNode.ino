@@ -1,5 +1,5 @@
 /*
-  GROUNDWELL sensor node v0.15.1  (capacitive soil probe + air temperature/humidity + light + UV, one board;
+  GROUNDWELL sensor node v0.19.0  (capacitive soil probe + air temperature/humidity + light + UV, one board;
                                    on the EVT1 board, soil EC and soil temperature too, no UV)
   Board:  Seeed XIAO nRF52840 (plain or Sense)
           Arduino IDE: Boards Manager URL
@@ -46,6 +46,39 @@
   and the hub took each one for a link window and checked the node every 10 minutes). The fast phase is set
   to the burst length. On the ESP32 test node, the DHT11 is read with a bounded timing loop (see readDHT).
 
+  DVT1 (GW_BOARD = BOARD_DVT1): the same sketch for the DVT1 board (Raytac MDBT50Q-1MV2: the same nRF52840 and pins).
+    Its version ends in "-dvt1", so a hub never puts an EVT1 build on it, or this one on an EVT1 node. No flash chip to put
+    to sleep. The Raytac module comes blank: load the XIAO nRF52840 bootloader once over SWD. Not run on a board yet.
+  v0.19.0 (EVT1): the 24 MHz oscillator is really off, and a light that shows when the node waits to be paired.
+    - D10 was held low to keep the oscillator off. Low turns it ON (Q1 is a P-FET): about 6 mA all the time, by the
+      board's design figure, which empties a CR2032 in about a day and a half. D10 now rests high.
+    - Green only, dark in normal running: a double flash every 2 s while it waits for a hub, a flash at each fast reading,
+      and the button's answers (1 at 3 s, 2 at 10 s, 3 for a factory reset; blue and red before). A board with one
+      green light shows the same.
+  v0.18.0: factory reset over the air. Its own hub, after the key proof, writes an all-zero link key: the node forgets its
+    hub and its settings and restarts as a new node, as after holding SW1 for 10 s. Calibration stays.
+  v0.17.2: on USB, a click of SW1 is like the XIAO's reset button for the computer too. The bootloader waits half a
+  second with USB off after the reset button, but not after a restart from software, so USB was gone for a few
+  milliseconds only: a computer could drop the serial port and never find it again. The node now leaves USB first.
+  v0.17.1: every reading goes out again. In 0.17.0 the bursts that take no connection, nine in ten for a linked node,
+    were refused by the radio and never sent (see advertise()).
+  v0.17.0: a linked node spends its radio on its own hub only.
+    - After a restart it no longer broadcasts nonstop for 10 minutes. That is for a node no hub has linked yet.
+    - Most bursts take no connection. Listening after each packet for one, and answering phones that ask for a name,
+      was about a fifth of the radio's use. It opens a door for its hub every 10 minutes (DOOR_MS), and keeps it open
+      for 10 minutes after a restart, after its hub was in, while settings are on trial and in FAST mode. So a move, an
+      update or new settings start within 10 minutes, or at once after a click of the button.
+    - A burst is 4 s (16 copies), not 6 s. The hub (0.18.0) listens hard at the moment a reading is due. A door burst
+      is 6 s, so there is time to connect.
+    - Anyone who connects without the link key is put out after 15 s, and nobody stays longer than a minute.
+
+  v0.16.0: the light says what happened (EVT1 board). During an update over Bluetooth a node shows nothing for about two
+  minutes, and nothing when it is back either, so a good update looked like a dead board (2026-12-31). Now, green:
+      1 blink    it started
+      3 blinks   its hub just linked it
+      6 blinks   it started on a new firmware: the update worked
+  A few milliamps for under two seconds, only at these moments.
+
   v0.15.1: no change on the node. The release now carries the EVT1 build (the breadboard nodes are retired), so hubs
   can update EVT1 nodes over Bluetooth, and this is the first version for them to receive that way.
 
@@ -73,13 +106,13 @@
       EC pads             two gold pads, driven alternately from D7 and D6 through a 10k reference and
                           two 1k resistors, read on A0. Equal time each way, so the pads never plate or drift.
       soil NTC            10k B3380 at the tip, powered from D8 through 10k, read on A1
-      button SW1          D9 to GND (v0.14.2). Click: restart, like the reset button. Hold 3 s (blue blink), let go:
-                          FAST readings for 5 minutes. Hold 10 s (red blink), let go: factory reset, which forgets
-                          the hub link and keeps the calibration (three red blinks, then it restarts). Held over 30 s:
+      button SW1          D9 to GND (v0.14.2). Click: restart, like the reset button. Hold 3 s (one blink), let go:
+                          FAST readings for 5 minutes. Hold 10 s (two blinks), let go: factory reset, which forgets
+                          the hub link and keeps the calibration (three blinks, then it restarts). Held over 30 s:
                           taken as stuck, nothing happens. Polled four times a second, not an interrupt: the core's
                           attachInterrupt() runs the GPIOTE in event mode, which costs about 11 uA all the time;
                           polling costs under 1 uA. The pin's SENSE latch catches a click shorter than the poll.
-      OSC_EN              D10, held low: the 24 MHz oscillator option (solder jumper JP2) is not used yet
+      OSC_EN              D10, held high: LOW powers the 24 MHz oscillator option (solder jumper JP2), not used yet
     Every reading carries soil EC (BTHome 0x56, uS/cm, bulk soil at the soil's own temperature) and soil
     temperature (0x58, 0.35 C steps). The cloud corrects EC to 25 C and for moisture; the node sends what it measures.
     v0.14.2: SW1 does three things by how long it is held (see "button SW1" above); it used to start FAST on a half-second press.
@@ -208,15 +241,22 @@
       I2C sensors  (LIGHT_I2C) SDA -> A4, SCL -> A5
 */
 
-static const char *FW_VERSION = "0.15.1";      // EVT1 builds report "0.15.0-evt1" (see fwText)
+static const char *FW_VERSION = "0.19.0";      // EVT1 builds report "0.15.0-evt1" (see fwText)
 
 // ---------------- board choice (v0.13) ----------------
 #define BOARD_PROTO    1                         // XIAO with a v2.0 capacitive probe and breakout sensors (wiring above)
 #define BOARD_EVT1     2                         // GROUNDWELL EVT1 circuit board (see "EVT1 board" in the header)
+#define BOARD_DVT1     3                         // GROUNDWELL DVT1 circuit board: Raytac MDBT50Q-1MV2 (same nRF52840, same pins), no flash chip
 #ifndef GW_BOARD
 #define GW_BOARD       BOARD_PROTO               // <-- change to BOARD_EVT1 for the EVT1 board (CI: -DGW_BOARD=BOARD_EVT1)
 #endif
-#define GW_EVT1 (GW_BOARD == BOARD_EVT1)
+#define GW_DVT1 (GW_BOARD == BOARD_DVT1)
+#define GW_EVT1 (GW_BOARD == BOARD_EVT1 || GW_DVT1)   // the soil, air, light and button circuits are the same on both
+#if GW_DVT1
+#define GW_BOARD_NAME "dvt1"
+#else
+#define GW_BOARD_NAME "evt1"
+#endif
 
 // ---------------- light sensor choice ----------------
 #define LIGHT_LDR      1                         // GL5539 photoresistor + DHT11, no I2C (the parts in hand)
@@ -242,7 +282,7 @@ static const char *FW_VERSION = "0.15.1";      // EVT1 builds report "0.15.0-evt
 #error "GroundwellNode builds for the Seeed XIAO nRF52840, or as a test node for the Arduino Nano ESP32"
 #endif
 #if GW_EVT1 && !GW_NRF52
-#error "The EVT1 board carries a XIAO nRF52840: build it for that board"
+#error "The EVT1 and DVT1 boards carry an nRF52840: build them for the XIAO nRF52840"
 #endif
 
 #if GW_NRF52
@@ -268,7 +308,9 @@ static uint32_t REPORT_MS       = 60000; // new reading every 60 s (soil changes
 static uint32_t FAST_REPORT_MS  = 5000;  // after a FAST command, for FAST_FOR_MS
 static uint32_t FAST_FOR_MS     = 300000;
 static uint16_t ADV_INTERVAL_MS = 250;   // within a burst, repeat the packet every 250 ms ...
-static uint8_t  ADV_BURST_S     = 6;     // ... for 6 s (~24 copies), then the radio sleeps
+static uint8_t  ADV_BURST_S     = 4;     // ... for 4 s (~16 copies), then the radio sleeps (v0.17.0, was 6 s)
+static const uint32_t DOOR_MS    = 10UL * 60 * 1000;   // a linked node takes a connection in one burst this often (v0.17.0) ...
+static const uint8_t  DOOR_S     = 6;                   // ... and that burst lasts at least this long
 static float    AIR_JUMP_C      = 3.0f;  // air readings that jump more than this from the last one ...
 static float    AIR_JUMP_RH     = 15.0f;
 static float    AIR_CONFIRM_C   = 1.5f;  // ... are held until the next reading lands within this of them
@@ -353,7 +395,7 @@ static const GwSet SETS[] = {
   {2,  "fast_s",          GWS_U32, &FAST_REPORT_MS,  1000, 2,       60,       5,                  GWS_INT},
   {3,  "fast_for_s",      GWS_U32, &FAST_FOR_MS,     1000, 30,      3600,     300,                GWS_INT},
   {4,  "adv_ms",          GWS_U16, &ADV_INTERVAL_MS, 1,    100,     1000,     250,                GWS_RADIO | GWS_INT},
-  {5,  "burst_s",         GWS_U8,  &ADV_BURST_S,     1,    3,       30,       6,                  GWS_RADIO | GWS_INT},
+  {5,  "burst_s",         GWS_U8,  &ADV_BURST_S,     1,    3,       30,       4,                  GWS_RADIO | GWS_INT},
   {6,  "tx_dbm",          GWS_I8,  &TX_POWER_DBM,    1,    -8,      8,        4,                  GWS_RADIO | GWS_INT},
   {7,  "window_s",        GWS_F32, &windowSet,       1,    60,      1800,     600,                GWS_BOOT | GWS_INT},
   {8,  "send",            GWS_U8,  &SEND_MASK,       1,    0,       31,       31,                 GWS_INT},
@@ -401,7 +443,7 @@ static const uint32_t SET_TRIAL_MS = 20UL * 60 * 1000;    // 5 readings and 20 m
 // ---------------- pins ----------------
 #if GW_EVT1
 // EVT1 pin map: D0 EC_SENSE, D1 NTC_SENSE, D2 MOIST_ADC, D3 MOIST_DRV, D4 SDA, D5 SCL,
-//               D6 EC_DRV_B, D7 EC_DRV_A, D8 NTC_PWR, D9 BTN, D10 OSC_EN (held low; JP2 oscillator option).
+//               D6 EC_DRV_B, D7 EC_DRV_A, D8 NTC_PWR, D9 BTN, D10 OSC_EN (held high; low powers the JP2 oscillator).
 static const int PIN_EC_SENSE  = A0;   // D0
 static const int PIN_NTC_SENSE = A1;   // D1
 static const int PIN_MOIST_ADC = A2;   // D2
@@ -412,7 +454,7 @@ static const int PIN_NTC_POWER = D8;
 static const int PIN_BUTTON    = D9;
 static const int PIN_CAP_AOUT  = A2;   // the shared capacitive code reads through readElectrode() on EVT1
 static const int PIN_CAP_POWER = D3;
-static const int PIN_OSC_EN    = D10;  // OSC_EN: held low. Never a DHT pin: the DHT code is compiled out on EVT1
+static const int PIN_OSC_EN    = D10;  // OSC_EN: held high (low powers the oscillator). Never a DHT pin: the DHT code is compiled out on EVT1
 static const int PIN_DHT       = D10;  // placeholder for the DHT object only; dht.begin() is never called on EVT1
 __attribute__((unused)) static const char *I2C_PINS = "D4/D5";
 #define OUTPUT_STRONG OUTPUT_H0H1
@@ -463,10 +505,11 @@ static uint32_t lastSentAt = 0;                       // for the dt= cadence che
 // Hub link (v0.10): the key the hub proved or set, kept in flash like the calibration (XIAO only)
 #if GW_NRF52
 static const char *KEY_FILE = "/gwkey.bin";
+__attribute__((unused)) static const char *VER_FILE = "/gwver.bin";   // the version the last start ran (v0.16.0)
 static const uint32_t KEY_MAGIC = 0x4B455931;        // "KEY1"
 struct KeyData { uint32_t magic; uint8_t key[16]; uint32_t check; };
 static uint8_t linkKey[16];
-static volatile bool keyDirty = false, authed = false;
+static volatile bool keyDirty = false, authed = false, keyFree = false;   // keyFree: asked to forget the key (v0.18.0)
 static uint8_t nonce[16];
 #endif
 static volatile bool keyOk = false;                  // stays false on the ESP32 test node: it never links
@@ -921,7 +964,7 @@ static bool readAirCycle(float &tempC, float &rh) {
   return ok;
 }
 
-#if GW_NRF52
+#if GW_NRF52 && !GW_DVT1
 // The XIAO nRF52840's 2 MB QSPI flash (P25Q16H) isn't used: calibration and the link key live in the nRF52's
 // own flash. Left alone it idles in standby at about 20 uA, more than the rest of the sleeping board. Send it
 // Deep Power-Down (0xB9) over plain SPI on its pins (P0.21 SCK, P0.25 CS, P0.20 IO0, P0.22 IO2/WP#,
@@ -1215,9 +1258,45 @@ static bool buttonLatched() { return false; }
 static void blink(int pin, int n) {                  // LEDs are active-low
   for (int i = 0; i < n; i++) { digitalWrite(pin, LOW); delay(120); digitalWrite(pin, HIGH); if (i + 1 < n) delay(120); }
 }
+#if GW_NRF52
+// A short flash (v0.19.0): the light costs a few mA, so 30 ms rather than a blink where it repeats on a coin cell.
+static void flash(int n) {
+  for (int i = 0; i < n; i++) { digitalWrite(LED_GREEN, LOW); delay(30); digitalWrite(LED_GREEN, HIGH); if (i + 1 < n) delay(150); }
+}
+// Waiting for a hub: no link key, and inside the window after a restart in which a hub may link it. A double flash every
+// 2 s, for 10 minutes at most: 18 s of light in all. Not while the button is held: its own blinks count then.
+static const uint32_t WAIT_FLASH_MS = 2000;
+static void waitingLight(bool held) {
+  static uint32_t last = 0;
+  if (keyOk || millis() >= DFU_WINDOW_MS || held || millis() - last < WAIT_FLASH_MS) return;
+  last = millis();
+  flash(2);
+}
+#endif
+// What the last start ran, in flash, so a start on a new version is known for what it is: an update that worked.
+static void sayStarted() {
+  char was[24] = "";
+  bool known = storeRead(VER_FILE, was, sizeof was);
+  was[sizeof was - 1] = 0;
+  bool updated = known ? strcmp(was, fwText) != 0 : keyOk;   // no record but linked: it came from a version before 0.16.0
+  if (!known || updated) storeWrite(VER_FILE, fwText, sizeof fwText);
+  if (updated) Serial.printf("Updated from %s to %s\n", known ? was : "an older version", fwText);
+  blink(LED_GREEN, updated ? 6 : 1);
+}
 // Click: restart, the same as the reset button (the 10-minute link and update window opens again).
 // Held 10 s: factory reset. The node forgets its hub (the link key) and restarts, so the next hub to reach it in the
 // 10 minutes links it. Its factory calibration stays: a node must ship, and stay, calibrated without a plant.
+// Leave USB long enough for the computer to notice (v0.17.2): then it finds the port again after the restart, as it
+// does after the reset button, where the bootloader waits 500 ms with USB off. On a coin cell there is no wait.
+static const uint32_t USB_GONE_MS = 600;
+static void leaveUsb() {
+#if GW_NRF52
+  if (!NRF_USBD->USBPULLUP) return;                  // not on USB
+  NRF_USBD->USBPULLUP = 0;                           // the computer sees the board unplugged
+  __DSB();
+  delay(USB_GONE_MS);
+#endif
+}
 static void buttonRestart(bool wipe) {
   if (wipe) {
 #if GW_NRF52
@@ -1226,12 +1305,13 @@ static void buttonRestart(bool wipe) {
 #endif
     storeRemove(SET_FILE);                           // v0.15.0: settings back to their defaults too
     Serial.println("Button held 10 s: factory reset (hub link and settings forgotten, calibration kept). Restarting.");
-    blink(LED_RED, 3);
+    blink(LED_GREEN, 3);
   } else {
     Serial.println("Button: restarting");
   }
   Serial.flush();
   delay(100);
+  leaveUsb();
 #if GW_NRF52
   NVIC_SystemReset();
 #else
@@ -1524,7 +1604,7 @@ static volatile bool setStageOpen = false, setApplyDirty = false, setKeepDirty =
 
 static const char *boardText() {
 #if GW_EVT1
-  return "evt1";
+  return "evt1";                                      // names the list of settings (tools/settings_catalog.py): DVT1 has the same one
 #elif GW_ESP32
   return "nano";
 #elif LIGHT_SENSOR == LIGHT_I2C
@@ -1907,7 +1987,7 @@ static void updateDiag() {
            (unsigned long)((fast ? FAST_REPORT_MS : REPORT_MS) / 1000), (unsigned long)connects, (unsigned long)authFails,
            (unsigned long)replyErrs);
 #if GW_EVT1
-  { size_t used = strlen(b); snprintf(b + used, sizeof b - used, ";brd=evt1;ecc=%d;cm=%lx", ecCalOk ? 1 : 0, (unsigned long)calMask()); }
+  { size_t used = strlen(b); snprintf(b + used, sizeof b - used, ";brd=" GW_BOARD_NAME ";ecc=%d;cm=%lx", ecCalOk ? 1 : 0, (unsigned long)calMask()); }
 #endif
   gwDiag.write(b);
 }
@@ -1954,7 +2034,12 @@ static void authWriteCb(uint16_t conn, BLECharacteristic *, ble_gatts_evt_write_
 // that had just restarted, so a neighbour's hub could take it over. A node is freed by its factory reset (SW1 held 10 s).
 static void keyWriteCb(uint16_t conn, BLECharacteristic *, ble_gatts_evt_write_t *r) {
   bool ok = plainWrite(r) && r->len == 16 && (authed || (!keyOk && dfuWindowOpen()));
-  if (ok) {
+  bool none = ok;
+  for (int i = 0; none && i < 16; i++) if (r->data[i]) none = false;
+  if (none) {                                        // v0.18.0: no key at all. Only the hub that proved ours may say so
+    ok = authed;
+    if (ok) { keyFree = true; xSemaphoreGive(wakeSem); }
+  } else if (ok) {
     memcpy(linkKey, r->data, 16);
     keyOk = true;
     keyDirty = true;                                 // saved to flash by the main loop, woken right away
@@ -2002,10 +2087,15 @@ static void setWriteCb(uint16_t conn, BLECharacteristic *, ble_gatts_evt_write_t
 
 static void updateSetChar() { char b[400]; setText(b, sizeof b); gwSet.write(b); }
 
-static void connectCb(uint16_t) { authed = false; connects++; newNonce(); updateInfo(); updateDiag(); }
-static void disconnectCb(uint16_t, uint8_t) { authed = false; newNonce(); }
+static uint16_t connHdl = 0;
+static volatile uint32_t connAt = 0;                 // when the connection open now began (0 = none)
+static volatile uint32_t hubInAt = 0;                // when a hub last proved the link key
+static void connectCb(uint16_t h) { authed = false; connects++; connHdl = h; connAt = millis() | 1; newNonce(); updateInfo(); updateDiag(); }
+static void disconnectCb(uint16_t, uint8_t) { if (authed) hubInAt = millis() | 1; authed = false; connAt = 0; newNonce(); }
 
 static void serviceLink() {
+  // v0.17.0: a connection costs far more than sleep. Without the link key: 15 s, with it: a minute.
+  if (keyOk && connAt && millis() - connAt > (authed ? 60000UL : 15000UL)) { connAt = 0; Bluefruit.disconnect(connHdl); }
   if (setApplyDirty) {                               // a commit from the hub (v0.15.0)
     if (setErr[0]) { setSave(); Serial.printf("Settings v%u from the hub refused: %s\n", setRec.errVer, setErr); }
     else {
@@ -2017,9 +2107,22 @@ static void serviceLink() {
     updateSetChar();
   }
   if (setKeepDirty) { setKeepDirty = false; setKeep(); updateSetChar(); }
+  if (keyFree) {                                     // v0.18.0: back to signup, asked for by its own hub
+    delay(300);                                      // its answer goes out first
+    storeRemove(KEY_FILE);
+    storeRemove(SET_FILE);
+    Serial.println("Factory reset from the hub: hub link and settings forgotten, calibration kept. Restarting.");
+    Serial.flush();
+    delay(100);
+    NVIC_SystemReset();
+  }
   if (!keyDirty) return;
   keyDirty = false;
-  Serial.println(saveKey() ? "Linked to a hub (link key saved)" : "Link key couldn't be saved");
+  bool saved = saveKey();
+  Serial.println(saved ? "Linked to a hub (link key saved)" : "Link key couldn't be saved");
+#if GW_EVT1
+  if (saved) blink(LED_GREEN, 3);                    // v0.16.0: paired
+#endif
 }
 
 // Same service and behavior as Bluefruit's BLEDfu (legacy DFU, buttonless start), with one change: the start
@@ -2118,26 +2221,46 @@ static void beginLinkServices() {
   updateSetChar();
 }
 
+// ---- link door (host-tested: tools/link_door_test.cpp) ----
+// Does this burst take a connection? Not linked, or within 10 minutes of a restart or of its hub being in: yes. On
+// trial or FAST: yes. Else once every DOOR_MS (every burst, when readings are further apart than that).
+static bool linkDoor(bool linked, bool window, bool busy, uint32_t sinceHub, uint32_t sinceDoor, uint32_t reportMs) {
+  if (!linked || window || busy || sinceHub < DOOR_MS) return true;
+  return sinceDoor >= DOOR_MS - (reportMs < DOOR_MS ? reportMs / 2 : DOOR_MS);
+}
+// ---- end link door ----
+
 static void advertise(const uint8_t *svc, uint8_t len) {
-  // Every burst accepts a connection (v0.10), so the hub can check and update the node; what a connection
-  // may do is decided by the link key and the window after a reset. In that window the node advertises
-  // continuously, for phones. While connected, the reading still goes out as a non-connectable burst.
-  updateInfo();
-  updateDiag();
-  bool connectable = Bluefruit.connected() == 0;
-  bool continuous = connectable && dfuWindowOpen();
+  // A node no hub has linked: every burst takes a connection, and in the window after a reset it advertises
+  // continuously, for a hub or a phone. A linked node (v0.17.0) opens a door now and then (linkDoor); what a
+  // connection may do is decided by the link key. While connected, the reading goes out as a non-connectable burst.
+  static uint32_t lastDoor = 0;
+  uint32_t now = millis();
+  bool fast = fastUntil && (int32_t)(fastUntil - now) > 0;
+  bool door = linkDoor(keyOk, dfuWindowOpen(), setRec.trial || fast, hubInAt ? now - hubInAt : UINT32_MAX, lastDoor ? now - lastDoor : UINT32_MAX, REPORT_MS);
+  bool connectable = Bluefruit.connected() == 0 && door;
+  bool continuous = connectable && !keyOk && dfuWindowOpen();
+  if (connectable) { lastDoor = now | 1; updateInfo(); updateDiag(); }   // what a connection reads
   Bluefruit.Advertising.stop();
   Bluefruit.Advertising.clearData();
   Bluefruit.ScanResponse.clearData();
   Bluefruit.Advertising.addFlags(BLE_GAP_ADV_FLAGS_LE_ONLY_GENERAL_DISC_MODE);
   Bluefruit.Advertising.addData(BLE_GAP_AD_TYPE_SERVICE_DATA, svc, len);
-  if (connectable) Bluefruit.ScanResponse.addName();    // "GW"
+  Bluefruit.ScanResponse.addName();                     // "GW", also when it takes no connection (see below)
 
   Bluefruit.Advertising.setType(connectable ? BLE_GAP_ADV_TYPE_CONNECTABLE_SCANNABLE_UNDIRECTED
-                                            : BLE_GAP_ADV_TYPE_NONCONNECTABLE_NONSCANNABLE_UNDIRECTED);
+                                            : BLE_GAP_ADV_TYPE_NONCONNECTABLE_SCANNABLE_UNDIRECTED);
+  // Scannable on purpose (v0.17.1): the library always attaches a scan response, and the radio refuses one on the
+  // non-scannable type. In 0.17.0 start() failed for that, unseen, and nine readings in ten were never sent.
   Bluefruit.Advertising.setInterval(ADV_INTERVAL_MS * 1000 / 625, ADV_INTERVAL_MS * 1000 / 625);
   Bluefruit.Advertising.restartOnDisconnect(false);
-  Bluefruit.Advertising.start(continuous ? 0 : ADV_BURST_S);    // 0 = until the next reading replaces it
+  uint8_t secs = connectable && ADV_BURST_S < DOOR_S ? DOOR_S : ADV_BURST_S;
+  Bluefruit.Advertising.setFastTimeout(secs);                   // else the slow phase adds to it (v0.13.5)
+  if (!Bluefruit.Advertising.start(continuous ? 0 : secs)) {    // 0 = until the next reading replaces it
+    Serial.println("Broadcast refused by the radio: sending it as a connectable one");
+    Bluefruit.Advertising.setType(BLE_GAP_ADV_TYPE_CONNECTABLE_SCANNABLE_UNDIRECTED);
+    Bluefruit.Advertising.start(secs);
+  }
 }
 
 #else  // GW_ESP32: Arduino Nano ESP32 test node
@@ -2188,13 +2311,13 @@ static void serviceBurst() {
 
 void setup() {
   Serial.begin(115200);
-  snprintf(fwText, sizeof fwText, "%s%s", FW_VERSION, GW_EVT1 ? "-evt1" : "");
+  snprintf(fwText, sizeof fwText, "%s%s", FW_VERSION, GW_EVT1 ? "-" GW_BOARD_NAME : "");
 
   pinMode(LED_RED, OUTPUT);   digitalWrite(LED_RED, HIGH);    // LEDs are active-low: off
   pinMode(LED_GREEN, OUTPUT); digitalWrite(LED_GREEN, HIGH);
   pinMode(LED_BLUE, OUTPUT);  digitalWrite(LED_BLUE, HIGH);
 
-#if GW_NRF52
+#if GW_NRF52 && !GW_DVT1                             // the Raytac module has no flash chip
   flashSleep();                                      // the unused QSPI flash chip: about 20 uA saved (v0.13)
 #endif
   pinMode(PIN_CAP_POWER, OUTPUT_STRONG);             // the probe pulls a few mA (EVT1: the electrode drive, D3)
@@ -2203,7 +2326,7 @@ void setup() {
   pinMode(PIN_EC_DRV_A, OUTPUT);  digitalWrite(PIN_EC_DRV_A, LOW);   // both low: no current through the pads
   pinMode(PIN_EC_DRV_B, OUTPUT);  digitalWrite(PIN_EC_DRV_B, LOW);
   pinMode(PIN_NTC_POWER, OUTPUT); digitalWrite(PIN_NTC_POWER, LOW);
-  pinMode(PIN_OSC_EN, OUTPUT);    digitalWrite(PIN_OSC_EN, LOW);     // the oscillator option stays off
+  digitalWrite(PIN_OSC_EN, HIGH); pinMode(PIN_OSC_EN, OUTPUT);       // off: Q1 is a P-FET, so low would power it (v0.19.0)
   buttonBegin();                                    // SW1, with its SENSE latch
 #else
   pinMode(PIN_DHT_POWER, OUTPUT_STRONG);             // DHT11 VCC on D3 (v0.13): up to 2.5 mA while measuring
@@ -2263,6 +2386,9 @@ void setup() {
   char mac[18];
   addrText(mac);
   Serial.printf("GROUNDWELL node fw %s  address %s\n", fwText, mac);
+#if GW_EVT1
+  sayStarted();                                      // green: 1 blink started, 6 on a new firmware (v0.16.0)
+#endif
 #if GW_NRF52
   Serial.printf("Hub link: %s\n", keyOk ? "linked" : "not linked yet (a hub links it within 10 minutes of a reset)");
   if (DFU_WINDOW_MS) Serial.printf("Bluetooth updates open for %lu min: nRF Connect > \"GW\" > DFU\n", (unsigned long)(DFU_WINDOW_MS / 60000));
@@ -2365,6 +2491,9 @@ void loop() {
   // one took. The wait is a loop on the clock, so it can't end early, and it answers serial commands.
   uint32_t every = (fastUntil && (int32_t)(fastUntil - millis()) > 0) ? FAST_REPORT_MS : REPORT_MS;
   nextAt += every;
+#if GW_EVT1 && GW_NRF52
+  if (every == FAST_REPORT_MS && fastUntil) flash(1);   // fast readings: a flash after each (v0.19.0), once the light is read
+#endif
   if ((int32_t)(millis() - nextAt) >= 0) nextAt = millis() + every;       // fell behind (a 10 s calibration, say)
   while ((int32_t)(nextAt - millis()) > 0) {
     serviceSerial();
@@ -2375,9 +2504,12 @@ void loop() {
     }
 #if GW_EVT1
     {                                                // SW1 (v0.14.2): click, hold 3 s, hold 10 s (see BtnState)
+#if GW_NRF52
+      waitingLight(btn.held);
+#endif
       BtnEvent e = btn.step(digitalRead(PIN_BUTTON) == LOW, buttonLatched(), millis());
-      if (e == BTN_MARK_HOLD) blink(LED_BLUE, 1);    // 3 s: let go now for fast readings
-      else if (e == BTN_MARK_LONG) blink(LED_RED, 1);// 10 s: let go now for a factory reset
+      if (e == BTN_MARK_HOLD) blink(LED_GREEN, 1);   // 3 s: let go now for fast readings
+      else if (e == BTN_MARK_LONG) blink(LED_GREEN, 2);// 10 s: let go now for a factory reset
       else if (e == BTN_CLICK) buttonRestart(false);
       else if (e == BTN_LONG) buttonRestart(true);
       else if (e == BTN_HOLD) {

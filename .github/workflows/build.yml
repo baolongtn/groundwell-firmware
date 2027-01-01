@@ -18,7 +18,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Host tests (settings, link key HMAC, node update protocol, hub web update check, event records, signed releases, packets, hub packet handling, sensor, soil and calibration math, case button, EVT1 station logic, hub provisioning, hotspot password, setup page and network list)
+      - name: Host tests (settings, link key HMAC, node update protocol, hub web update check, event records, signed releases, packets, hub packet handling, sensor, soil and calibration math, case button, status light, EVT1 station logic, hub provisioning, hotspot password, setup page and network list)
         run: |
           sudo apt-get install -y -qq libmbedtls-dev > /dev/null   # the hub's signature check, built against mbedtls
           set -e   # every line below must pass (v0.16.0: "g++ ... && ./test" let a test that didn't compile pass the build)
@@ -63,9 +63,19 @@ jobs:
           pip install pyserial
           python3 evt1_station_test.py
           python3 provision_hub_test.py
+          python3 hub_boot_test.py
           python3 -c "s=open('../hub/GroundwellHub/GroundwellHub.ino').read(); a=s.index('// ---- hotspot password'); b=s.index('// ---- end hotspot password'); open('hub_hotspot.inc','w').write(s[a:b])"
           g++ -std=c++17 -Wall -o /tmp/hotspotpw hotspot_pw_test.cpp -lmbedcrypto
           /tmp/hotspotpw
+          python3 -c "s=open('../node/GroundwellNode/GroundwellNode.ino').read(); a=s.index('// ---- link door'); b=s.index('// ---- end link door'); open('link_door.inc','w').write(s[a:b])"
+          g++ -std=c++17 -Wall -o /tmp/door link_door_test.cpp
+          /tmp/door
+          python3 -c "s=open('../hub/GroundwellHub/GroundwellHub.ino').read(); a=s.index('// ---- cloud fetch'); b=s.index('// ---- end cloud fetch'); open('cloud_fetch.inc','w').write(s[a:b])"
+          g++ -std=c++17 -Wall -o /tmp/fetch fetch_test.cpp
+          /tmp/fetch
+          python3 -c "s=open('../hub/GroundwellHub/GroundwellHub.ino').read(); a=s.index('// ---- status light (host'); b=s.index('// ---- end status light'); open('hub_led.inc','w').write(s[a:b])"
+          g++ -std=c++17 -Wall -Wextra -o /tmp/led led_test.cpp
+          /tmp/led
           node setup_page_test.mjs
           python3 setup_picker_test.py
           python3 -c "s=open('../hub/GroundwellHub/local_sensors.h').read(); a=s.index('static float airTOff = 0;'); b=s.index('static void lsBegin('); open('hub_air.inc','w').write(s[a:b])"
@@ -114,6 +124,18 @@ jobs:
           test -f build/node-evt1/GroundwellNode.ino.zip
           python3 uf2conv.py -c -f 0xADA52840 -o build/node-evt1/GroundwellNode-evt1.uf2 build/node-evt1/GroundwellNode.ino.hex
           cp build/node-evt1/GroundwellNode.ino.zip build/node-evt1/GroundwellNode-evt1.zip
+
+      - name: Build node for the DVT1 board (Raytac MDBT50Q-1MV2)
+        run: |
+          # The same nRF52840 and pins as the XIAO, so the XIAO's board package builds it. Its version ends in -dvt1.
+          # It goes out in the same release as EVT1's (node-fw-dvt1.bin): each hub gives each node the build for its board.
+          arduino-cli compile --warnings default --fqbn Seeeduino:nrf52:xiaonRF52840 \
+            --build-property "compiler.cpp.extra_flags=-DGW_BOARD=BOARD_DVT1" \
+            --output-dir build/node-dvt1 node/GroundwellNode 2>&1 | tee build/node-dvt1.log
+          test -f build/node-dvt1/GroundwellNode.ino.zip
+          python3 uf2conv.py -c -f 0xADA52840 -o build/node-dvt1/GroundwellNode-dvt1.uf2 build/node-dvt1/GroundwellNode.ino.hex
+          cp build/node-dvt1/GroundwellNode.ino.zip build/node-dvt1/GroundwellNode-dvt1.zip
+          strings build/node-dvt1/GroundwellNode.ino.elf 2>/dev/null | grep -qx -- '-dvt1' || grep -aq -- '-dvt1' build/node-dvt1/GroundwellNode.ino.hex || echo "::notice::couldn't read the board name back from the DVT1 build"
 
       - name: Build node test variant (Arduino Nano ESP32)
         run: |
@@ -194,6 +216,7 @@ jobs:
             echo "| Hub app | $HUB | OTA slot holds $OTA_SLOT: $(( HUB * 100 / OTA_SLOT ))% of it, $(( OTA_SLOT - HUB )) bytes free |"
             echo "| Node app | $NODE | breadboard: flashed over USB or nRF Connect |"
             echo "| Node app, EVT1 board | $EVT1 | sent by the hub (node-fw.bin in the release) |"
+            echo "| Node app, DVT1 board | $(grep -oP 'Sketch uses \K[0-9]+' build/node-dvt1.log || echo "?") | sent by the hub (node-fw-dvt1.bin in the release) |"
             echo "| Node app, Arduino Nano ESP32 test node | $NANO | flashed over USB |"
             if [ -n "${HUB_FLAGS:-}" ]; then echo; echo "**Hub built with ${HUB_FLAGS}:** it didn't fit one update slot with its I2C sensors, so this build leaves them out (the capacitive probe, DHT11 and photoresistor still work)."; fi
           } >> "$GITHUB_STEP_SUMMARY"
@@ -204,16 +227,18 @@ jobs:
           FW_SIGNING_KEY: ${{ secrets.FW_SIGNING_KEY }}
         run: |
           if [ -z "$FW_SIGNING_KEY" ]; then echo "No FW_SIGNING_KEY: no signed release"; exit 0; fi
-          python3 tools/fw_sign.py release build/hub/GroundwellHub.ino.bin build/node-evt1/GroundwellNode.ino.zip build/release --board evt1
-          cp build/node-evt1/GroundwellNode-evt1.uf2 build/node-evt1/GroundwellNode-evt1.zip build/release/   # the same build, for USB and for a phone
+          python3 tools/fw_sign.py release build/hub/GroundwellHub.ino.bin build/node-evt1/GroundwellNode.ino.zip build/release --board evt1 --also dvt1=build/node-dvt1/GroundwellNode.ino.zip
+          cp build/node-evt1/GroundwellNode-evt1.uf2 build/node-evt1/GroundwellNode-evt1.zip build/node-dvt1/GroundwellNode-dvt1.uf2 build/node-dvt1/GroundwellNode-dvt1.zip build/release/   # the same builds, for USB and for a phone
+          python3 tools/hub_boot.py build/hub/GroundwellHub.ino.merged.bin build/hub/GroundwellHub.ino.bin build/release   # what a blank hub needs under its app (calibrate site)
           # The hub just built checks what was just signed, with the same code (fw_sign.h) and key
           (umask 077; printf '%s\n' "$FW_SIGNING_KEY" > /tmp/k.pem); openssl pkey -in /tmp/k.pem -pubout -outform DER > /tmp/key.der; rm -f /tmp/k.pem
           openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 2>/dev/null | openssl pkey -pubout -outform DER > /tmp/other.der
           python3 - <<'PY'
           import json, subprocess, sys
           r = json.load(open("build/release/release.json"))
-          sys.exit(subprocess.run(["/tmp/fw_sign_test", "/tmp/key.der", "/tmp/other.der", "build/release/GroundwellHub.ino.bin",
-                                   r["hub"]["ver"], r["hub"]["sig"], "build/release/node-fw.bin", r["node"]["ver"]]).returncode)
+          assert set(r["nodes"]) == {"evt1", "dvt1"}, r
+          sys.exit(max(subprocess.run(["/tmp/fw_sign_test", "/tmp/key.der", "/tmp/other.der", "build/release/GroundwellHub.ino.bin",
+                                       r["hub"]["ver"], r["hub"]["sig"], "build/release/" + n["file"], n["ver"]]).returncode for n in r["nodes"].values()))
           PY
           echo "## Signed release $(python3 -c "import json;print(json.load(open('build/release/release.json'))['tag'])")" >> "$GITHUB_STEP_SUMMARY"
 
@@ -235,6 +260,8 @@ jobs:
             build/node/GroundwellNode.uf2
             build/node-evt1/GroundwellNode-evt1.uf2
             build/node-evt1/GroundwellNode-evt1.zip
+            build/node-dvt1/GroundwellNode-dvt1.uf2
+            build/node-dvt1/GroundwellNode-dvt1.zip
             build/node-nano-esp32/GroundwellNode-nano-esp32.bin
             build/node-nano-esp32/GroundwellNode-nano-esp32.merged.bin
           if-no-files-found: warn
@@ -248,6 +275,7 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4                    # for RELEASE_NOTES.md
       - uses: actions/download-artifact@v4
         continue-on-error: true                      # no artifact: no FW_SIGNING_KEY, nothing to release
         with:
@@ -260,10 +288,16 @@ jobs:
           if [ ! -f release/release.json ]; then echo "::notice::No signed release (the FW_SIGNING_KEY secret isn't set): nothing published"; exit 0; fi
           TAG=$(python3 -c "import json;print(json.load(open('release/release.json'))['tag'])")
           if gh release view "$TAG" -R "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            # hub-boot.bin came after this release: add it once. Nothing that was published changes, and the app stays the signed one.
+            if ! gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' | grep -qx hub-boot.bin.sha256; then
+              gh release upload "$TAG" -R "$GITHUB_REPOSITORY" --clobber release/hub-boot.bin release/hub-boot.bin.sha256
+              echo "::notice::Added hub-boot.bin to release $TAG"
+            fi
             echo "::notice::Release $TAG already exists: bump the hub or node version to publish a new one"; exit 0
           fi
           HUB=$(python3 -c "import json;print(json.load(open('release/release.json'))['hub']['ver'])")
           NODE=$(python3 -c "import json;print(json.load(open('release/release.json'))['node']['ver'])")
-          printf 'Hub %s, node %s. Signed with the GROUNDWELL release key.\n\nInstall it from the cloud dashboard (Updates > Install). Without the cloud: upload GroundwellHub.ino.bin on the hub'"'"'s /update page, then node-fw.bin there too.\n\nNode firmware here is for the EVT1 board: node-fw.bin (from the hub), GroundwellNode-evt1.uf2 (USB: double-tap reset, coin cell out), GroundwellNode-evt1.zip (nRF Connect). Breadboard nodes are not updated by this release.\n' "$HUB" "$NODE" > notes.md
+          printf 'Hub %s, node %s. Signed with the GROUNDWELL release key.\n\nInstall it from the cloud dashboard (Updates > Install). Without the cloud: upload GroundwellHub.ino.bin on the hub'"'"'s /update page, then node-fw.bin there too.\n\nNode firmware for the EVT1 board: node-fw.bin (from the hub), GroundwellNode-evt1.uf2 (USB: double-tap reset, coin cell out), GroundwellNode-evt1.zip (nRF Connect). For the DVT1 board: node-fw-dvt1.bin, GroundwellNode-dvt1.uf2, GroundwellNode-dvt1.zip. It is built but not yet run on a DVT1 board, and a new Raytac module needs the XIAO nRF52840 bootloader loaded once over SWD first. Breadboard nodes are not updated by this release.\n' "$HUB" "$NODE" > notes-end.md
+          cat RELEASE_NOTES.md notes-end.md > notes.md
           gh release create "$TAG" -R "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "GROUNDWELL hub $HUB, node $NODE" \
-            --notes-file notes.md --latest release/release.json release/GroundwellHub.ino.bin release/node-fw.bin release/GroundwellNode-evt1.uf2 release/GroundwellNode-evt1.zip
+            --notes-file notes.md --latest release/release.json release/GroundwellHub.ino.bin release/node-fw.bin release/node-fw-dvt1.bin release/GroundwellNode-evt1.uf2 release/GroundwellNode-evt1.zip release/GroundwellNode-dvt1.uf2 release/GroundwellNode-dvt1.zip release/hub-boot.bin release/hub-boot.bin.sha256

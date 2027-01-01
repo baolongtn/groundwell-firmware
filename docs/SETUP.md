@@ -10,7 +10,9 @@
   LTR390 / VEML7700 / GL5539 light, LTR390 UV                                                air + light history, once a minute
 ```
 
-**Versions:** node firmware v0.14.0 (XIAO and the Nano ESP32 test node; EVT1 board: [EVT1.md](EVT1.md)), hub firmware v0.15.1 (updates from anywhere, from the cloud dashboard, section 6; the hub updates its nodes for you, section 6; diagnostics, event records and health checks, section 5; sensors on the hub, section 4b), cloud v0.9 (one new column, added automatically on first use; no migration step). The node reads light from the GL5539 photoresistor by default; set `LIGHT_SENSOR` to `LIGHT_I2C` in the node sketch for I2C sensors (section 1b).
+**Versions:** node firmware v0.19.0 (XIAO and the Nano ESP32 test node; EVT1 board: [EVT1.md](EVT1.md)), hub firmware v0.21.0 (updates from anywhere, from the cloud dashboard, section 6; the hub updates its nodes for you, section 6; diagnostics, event records and health checks, section 5; sensors on the hub, section 4b), cloud v0.9 (one new column, added automatically on first use; no migration step). The node reads light from the GL5539 photoresistor by default; set `LIGHT_SENSOR` to `LIGHT_I2C` in the node sketch for I2C sensors (section 1b).
+
+**The hub's address:** below, `plants.local` stands for a hub without an identity. A hub with one (every hub made on the admin site) answers at its own ID from hub 0.17.0: `http://gw-0001.local`.
 
 **New in v0.14.0 (hub, cloud, build): updates from anywhere**
 - **Install from the cloud dashboard.** Admin view > **Hub and updates** shows the hub's firmware, the node firmware it carries, each node's version and the newest release. **Install** asks the hub for it; the hub picks it up in its next upload (within a minute), from any network. Section 6.
@@ -356,7 +358,7 @@ The first v0.9.1 flash goes over USB. After that, updates go over Wi-Fi (section
 4. **Select the board** XIAO_ESP32C6, set **Tools > Partition Scheme > Huge APP (3MB No OTA/1MB SPIFFS)**, and **Upload**. The menu only sets the IDE's size check (the Default scheme allows 1.25 MB, too small for the hub). `partitions.csv` in the sketch folder replaces the layout with two 1.875 MB app slots, so the IDE's "Maximum is 3145728 bytes" overstates it: the real limit is 1,966,080 bytes, which the GitHub build checks. Names and calibration already on the hub survive the switch.
    - **No Arduino IDE?** Download the build from GitHub (repo > Actions > latest run > Artifacts) and flash `GroundwellHub.ino.merged.bin` at address 0 with Espressif's web flasher in Chrome. This is for a first flash only: `merged.bin` erases the hub's saved settings (Wi-Fi, node link key, identity). Update a hub that is set up on its `/update` page or from the cloud dashboard.
 5. **Settings:** open Serial Monitor (115200). With `secrets.h`, it prints the hub IP. Without it, it prints `Setup hotspot open`: on your phone, join **groundwell-setup-XXXX** (password `groundwell`) and the setup page opens (or browse to `http://192.168.4.1/setup`). Enter your Wi-Fi, the cloud URL, the ingest key and an **update password**, then Save.
-   - Optional: set an **update password** at `http://plants.local/setup` (under More settings). Updates from your own computer (`/update`, the Arduino IDE) stay off until you do; updates from the cloud dashboard work without it.
+   - Optional: set an **update password** at `http://plants.local/setup` (under More settings). Updates from your own computer (`/update`) stay off until you do; updates from the cloud dashboard work without it.
    - A hub for a customer is provisioned and set up differently: [HUB_SETUP.md](HUB_SETUP.md).
    - Every 10 s Serial Monitor prints each probe's value and each node's interval, and every 2 minutes (hub 0.15.6; every minute before) an `Upload N readings -> HTTP 200` line.
 
@@ -390,22 +392,24 @@ The hub can be a pot too. Wire a capacitive probe (and, if you like, a DHT11 and
    LDR leg 1 -- D7
    LDR leg 2 -- D2/A2 ---[1k]--- GND
    (optional I2C: SDA D4, SCL D5, 3V3, GND)
-   free: D3, D8, D9, D10
+   free: D3, D8, D9
 ```
 
 1. **Wire it** as above. Power stays USB-C. Use the TLC555 capacitive probe (an NE555 misbehaves at 3.3 V), and a 10 kOhm pull-up from DATA to 3V3 if your DHT11 is the bare 4-pin part.
-2. **Turn it on:** `http://plants.local/setup` > **Sensors wired to this hub**. Tick the capacitive probe (that switches the hub's sensors on), then what else you fitted: DHT11, photoresistor, I2C. Save; the hub restarts. I2C sensors are found at start, so restart the hub after adding one.
+2. **Turn it on:** `http://plants.local/setup` > **Sensors wired to this hub**. (The DHT11 and photoresistor rows need a hub built with `HUB_BREADBOARD=1` from 0.17.0.) Tick the capacitive probe (that switches the hub's sensors on), then what else you fitted: DHT11, photoresistor, I2C. Save; the hub restarts. I2C sensors are found at start, so restart the hub after adding one.
 3. **Factory-calibrate the probe** over USB, exactly like a node (section 2b): `python factory_cal.py --operator BN`. The script finds the hub and says `Hub ...`. Until then the card shows the raw count, and `/diag` says it isn't calibrated.
 4. **Check it:** Serial Monitor prints the same reading line as a node every 60 s (`#12 dt=60000ms  capacitive 2283 =  49.9%  air 23.5 C 47%RH  light 9258 lux (adc 3108)  VDD 3.30 V`), and `/diag` shows a "Sensors wired to this hub" card and a row in the node table.
 
 - **Keep the air sensor away from the board.** The hub's ESP32 runs warm with Wi-Fi and Bluetooth on, a few degrees above the room. Put the DHT11 or SHT40 on a lead about 10 cm long, at leaf height, so it measures the plant's air and not the hub. The same goes for the hub's enclosure: let the sensor sit outside it.
 - **The light sensor** sees what the hub sees: put the photoresistor (or LTR390) on a lead at leaf height, facing up.
-- **Pins left free:** D3, D8, D9, D10 (a pump driver later, say). Keep Tools > **USB CDC On Boot** on **Enabled**, the default: with it off, the serial port moves onto D6 and D7.
+- **Pins left free:** D3, D8, D9 (a pump driver later, say). Not D10: from hub 0.21.0 it is the status light, high at rest. Keep Tools > **USB CDC On Boot** on **Enabled**, the default: with it off, the serial port moves onto D6 and D7.
 - **Firmware size:** with its sensors and the node firmware inside, the hub still fits one update slot. If a future node firmware grows too big, the GitHub build leaves the hub's I2C sensors out (`HUB_I2C_SENSORS 0`, about 30 KB) and says so in the size report; the capacitive probe, DHT11 and photoresistor keep working.
 
 ## 5. Use it
 
 ### Diagnostics: `http://plants.local/diag`
+
+**From hub 0.18.0 the dashboard and this page are one page**, at the hub's own address. Health says what is wrong and what to do, Nodes has each node's link, Log the event records, Details the raw numbers, Settings the hub's tunable values. `/diag` still opens it. The checks described below are the same ones.
 
 Admin view > **Diagnostics** (same password as `/update` once one is set). It refreshes every 2 seconds. From the top: what the hub is doing now, node updates and checks, health, event records, nodes, probes, then the detail cards.
 
@@ -590,6 +594,7 @@ Firmware files come from the GitHub build: every push to `groundwell-firmware` b
 |---|---|
 | `GroundwellHub.ino.bin` | Hub update over Wi-Fi (`/update`), and in each release |
 | `node-fw.bin` | Node firmware for the hub, signed (releases, and builds with the key): `/update` > Node firmware. The EVT1 build from node 0.15.1 on |
+| `node-fw-dvt1.bin` | The same for DVT1 nodes (hub 0.22.0 on). The hub keeps both and picks by the node's version ending |
 | `GroundwellHub.ino.merged.bin` | Hub first flash over USB with the web flasher (address 0). Erases the hub's saved settings |
 | `GroundwellHub-crashtest.bin` | Rollback test: a hub build that crashes 20 s after every boot |
 | `GroundwellNode.ino.zip` | Node update over Bluetooth (nRF Connect) |
@@ -599,12 +604,12 @@ Firmware files come from the GitHub build: every push to `groundwell-firmware` b
 ### Hub
 
 - **From a browser:** `http://plants.local/update` (user `admin`, your update password). Pick `GroundwellHub.ino.bin` and upload; it takes under a minute, then the hub restarts into it.
-- **A hub on v0.11.0 or older refuses every browser upload** ("That isn't a hub firmware file"), even the right file. Its file check looked at the wrong piece of the upload; v0.11.1 fixes it. Nothing gets written, so the hub is fine. Move such a hub to v0.11.1 once, from the Arduino IDE (below) or with `espota.py` from a Command Prompt, which sends the `.bin` the same way the IDE does:
+- **A hub on v0.11.0 or older refuses every browser upload** ("That isn't a hub firmware file"), even the right file. Its file check looked at the wrong piece of the upload; v0.11.1 fixes it. Nothing gets written, so the hub is fine. Move such a hub to v0.11.1 once, from the Arduino IDE or with `espota.py` from a Command Prompt, which sends the `.bin` the same way the IDE does:
   ```
   python "%LOCALAPPDATA%\Arduino15\packages\esp32\hardware\esp32\<version>\tools\espota.py" -i plants.local -a <update password> -f GroundwellHub.ino.bin -r
   ```
   If Windows Firewall asks about Python, allow it on private networks: the hub connects back to the PC to fetch the file. After that, browser updates work.
-- **From Arduino IDE:** the hub shows up under Tools > Port as a network port (`plants at 192.168.x.x`). Upload as usual; the IDE asks for the update password.
+- **From Arduino IDE over Wi-Fi:** gone in hub 0.17.0, to make room. Use `/update`, the admin site, or USB.
 - **Trial and rollback:** a new firmware runs on trial. If it crashes (or hangs for 60 s) 3 times before it has run 10 minutes, heard a node and had a cloud upload accepted, the hub goes back to the previous firmware on its own. `/update` shows how the last update went. Power cuts and the hub's own restarts don't count as crashes.
 - **Rollback test (worth doing once):** upload `GroundwellHub-crashtest.bin`. It boots, crashes 20 s later, three times, and about a minute and a half later the hub is back on the firmware it had before, with a note on `/update`.
 - **What gets rejected:** the merged file, node files and other chips' firmware (the Nano ESP32 node included) are refused before anything is written. A dropped upload changes nothing. The GitHub build feeds every file through the hub's actual check the way a browser sends it, in 1436-byte pieces (`tools/ota_check_test.cpp`).
@@ -618,6 +623,8 @@ The hub keeps a signed node firmware (`node-fw.bin`) in its spare update slot: f
 - **Linking (pairing):** a node only accepts updates from the hub it's linked to. A node with no key links in the **10 minutes after its power-up or a reset**, to a hub whose pairing is open, next to it. From hub 0.15.6 and node 0.14.2 a linked node keeps its hub through resets; see [HUB_SETUP.md](HUB_SETUP.md#pairing-a-sensor-hub-0156-node-0142). A bench hub that isn't provisioned keeps pairing open, so it links a new node by itself as before.
 - **Battery:** the hub only updates a node whose battery reads 2.7 V or more; otherwise the update waits.
 - **Where to watch:** `http://plants.local/diag` shows the update as a checklist, each step confirmed as it goes (section 5). `http://plants.local/update` has a **Nodes** table (firmware and status for each), and the Admin view of the dashboard shows the same on each card. Serial Monitor on the hub prints every step as an `EVR` line.
+- **When it starts:** from node 0.17.0 a linked node takes a connection every 10 minutes, so a check, a move or an update starts within that time. A click of the node's button makes it at once.
+- **What a node shows:** nothing while it updates, 2 to 3 minutes. Don't press its button. An EVT1 node on 0.16.0 or later blinks green 6 times when it starts on the new firmware.
 - **If an update fails,** the node goes back to its old firmware and the hub tries again later (10 minutes, then longer gaps), with the smaller packet size older bootloaders need. If a node doesn't come back at all, the hub looks for its bootloader and finishes the job. After 4 failures it says "flash it over USB".
 - **Nodes on v0.9.1** only accept connections in their 10-minute window. After the hub is on v0.10, press each one's reset button once; the hub updates it, then links it.
 - **The spare slot is shared.** A hub update writes it, so the node firmware is fetched again afterwards, and only once the hub's trial has passed: until then the slot holds the old hub firmware to go back to.

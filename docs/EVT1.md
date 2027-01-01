@@ -4,6 +4,12 @@ For the GROUNDWELL EVT1 board, rev 0.4 (XIAO nRF52840 Plus, CR2032, SHT40, VEML6
 
 Status when this was written (2026-12-06): firmware and the station script pass their host tests and compile in CI, but nothing has run on a real EVT1 board yet. Rev 0.4 is not ordered.
 
+## The easy way: the calibrate site
+
+**calibrate.groundwellgrows.com** (Chrome or Edge on a computer, admins only) does everything below over USB with no Python: flash, self-test, calibrate, a hub's serial and sticker, and pairing a kit. It sends the same commands and uses the same limits as `tools/evt1_station.py`, `factory_cal.py` and `provision_hub.py`, and keeps the record in the cloud instead of CSV files. Its code is in groundwell-cloud (`public/calibrate`, `src/bench.js`). **Change a limit or a reply line here and change it there too** (`public/calibrate/rules.js`). The Python tools stay as the fallback. It has not been tried on a real board yet (2026-12-31).
+
+It flashes a hub from the release's `GroundwellHub.ino.bin` plus `hub-boot.bin` (`tools/hub_boot.py`), and leaves the settings area alone unless you tick "Start clean".
+
 ## What you need
 
 | Item | For |
@@ -64,9 +70,11 @@ Commands on the node (serial, 115200): `SELFTEST`, `READ [n]` (raw and calibrate
 ## Behaviours worth knowing
 
 - One reading per sensor per wake. Soil EC and soil temperature are sent on every reading, not alternately.
-- The button is polled every 250 ms rather than interrupt driven (the core's GPIO interrupt costs about 11 uA asleep). The pin's SENSE latch catches a click shorter than the poll. Node 0.14.2: click restarts (like SW2); hold 3 s (blue blink) and let go for 5 minutes of fast readings; hold 10 s (red blink) and let go for a factory reset, which forgets the hub link and keeps every calibration (three red blinks, then a restart that opens the 10-minute link window). Held over 30 s: stuck, nothing happens. Bring-up check: click once with USB serial open and look for `Button: restarting` and the boot banner.
+- **Its radio (node 0.17.0):** linked, it takes a connection in one burst every 10 minutes, and in every burst for 10 minutes after a restart. Click SW1 when you don't want to wait.
+- **The light (node 0.19.0), green, dark in normal running:** 1 blink, it started. Double flash every 2 s, it waits for a hub (only without a link, for 10 minutes after a restart). 3 blinks, its hub linked it. 6 blinks, it started on new firmware. One flash every 5 s, fast readings. During a Bluetooth update it shows nothing for 2 to 3 minutes: leave the button alone.
+- The button is polled every 250 ms rather than interrupt driven (the core's GPIO interrupt costs about 11 uA asleep). The pin's SENSE latch catches a click shorter than the poll. Node 0.14.2: click restarts (like SW2; from node 0.17.2 and hub 0.19.2 the computer's serial port comes back by itself too. A double click does not open the bootloader: that stays on the XIAO's own button); hold 3 s (one blink) and let go for 5 minutes of fast readings; hold 10 s (two blinks) and let go for a factory reset, which forgets the hub link and keeps every calibration (three blinks, then a restart that opens the 10-minute link window). Held over 30 s: stuck, nothing happens. Bring-up check: click once with USB serial open and look for `Button: restarting` and the boot banner.
 - Light is skipped below 2.55 V supply (the VEML6030 needs 2.5 V). Expect light to drop out first as the coin cell ages.
-- D10 is the oscillator enable and is held low. DHT support is compiled out on EVT1.
+- D10 is the oscillator enable. **Low powers the 24 MHz oscillator** (Q1 is a P-FET), about 6 mA by the design figure, so it is held high. Firmware before node 0.19.0 and hub 0.21.0 held it low and ran the oscillator all the time: measure a board at JP1 before and after the update. DHT support is compiled out on EVT1.
 - Moisture count is supply dependent; `MOIST_VDD_SLOPE` is 0 until measured.
 
 ## Open items (do on the first boards)

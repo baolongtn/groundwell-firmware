@@ -15,6 +15,9 @@ static const uint32_t NFW_PAYLOAD_AT = 4096;       // where the payload sits in 
 // declares the sketch's functions at its top, before any type the sketch itself defines.
 typedef bool (*FwSink)(const uint8_t *d, size_t n, void *ctx);
 
+// A node build the hub hands out (the sketch's nfws). Here for the same reason.
+struct NodeFw { bool ok; char ver[16]; const uint8_t *bin, *dat; uint32_t binLen; uint16_t datLen; const char *from; };
+
 struct NodeFwHdr {
   char ver[16];
   uint32_t datLen, binLen;

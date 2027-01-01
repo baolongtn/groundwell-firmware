@@ -21,6 +21,16 @@ A provisioned hub keeps its identity through settings changes and firmware updat
    - If that page closed first (an iPhone closes the "sign in to network" page when the hotspot goes away), open app.groundwellgrows.com on the home Wi-Fi: it shows "Found GW-0001 on your Wi-Fi. Add it?" This works for an hour after setup, while the hub is unclaimed, and only if the phone reaches the internet over IPv4 like the hub. Otherwise, enter the code printed on the sticker.
 5. **Sensors.** A kit's sensors were paired with its hub at the factory (`provision_hub.py --pair`), so they just need their coin cells: their readings go to the app within a few minutes. To add a sensor later, see "Pairing a sensor" below.
 
+**The hub's light (hub 0.21.0)** is dark in normal running. It shows only when there is something to know. It is the XIAO's yellow LED, and on the hub's own board (rev 0.5) also a green one at the top of the case.
+
+| Light | Means |
+|---|---|
+| Slow blink, 1 s on and 1 s off | Your turn: the setup hotspot is open |
+| Fast blink | Busy, wait: joining the Wi-Fi, or installing an update on the hub or a sensor |
+| Double blink every 2 s | Listening for a new sensor ("Add a sensor" is open) |
+| Three quick blinks | It worked: on the Wi-Fi, or a sensor linked |
+| One long blink every 10 s | No Wi-Fi or internet for 10 minutes |
+
 The hub's button (BOOT on the XIAO, or the case button on the EVT1 board) does three things by how long it is held, and acts when it is let go (hub 0.15.6):
 
 | Press | Light | Does |
@@ -46,6 +56,7 @@ A sensor belongs to one hub, the one whose key it holds. Every hub in range hear
 
 - **A sensor pairs only when all of these hold:** it holds no key (new, or factory reset); it is in its 10-minute window after power-up or a click of its button; the hub's pairing is open; and it is next to the hub (signal -65 dBm or stronger, about an arm's length). So with several hubs nearby, the one you opened pairing on, and stand next to, gets it.
 - **Opening pairing:** in the app, Settings > Add a sensor (open for up to 10 minutes, reaches the hub at its next upload, within about 2 minutes; a hub with nothing to upload never hears it, so use `PAIR` there). At the factory or the bench: serial `PAIR [seconds]` (default 600, up to 900), `PAIR STOP` to close. A hub that isn't provisioned keeps pairing open all the time.
+- **Other hubs leave it alone (hub 0.18.0).** A hub connects to a node that isn't its own only to pair it, to take it over after Move on the admin site, or when asked to check it. It shows such a node as nearby and keeps no readings from it.
 - **A paired sensor stays paired** through restarts, battery changes and updates. No other hub can write its key or update it. To pair it with a different hub: hold its button 10 s (factory reset: it forgets its hub, keeps its calibration), then Add a sensor on the new hub. Or move it on the admin site (below), which needs no button.
 - **Hub status lines:** "not linked: Add a sensor in the app to pair it", "too far to pair (-78 dBm): bring it next to the hub", "linked to another hub: hold its button 10 s to free it, then Add a sensor".
 - **A hub flashed with `merged.bin`** gets a new key, so its old sensors no longer recognise it: hold each one's button 10 s and pair it again.
@@ -69,9 +80,9 @@ On the admin site, open the old hub, press **Move…** on the node, pick the new
 
 Every hub checks the cloud's certificate against Mozilla's root list (esp32 core 3.3.12 or later; `tlsCheck` in /diag says so). An older core still builds, without the check, and warns at compile time.
 
-A groundwell hub board reads its own sensors like a node (hub 0.15.4): moisture, soil EC and temperature, air and light. A hub that was never set up finds the board by itself and turns them on; on a hub that was, tick "This hub's own sensors" under More settings. Leave the breadboard options off on the board: they drive pins that the board wires to its soil circuit. Its air sensor reads warm, because the ESP32 next to it is always on: put a thermometer beside the hub for 30 minutes and enter how many °F warmer the hub reads under More settings (or `CAL AIRT <thermometer °C>` over USB). Humidity is corrected with it. Its moisture reads raw until calibrated: `CAL AIR` with the stake in air, then `CAL WATER` with it in water up to the soil line, over USB (or `tools/factory_cal.py`). Its readings go to the app as the hub's own pot.
+A groundwell hub board reads its own sensors like a node (hub 0.15.4): moisture, soil EC and temperature, air and light. A hub that was never set up finds the board by itself and turns them on; on a hub that was, tick "This hub's own sensors" under More settings. Leave the breadboard options off on the board: they drive pins that the board wires to its soil circuit. Hub 0.19.0 runs cooler, so set its air correction again after that update. Its air sensor reads warm, because the ESP32 next to it is always on: put a thermometer beside the hub for 30 minutes and enter how many °F warmer the hub reads under More settings (or `CAL AIRT <thermometer °C>` over USB). Humidity is corrected with it. Its moisture reads raw until calibrated: `CAL AIR` with the stake in air, then `CAL WATER` with it in water up to the soil line, over USB (or `tools/factory_cal.py`). Its readings go to the app as the hub's own pot.
 
-The hub's own page (`http://<hub address>/`, or `plants.local`) shows every reading: soil EC and temperature on each card, and an "All sensors" list of everything the hub hears, marked "in the app" or "not linked here".
+The hub's own page (`http://gw-0001.local/`, with the hub's own ID, from hub 0.17.0; before that `plants.local`) shows every reading: soil EC and temperature on each card, and an "All sensors" list of everything the hub hears, marked "in the app" or "not linked here".
 
 Any hub still shows every node it hears on its own pages. A neighbour's node may not take the last two of the hub's eight places, so a hub can always hear a new node of its own.
 
