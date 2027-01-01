@@ -49,6 +49,10 @@
   DVT1 (GW_BOARD = BOARD_DVT1): the same sketch for the DVT1 board (Raytac MDBT50Q-1MV2: the same nRF52840 and pins).
     Its version ends in "-dvt1", so a hub never puts an EVT1 build on it, or this one on an EVT1 node. No flash chip to put
     to sleep. The Raytac module comes blank: load the XIAO nRF52840 bootloader once over SWD. Not run on a board yet.
+  v0.20.0: double click SW1 to say "it's me". A long green glow, then for 2 minutes every reading carries BTHome's
+    "trigger" flag (device-info bit 2), starting with one sent at once, outside the schedule. Hub 0.23.0 tells the app,
+    which opens that plant and can send a notification. A single click still restarts, a moment later (BtnState waits
+    600 ms for a second click, polling every 20 ms meanwhile). Hold 3 s and 10 s are unchanged.
   v0.19.0 (EVT1): the 24 MHz oscillator is really off, and a light that shows when the node waits to be paired.
     - D10 was held low to keep the oscillator off. Low turns it ON (Q1 is a P-FET): about 6 mA all the time, by the
       board's design figure, which empties a CR2032 in about a day and a half. D10 now rests high.
@@ -106,7 +110,8 @@
       EC pads             two gold pads, driven alternately from D7 and D6 through a 10k reference and
                           two 1k resistors, read on A0. Equal time each way, so the pads never plate or drift.
       soil NTC            10k B3380 at the tip, powered from D8 through 10k, read on A1
-      button SW1          D9 to GND (v0.14.2). Click: restart, like the reset button. Hold 3 s (one blink), let go:
+      button SW1          D9 to GND (v0.14.2). Double click (v0.20.0): "it's me", a long glow, the app shows this
+                          plant. Click: restart, like the reset button. Hold 3 s (one blink), let go:
                           FAST readings for 5 minutes. Hold 10 s (two blinks), let go: factory reset, which forgets
                           the hub link and keeps the calibration (three blinks, then it restarts). Held over 30 s:
                           taken as stuck, nothing happens. Polled four times a second, not an interrupt: the core's
@@ -241,7 +246,7 @@
       I2C sensors  (LIGHT_I2C) SDA -> A4, SCL -> A5
 */
 
-static const char *FW_VERSION = "0.19.0";      // EVT1 builds report "0.15.0-evt1" (see fwText)
+static const char *FW_VERSION = "0.20.0";      // EVT1 builds report "0.15.0-evt1" (see fwText)
 
 // ---------------- board choice (v0.13) ----------------
 #define BOARD_PROTO    1                         // XIAO with a v2.0 capacitive probe and breakout sensors (wiring above)
@@ -494,6 +499,9 @@ static const char *airSrc = "dht11";
 __attribute__((unused)) static uint16_t ldrAdc = 0;           // last raw photoresistor reading, for the serial log
 
 static uint8_t packetId = 0;
+static uint32_t identUntil = 0;   // v0.20.0: a double click of SW1 said "it's me": readings carry the trigger flag until then
+static bool identNow = false;     // v0.20.0: take a reading now, outside the schedule, to say so at once
+static const uint32_t IDENT_MS = 120000;
 
 struct CalData { uint32_t magic; uint16_t air, water, version, check; };
 static const uint32_t CAL_MAGIC = 0x31435747;        // "GWC1"
@@ -1184,25 +1192,34 @@ static void calEc(unsigned refUs) {
 // Button SW1 (D9 to GND) is polled from the wait loop in loop(), four times a second (see the header).
 
 // ---- button press (host-tested: tools/button_test.cpp; the hub has a word-for-word copy) ----
-// One button, three actions, chosen by how long it is held and carried out when it is let go (v0.14.2, hub 0.15.6):
-//   click, under 3 s    BTN_CLICK   restart
+// One button, four actions, chosen by how long it is held and carried out when it is let go (v0.14.2, hub 0.15.6;
+// the double click from node 0.20.0, hub 0.23.0):
+//   click, under 3 s    BTN_CLICK   restart (after BTN_DOUBLE_MS, once it is clear no second click is coming)
+//   double click        BTN_DOUBLE  "it's me": the app shows which plant or hub this is
 //   held 3 to 10 s      BTN_HOLD    hub: open the setup hotspot; node: fast readings for 5 minutes
 //   held 10 s or more   BTN_LONG    factory reset
 // While it is held, step() returns BTN_MARK_HOLD once at 3 s and BTN_MARK_LONG once at 10 s, so the firmware can
 // blink and the person knows when to let go. Acting on release means passing 3 s on the way to 10 s does nothing.
 // A press held past 30 s is taken as a stuck or shorted button and does nothing when it ends, so a jammed case key
-// never wipes a hub. After any press the button is ignored for BTN_QUIET_MS, so contact bounce on release is never
-// read as a second click. clicked: a press came and went between two calls (the node's pin latch, which catches a
-// click shorter than its 250 ms poll); it counts only while the button is up and no press is being timed.
-enum BtnEvent : uint8_t { BTN_NONE, BTN_MARK_HOLD, BTN_MARK_LONG, BTN_CLICK, BTN_HOLD, BTN_LONG };
+// never wipes a hub. Contact bounce: after a click the button is ignored for BTN_QUIET_MS (short, so a second click
+// still counts); after a hold for BTN_QUIET_LONG_MS. clicked: a press came and went between two calls (the node's pin
+// latch, which catches a click shorter than its poll); it counts only while the button is up and no press is being
+// timed. A click waiting for its partner (pend) wants the caller to poll often: the node polls every 20 ms then.
+// A click followed by a hold is a hold: the waiting click is dropped.
+enum BtnEvent : uint8_t { BTN_NONE, BTN_MARK_HOLD, BTN_MARK_LONG, BTN_CLICK, BTN_HOLD, BTN_LONG, BTN_DOUBLE };
 static const uint32_t BTN_HOLD_MS = 3000, BTN_LONG_MS = 10000, BTN_STUCK_MS = 30000;
-static const uint32_t BTN_MIN_MS = 30, BTN_QUIET_MS = 400;
+static const uint32_t BTN_MIN_MS = 30, BTN_QUIET_MS = 60, BTN_QUIET_LONG_MS = 400, BTN_DOUBLE_MS = 600;
 // A member function, not a free one: the Arduino build writes prototypes for free functions above every type, and
 // "BtnEvent btnStep(...)" then fails to compile ("BtnEvent does not name a type").
 struct BtnState {                                   // zero it to start
-  bool held, ended; uint8_t marks; uint32_t since, endedAt;
+  bool held, ended, longEnd, pend; uint8_t marks; uint32_t since, endedAt, pendAt;
+  BtnEvent shortPress(uint32_t now) {               // a click ended: the first of two, or the second
+    if (pend && now - pendAt <= BTN_DOUBLE_MS) { pend = false; return BTN_DOUBLE; }
+    pend = true; pendAt = now;
+    return BTN_NONE;
+  }
   BtnEvent step(bool down, bool clicked, uint32_t now) {
-    bool quiet = ended && now - endedAt < BTN_QUIET_MS;
+    bool quiet = ended && now - endedAt < (longEnd ? BTN_QUIET_LONG_MS : BTN_QUIET_MS);
     if (down) {
       if (!held) {
         if (quiet) return BTN_NONE;                     // bounce just after the last press
@@ -1210,6 +1227,7 @@ struct BtnState {                                   // zero it to start
         return BTN_NONE;
       }
       uint32_t t = now - since;
+      if (t >= BTN_HOLD_MS) pend = false;               // a click, then a hold: the hold counts, not the click
       if (t >= BTN_STUCK_MS) return BTN_NONE;
       if (t >= BTN_LONG_MS && marks < 2) { marks = 2; return BTN_MARK_LONG; }
       if (t >= BTN_HOLD_MS && marks < 1) { marks = 1; return BTN_MARK_HOLD; }
@@ -1219,12 +1237,14 @@ struct BtnState {                                   // zero it to start
       held = false;
       ended = true; endedAt = now;
       uint32_t t = now - since;
+      longEnd = t >= BTN_HOLD_MS;
       if (t >= BTN_STUCK_MS) return BTN_NONE;
       if (t >= BTN_LONG_MS) return BTN_LONG;
       if (t >= BTN_HOLD_MS) return BTN_HOLD;
-      return t >= BTN_MIN_MS ? BTN_CLICK : BTN_NONE;    // shorter: a glitch on the line, not a press
+      return t >= BTN_MIN_MS ? shortPress(now) : BTN_NONE;   // shorter: a glitch on the line, not a press
     }
-    if (clicked && !quiet) { ended = true; endedAt = now; return BTN_CLICK; }
+    if (clicked && !quiet) { ended = true; endedAt = now; longEnd = false; return shortPress(now); }
+    if (pend && now - pendAt > BTN_DOUBLE_MS) { pend = false; return BTN_CLICK; }   // no second click came
     return BTN_NONE;
   }
 };
@@ -1263,6 +1283,14 @@ static void blink(int pin, int n) {                  // LEDs are active-low
 static void flash(int n) {
   for (int i = 0; i < n; i++) { digitalWrite(LED_GREEN, LOW); delay(30); digitalWrite(LED_GREEN, HIGH); if (i + 1 < n) delay(150); }
 }
+#endif
+// "It's me" (v0.20.0): one long glow, unlike any other pattern. 0.7 s of light, only when someone double clicks.
+static void glow() {
+#if GW_NRF52
+  digitalWrite(LED_GREEN, LOW); delay(700); digitalWrite(LED_GREEN, HIGH);
+#endif
+}
+#if GW_NRF52
 // Waiting for a hub: no link key, and inside the window after a restart in which a hub may link it. A double flash every
 // 2 s, for 10 minutes at most: 18 s of light in all. Not while the button is held: its own blinks count then.
 static const uint32_t WAIT_FLASH_MS = 2000;
@@ -2457,6 +2485,11 @@ void loop() {
     len = appendSoil(svc, len, (SEND_MASK & 8) != 0, ecWire(lastEcUs, ecCalOk), soilOk && (SEND_MASK & 16), soilC);   // top bit: not calibrated yet
   }
 #endif
+  // v0.20.0: "it's me". BTHome's device-info byte has a flag for a packet sent because something happened (bit 2,
+  // "trigger based"). Hubs before 0.23.0 ignore it; newer ones tell the app which plant this sensor is in.
+  bool ident = identUntil && (int32_t)(identUntil - millis()) > 0;
+  if (ident) svc[2] |= 0x04;
+  else identUntil = 0;
   advertise(svc, len);
   setAfterReading();                                 // v0.15.0: a change on trial goes back if the hub hasn't reached the node
   uint32_t now = millis(), dt = lastSentAt ? now - lastSentAt : 0;
@@ -2490,7 +2523,8 @@ void loop() {
   // Absolute schedule: the next reading is due REPORT_MS after the last one was due, however long this
   // one took. The wait is a loop on the clock, so it can't end early, and it answers serial commands.
   uint32_t every = (fastUntil && (int32_t)(fastUntil - millis()) > 0) ? FAST_REPORT_MS : REPORT_MS;
-  nextAt += every;
+  if (identNow) identNow = false;                    // the extra "it's me" reading: the schedule stays where it was,
+  else nextAt += every;                              // so the hub still finds the next reading at its usual moment
 #if GW_EVT1 && GW_NRF52
   if (every == FAST_REPORT_MS && fastUntil) flash(1);   // fast readings: a flash after each (v0.19.0), once the light is read
 #endif
@@ -2512,6 +2546,13 @@ void loop() {
       else if (e == BTN_MARK_LONG) blink(LED_GREEN, 2);// 10 s: let go now for a factory reset
       else if (e == BTN_CLICK) buttonRestart(false);
       else if (e == BTN_LONG) buttonRestart(true);
+      else if (e == BTN_DOUBLE) {                    // v0.20.0: "it's me" for 2 minutes, a reading now, a long glow
+        identUntil = (millis() + IDENT_MS) | 1;
+        identNow = true;
+        Serial.println("Button: double click, it's me (2 minutes)");
+        glow();
+        break;
+      }
       else if (e == BTN_HOLD) {
         fastUntil = millis() + FAST_FOR_MS;
         Serial.println("Button: FAST readings for 5 minutes");
@@ -2529,6 +2570,7 @@ void loop() {
     if ((int32_t)left <= 0) break;
 #if GW_EVT1
     uint32_t pollMs = Serial ? 50 : BUTTON_POLL_MS;   // the button is polled, so the CPU wakes four times a second at most
+    if (btn.held || btn.pend) pollMs = 20;            // ... but often while a click waits for a second one (v0.20.0)
     uint32_t wait = left > pollMs ? pollMs : left;
 #elif GW_NRF52
     uint32_t wait = Serial ? (left > 50 ? 50 : left) : left;

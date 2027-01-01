@@ -90,6 +90,9 @@ int main() {
   CHECK(parseBTHome(old, sizeof old, q) && q.hasBatt && q.batt == 100 && q.nCounts == 1);
   uint8_t v11[] = {0x40, 0x00, 0x05, 0x0C, 0xE4, 0x0C, 0x14, 0xD7, 0x11, 0x3D, 0x9C, 0x01};   // v0.11 node: moisture + rod count
   CHECK(parseBTHome(v11, sizeof v11, q) && q.hasMoist && q.nCounts == 1 && q.counts[0] == 412);   // still parses (rod card until it updates)
+  CHECK(parseBTHome(moi, sizeof moi, q) && !q.trigger);                                        // a normal reading
+  uint8_t me[] = {0x44, 0x00, 0x03, 0x14, 0xD7, 0x11};    // node 0.20.0 after a double click: trigger flag, same data
+  CHECK(parseBTHome(me, sizeof me, q) && q.trigger && q.hasMoist && fabsf(q.moist - 45.67f) < 0.006f);
   printf(fails ? "%d FAILURES\n" : "ALL PASS\n", fails);
   return fails ? 1 : 0;
 }

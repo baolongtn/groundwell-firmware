@@ -5,6 +5,7 @@
 #include <string.h>
 
 struct BTHomePacket {
+  bool     trigger;     // device-info bit 2, "trigger based": a GROUNDWELL node sets it for 2 minutes after a double click
   bool     hasPid;
   uint8_t  pid;
   bool     hasBatt;
@@ -36,6 +37,7 @@ static inline bool parseBTHome(const uint8_t *d, size_t n, BTHomePacket &p) {
   uint8_t info = d[0];
   if (info & 0x01) return false;               // encrypted: not supported here
   if ((info >> 5) != 2) return false;          // BTHome v2 only
+  p.trigger = (info & 0x04) != 0;
   size_t i = 1;
   while (i < n) {
     uint8_t id = d[i++];
