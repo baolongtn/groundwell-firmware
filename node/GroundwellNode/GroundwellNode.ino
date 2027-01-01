@@ -49,6 +49,7 @@
   DVT1 (GW_BOARD = BOARD_DVT1): the same sketch for the DVT1 board (Raytac MDBT50Q-1MV2: the same nRF52840 and pins).
     Its version ends in "-dvt1", so a hub never puts an EVT1 build on it, or this one on an EVT1 node. No flash chip to put
     to sleep. The Raytac module comes blank: load the XIAO nRF52840 bootloader once over SWD. Not run on a board yet.
+  v0.20.1: the serial log says when a double click's ping goes out ("Ping sent").
   v0.20.0: double click SW1 to say "it's me". A long green glow, then for 2 minutes every reading carries BTHome's
     "trigger" flag (device-info bit 2), starting with one sent at once, outside the schedule. Hub 0.23.0 tells the app,
     which opens that plant and can send a notification. A single click still restarts, a moment later (BtnState waits
@@ -246,7 +247,7 @@
       I2C sensors  (LIGHT_I2C) SDA -> A4, SCL -> A5
 */
 
-static const char *FW_VERSION = "0.20.0";      // EVT1 builds report "0.15.0-evt1" (see fwText)
+static const char *FW_VERSION = "0.20.1";      // EVT1 builds report "0.15.0-evt1" (see fwText)
 
 // ---------------- board choice (v0.13) ----------------
 #define BOARD_PROTO    1                         // XIAO with a v2.0 capacitive probe and breakout sensors (wiring above)
@@ -2491,6 +2492,7 @@ void loop() {
   if (ident) svc[2] |= 0x04;
   else identUntil = 0;
   advertise(svc, len);
+  if (ident && identNow) Serial.println("Ping sent to the hub (sent again with every reading for 2 minutes)");   // v0.20.1
   setAfterReading();                                 // v0.15.0: a change on trial goes back if the hub hasn't reached the node
   uint32_t now = millis(), dt = lastSentAt ? now - lastSentAt : 0;
   lastSentAt = now;
@@ -2549,7 +2551,7 @@ void loop() {
       else if (e == BTN_DOUBLE) {                    // v0.20.0: "it's me" for 2 minutes, a reading now, a long glow
         identUntil = (millis() + IDENT_MS) | 1;
         identNow = true;
-        Serial.println("Button: double click, it's me (2 minutes)");
+        Serial.println("Button: double click. Sending a ping");
         glow();
         break;
       }

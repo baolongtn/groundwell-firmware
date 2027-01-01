@@ -1,5 +1,7 @@
 /*
   GROUNDWELL hub
+  v0.23.1: a double click shows in the log. Its lines were ACTIVITY_LO, which the build leaves out (EVR_MIN_SEV): now
+    "Button: double click", "Node ...: ping heard", and "Ping sent to the cloud" once an upload with it was accepted.
   v0.23.0: "it's me". Double click a node's button (node 0.20.0) or the hub's own, and the app shows which plant or hub
     it is, and can send a notification.
     - A node's readings carry BTHome's trigger flag for 2 minutes after a double click. The first one heard is one press
@@ -325,9 +327,9 @@ static const size_t FW_PUBKEY_LEN = GW_FW_KEY ? sizeof FW_PUBKEY : 0;
   #define GW_CRASH_TEST 0      // 1 = rollback test build: crashes 20 s after every boot (the GitHub build makes one)
 #endif
 #if GW_CRASH_TEST
-  #define GW_FW_VERSION "0.23.0-crashtest"
+  #define GW_FW_VERSION "0.23.1-crashtest"
 #else
-  #define GW_FW_VERSION "0.23.0"
+  #define GW_FW_VERSION "0.23.1"
 #endif
 static const char *FW_VERSION = GW_FW_VERSION;
 // Optional secrets.h (git-ignored): WIFI_SSID, WIFI_PASS, CLOUD_URL, INGEST_KEY and optionally OTA_PASS.
@@ -829,7 +831,7 @@ static void handlePacket(const char *mac, int rssi, uint8_t addrType, bool conne
         n.pressTold = false;
         pressPending = true;
         n.fastAt = nowMs | 1;                             // listen for a while: its next readings come off the usual beat
-        evr(M_NODE, S_ACT_LO, "NODE_ITS_ME", "Node %s: double click, it's me", mac);
+        evr(M_NODE, S_ACT_HI, "NODE_ITS_ME", "Node %s: ping heard (its button was double clicked)", mac);
       }
       n.pressSeenAt = nowMs | 1;
     }
@@ -1861,10 +1863,10 @@ static void applyCloudDo(const String &resp) {
     bool left = false;
     xSemaphoreTake(lock, portMAX_DELAY);
     for (Node &n : nodes) if (n.used && n.pressAt && !n.pressTold) {
-      if ((int32_t)(pressSnapAt - n.pressAt) >= 0) n.pressTold = true; else left = true;
+      if ((int32_t)(pressSnapAt - n.pressAt) >= 0) { n.pressTold = true; evr(M_NODE, S_ACT_HI, "PING_SENT", "Ping sent to the cloud: node %s", n.mac); } else left = true;
     }
     xSemaphoreGive(lock);
-    if (hubPressAt && !hubPressTold) { if ((int32_t)(pressSnapAt - hubPressAt) >= 0) hubPressTold = true; else left = true; }
+    if (hubPressAt && !hubPressTold) { if ((int32_t)(pressSnapAt - hubPressAt) >= 0) { hubPressTold = true; evr(M_HUB, S_ACT_HI, "PING_SENT", "Ping sent to the cloud: this hub"); } else left = true; }
     pressPending = left;
   }
   int a = resp.indexOf("\"live\":");
@@ -4788,7 +4790,7 @@ void loop() {
     case BTN_CLICK:     buttonRestart(false); break;
     case BTN_DOUBLE:                                 // v0.23.0: "it's me": the app shows this hub
       hubPressAt = millis() | 1; hubPressTold = false; pressPending = true;
-      evr(M_HUB, S_ACT_LO, "HUB_ITS_ME", "Button: double click, it's me");
+      evr(M_HUB, S_ACT_HI, "HUB_ITS_ME", "Button: double click. Sending a ping");
       ledGlow();
       break;
     case BTN_HOLD:      openSetup(SETUP_OPEN_MS, "button"); break;

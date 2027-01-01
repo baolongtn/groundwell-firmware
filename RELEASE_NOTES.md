@@ -1,5 +1,9 @@
 ## What changed
 
+**Hub 0.23.1 and node 0.20.1: pings show in the serial log**
+- Double click a button and the log says so. Node: "Ping sent to the hub". Hub: "Ping sent to the cloud", once the cloud has accepted it. The hub also says "ping heard" for a node.
+- On hub 0.23.0 these lines were left out of the build, so a double click showed nothing in the hub's log.
+
 **Hub 0.23.0 and node 0.20.0: "it's me"**
 - Double click a sensor's button. It glows once, and the app opens that plant and can send you a notification. The hub's own button does the same for the hub.
 - In the app, "Which sensor is this?" makes the hub listen closely for 2 minutes, so the answer comes within seconds. Without it, it can take until the sensor's next reading, up to a minute.
