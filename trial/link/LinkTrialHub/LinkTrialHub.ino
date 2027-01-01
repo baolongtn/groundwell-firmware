@@ -216,24 +216,7 @@ static void backTick(uint32_t now) {
   backAt = 0; backNote = why; Serial.println(why);
 }
 
-static const char PAGE[] PROGMEM = R"PG(<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1"><title>groundwell link trial</title>
-<style>body{font:16px/1.45 system-ui,sans-serif;margin:0;background:#fff9f4;color:#3b2f24}main{max-width:860px;margin:auto;padding:18px}h1{font-size:22px;margin:0}h2{font-size:17px;margin:22px 0 6px}
-.c{background:#fff;border:1px solid #e9dccd;border-radius:8px;padding:14px;margin:12px 0}table{border-collapse:collapse;width:100%}th,td{text-align:right;padding:6px 8px;border-bottom:1px solid #f0e5d8}th:first-child,td:first-child{text-align:left}
-.v{font-size:18px;font-weight:600;margin:10px 0 2px}.s{color:#6d5d4c;font-size:14px}button,input,a.b{font:inherit;padding:8px 12px;border-radius:6px;border:1px solid #b9a78f;background:#fff;color:inherit;text-decoration:none}button{cursor:pointer}.g{color:#2f7a45}.r{color:#b0412a}.o{overflow-x:auto}</style>
-<main><h1>groundwell link trial</h1><p class=s>A test build. This hub reads no plants and sends nothing to the cloud while it runs.</p><p id=now class=s></p><div id=live></div>
-<div class=c><b>Moving the node?</b> <span class=s>Name the new spot. The counts so far are kept below and a new count starts.</span><p><input id=nm maxlength=19 placeholder="Kitchen, 2 walls"> <button id=sp>New spot</button></p></div>
-<div id=kept></div><p><a class=b href=/csv>Download the numbers</a> <button id=bk>Back to normal firmware</button></p><p id=msg class=s></p></main><script>
-const $=i=>document.getElementById(i),E=s=>String(s).replace(/[&<>"]/g,c=>'&#'+c.charCodeAt(0)+';'),P=c=>c[0]?(100*(c[0]-c[1])/c[0]).toFixed(1)+'%':'-';
-const sum=(a,b)=>[a[0]+b[0],a[1]+b[1],a[1]+b[1]?(a[2]*a[1]+b[2]*b[1])/(a[1]+b[1]):0,a[1]+b[1]?(a[3]*a[1]+b[3]*b[1])/(a[1]+b[1]):0];
-const V=['Not enough readings yet. Leave it about 6 hours per spot.','No clear difference.','Private loses fewer readings.','Private loses more readings.'],K=['s','','g','r'];
-function T(r){const R=(n,c)=>'<tr><td>'+n+'<td>'+c[0]+'<td>'+(c[0]-c[1])+'<td>'+P(c)+'<td>'+(c[1]?c[2].toFixed(1):'-')+'<td>'+(c[1]?Math.round(c[3])+' dBm':'-');const c=r.c;
-return'<div class=o><table><tr><th><th>Readings<th>Lost<th>Lost %<th>First copy heard<th>Signal'+R('<b>Bluetooth</b>',sum(c[0],c[1]))+R('<b>Private</b>',sum(c[2],c[3]))+R('Bluetooth, Wi-Fi quiet',c[0])+R('Private, Wi-Fi quiet',c[2])+R('Bluetooth, Wi-Fi busy',c[1])+R('Private, Wi-Fi busy',c[3])+'</table></div><p class="v '+K[r.v]+'">'+V[r.v]+'</p>'+(r.v?'<p class=s>Private minus Bluetooth: '+(r.d>0?'+':'')+r.d.toFixed(1)+' points, give or take '+r.m.toFixed(1)+'.</p>':'')}
-async function go(){try{const d=await(await fetch('/data',{cache:'no-store'})).json();if(d.note)$('msg').textContent=d.note;$('now').textContent=d.back?'Telling the node to go back to its normal firmware.':d.wait?'Waiting for the node to call. It calls every 15 minutes, or when you click its button.':'Now listening to '+['Bluetooth','private'][d.link]+', Wi-Fi '+(d.busy?'busy':'quiet')+', '+d.left+' s left in this turn. Hub Wi-Fi channel '+d.wch+', '+d.rssi+' dBm.';
-$('live').innerHTML=d.live.map(r=>'<div class=c><h2>Node '+E(r.node)+' at '+E(r.name)+'</h2><p class=s>'+r.mins+' min. Last heard '+r.ago+' s ago'+(r.held?', <b>'+r.held+' readings missed since then</b>':'')+'. Supply '+(r.mv/1000).toFixed(2)+' V.</p>'+T(r)+'</div>').join('')||'<div class=c>No node has joined yet.</div>';
-$('kept').innerHTML=d.kept.length?'<h2>Earlier spots</h2>'+d.kept.map(r=>'<details class=c><summary>'+E(r.name)+', node '+E(r.node)+', '+r.mins+' min: Bluetooth '+P(sum(r.c[0],r.c[1]))+', private '+P(sum(r.c[2],r.c[3]))+' lost</summary>'+T(r)+'</details>').join(''):''}catch(e){$('now').textContent='No answer from the hub. Trying again.'}}
-$('sp').onclick=async()=>{const n=$('nm').value.trim();if(!n){$('msg').textContent='Type a name for the new spot first.';return}await fetch('/spot',{method:'POST',body:new URLSearchParams({name:n})});$('nm').value='';go()};
-$('bk').onclick=async()=>{if(!confirm('Go back to the normal hub firmware? This clears the results on the hub. Download the numbers first.'))return;const r=await fetch('/back',{method:'POST'});$('msg').textContent=await r.text()};
-go();setInterval(go,20000)</script>)PG";
+#include "trial_page.h"
 
 // ---------------- start ----------------
 static void addRoutes() {
