@@ -173,6 +173,10 @@ int main() {
     char name[80]; snprintf(name, sizeof name, "same board %s / %s = %s", t.bundled, t.node[0] ? t.node : "(none)", t.want ? "yes" : "no");
     check(dfuSameBoard(t.bundled, t.node) == t.want, name);
   }
+  // Two builds in one release (hub v0.22.0): which one a node gets
+  check(dfuBoardSlot("0.19.0-dvt1") == 1 && dfuBoardSlot("0.19.0-dvt1;l=1") == 1 && dfuBoardSlot("1.0-dvt1") == 1, "DVT1 node: the DVT1 build");
+  check(dfuBoardSlot("0.19.0-evt1") == 0 && dfuBoardSlot("0.14.2") == 0 && dfuBoardSlot("") == 0 && dfuBoardSlot("?") == 0, "EVT1, breadboard, unknown: the first build");
+  check(dfuBoardSlot("0.19.0-dvt10") == 0 && dfuBoardSlot("0.19.0-dvt") == 0, "a name that only looks like DVT1 isn't");
   printf("%d of %d passed\n", total - fails, total);
   return fails ? 1 : 0;
 }

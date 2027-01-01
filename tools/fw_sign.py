@@ -4,11 +4,17 @@
   python tools/fw_sign.py keygen                      # a new release key, printed once (PEM): paste it into the
                                                       # firmware repo's secret FW_SIGNING_KEY, and keep no copy
   python tools/fw_sign.py pubkey                      # hub/GroundwellHub/fw_pubkey.h from FW_SIGNING_KEY (or --key FILE)
-  python tools/fw_sign.py release HUB.bin NODE.zip OUTDIR [--board evt1] [--node-ino PATH] [--hub-ino PATH]
+  python tools/fw_sign.py release HUB.bin NODE.zip OUTDIR [--board evt1] [--also dvt1=NODE2.zip]
+                                                      #        [--node-ino PATH] [--hub-ino PATH]
                                                       # OUTDIR/node-fw.bin and OUTDIR/release.json, signed
                                                       # --board: the board NODE.zip was built for. It ends the node
                                                       # version ("0.15.1-evt1"), as the node itself reports it; the
                                                       # hub only sends a build to nodes with the same ending
+                                                      # --also: a second board's build of the same node version, as
+                                                      # OUTDIR/node-fw-dvt1.bin. One release then serves both boards:
+                                                      # its tag leaves the board out (h0.22.0-n0.19.0), "node" in
+                                                      # release.json stays the first one (hubs before 0.22.0 know only
+                                                      # that), and "nodes" lists every board
 
 The key: ECDSA P-256. The private key lives only in the GitHub secret FW_SIGNING_KEY; the GitHub build signs each
 release with it and builds its public key into the hub (fw_pubkey.h, not committed). The hub installs only what that
@@ -121,19 +127,28 @@ def cmd_release(args):
     with Key(args[args.index("--key") + 1] if "--key" in args else None) as k:
         if not k.path: sys.exit("FW_SIGNING_KEY isn't set: nothing to sign with")
         hver, nver = version_of(hub_ino, "GW_FW_VERSION"), version_of(node_ino, "FW_VERSION")
-        if "--board" in args: nver += "-" + args[args.index("--board") + 1]
+        plain, board = nver, args[args.index("--board") + 1] if "--board" in args else ""
+        if board: nver += "-" + board
+        also = args[args.index("--also") + 1].split("=", 1) if "--also" in args else None
+        if also and (len(also) != 2 or not board or also[0] == board): sys.exit("--also takes BOARD=NODE.zip, another board than --board")
         if not VER_RE.match(nver): sys.exit(f"node version {nver} is too long or has odd characters")
         hub = open(hub_bin, "rb").read()
         hsha = hashlib.sha256(hub).hexdigest()
         bundle, nsha, dlen, blen = node_bundle(node_zip, nver, k)
         rel = {
-            "tag": f"h{hver}-n{nver}",
+            "tag": f"h{hver}-n{plain if also else nver}",
             "hub": {"ver": hver, "file": "GroundwellHub.ino.bin", "size": len(hub), "sha": hsha, "sig": k.sign(hub_msg(hver, len(hub), hsha)).hex()},
             "node": {"ver": nver, "file": "node-fw.bin", "size": len(bundle), "datLen": dlen, "binLen": blen, "sha": nsha},
             "key": hashlib.sha256(k.pub_der()).hexdigest()[:16],
             "commit": os.environ.get("GITHUB_SHA", ""),
         }
-    os.makedirs(out, exist_ok=True)
+        os.makedirs(out, exist_ok=True)
+        if also:
+            ver2, file2 = f"{plain}-{also[0]}", f"node-fw-{also[0]}.bin"
+            if not VER_RE.match(ver2): sys.exit(f"node version {ver2} is too long or has odd characters")
+            b2, sha2, dlen2, blen2 = node_bundle(also[1], ver2, k)
+            rel["nodes"] = {board: rel["node"], also[0]: {"ver": ver2, "file": file2, "size": len(b2), "datLen": dlen2, "binLen": blen2, "sha": sha2}}
+            open(os.path.join(out, file2), "wb").write(b2)
     open(os.path.join(out, "node-fw.bin"), "wb").write(bundle)
     open(os.path.join(out, "GroundwellHub.ino.bin"), "wb").write(hub)
     json.dump(rel, open(os.path.join(out, "release.json"), "w"), indent=1)

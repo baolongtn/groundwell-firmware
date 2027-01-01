@@ -594,6 +594,7 @@ Firmware files come from the GitHub build: every push to `groundwell-firmware` b
 |---|---|
 | `GroundwellHub.ino.bin` | Hub update over Wi-Fi (`/update`), and in each release |
 | `node-fw.bin` | Node firmware for the hub, signed (releases, and builds with the key): `/update` > Node firmware. The EVT1 build from node 0.15.1 on |
+| `node-fw-dvt1.bin` | The same for DVT1 nodes (hub 0.22.0 on). The hub keeps both and picks by the node's version ending |
 | `GroundwellHub.ino.merged.bin` | Hub first flash over USB with the web flasher (address 0). Erases the hub's saved settings |
 | `GroundwellHub-crashtest.bin` | Rollback test: a hub build that crashes 20 s after every boot |
 | `GroundwellNode.ino.zip` | Node update over Bluetooth (nRF Connect) |

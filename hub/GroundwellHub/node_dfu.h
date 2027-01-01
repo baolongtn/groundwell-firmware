@@ -161,6 +161,9 @@ static bool dfuSameBoard(const char *bundled, const char *node) {
   return (!*bundled || *bundled == ';') && (!*node || *node == ';');
 }
 
+// Which of the hub's two kept builds a version belongs to (hub v0.22.0): 1 for the DVT1 board, 0 for everything else.
+static int dfuBoardSlot(const char *ver) { return dfuSameBoard("-dvt1", ver) ? 1 : 0; }
+
 static int dfuVersionCompare(const char *a, const char *b) {
   for (int i = 0; i < 4; i++) {
     long x = 0, y = 0;
