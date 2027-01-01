@@ -1143,6 +1143,7 @@ static void handleLive() {
   j += ",\"fw\":\""; j += FW_VERSION; j += '"';
   j += ",\"trial\":"; j += trialActive ? "true" : "false";
   j += ",\"pin\":"; j += strlen(ADMIN_PIN) ? "true" : "false";
+  j += ",\"id\":\""; j += hubId; j += '"';
   j += ",\"lock\":"; j += cfg.otapw.length() ? "true" : "false";   // the page asks before it opens the password box (v0.18.0)
   j += ",\"rssi\":"; j += (int)WiFi.RSSI();
   j += ",\"ip\":\""; j += WiFi.localIP().toString();
@@ -2634,7 +2635,6 @@ static void handleUpdatePage() {
     shown++;
     b += "<tr><td>"; b += nodes[i].mac + 9; b += "</td><td>"; b += nodes[i].fw[0] ? nodes[i].fw : "?"; b += "</td><td>";
     if (nodes[i].local) b += "the hub's own sensors: part of the hub firmware";
-    else if (!nodes[i].connectable && !nodes[i].st[0]) b += "broadcast-only test node: the hub can't check or update it; flash it over USB";
     else b += htmlEsc(nodes[i].st[0] ? String(nodes[i].st) : String("not checked yet"));
     if (nodes[i].updating) { b += " ("; b += nodes[i].pct; b += "%)"; }
     b += "</td></tr>";
@@ -2978,7 +2978,7 @@ static void fwReport(String &b) {
   bool first = true;
   for (int i = 0; i < MAX_NODES; i++) {
     const Node &n = nodes[i];
-    if (!n.used || n.local || !n.connectable || !nodeToCloud(n)) continue;
+    if (!n.used || n.local || !nodeToCloud(n) || !(n.connectable || n.fw[0])) continue;   // most bursts take no connection (node 0.17.0)
     if (!first) b += ';';
     first = false;
     b += n.mac; b += '='; b += n.fw[0] ? n.fw : "?";
