@@ -108,7 +108,11 @@ static uint16_t adcRead(int pin) {
 // ---------------- groundwell hub board: soil (v0.15.4) ----------------
 // The EVT1 board's pins (see the node sketch): the same circuits, read by the ESP32-C6.
 static const int PIN_B_EC_SENSE = A0, PIN_B_NTC_SENSE = A1, PIN_B_MOIST_ADC = A2;   // D0, D1, D2
-static const int PIN_B_MOIST_DRV = D3, PIN_B_EC_DRV_B = D6, PIN_B_EC_DRV_A = D7, PIN_B_NTC_POWER = D8, PIN_B_OSC_EN = D10;
+static const int PIN_B_MOIST_DRV = D3, PIN_B_EC_DRV_B = D6, PIN_B_EC_DRV_A = D7, PIN_B_NTC_POWER = D8;
+// D10: the status light on the hub's own board (rev 0.5), the oscillator switch on EVT1 rev 0.4. Both are off when it is
+// high and on when it is low, so the hub sketch holds it high (ledBegin) and nothing here touches it.
+static const int PIN_B_LIGHT = D10;
+static volatile bool ledMute = false;                // true while the light sensor reads: the status light stays dark
 static const float    EC_R_REF        = 10000.0f;   // same values as the node sketch
 static const float    EC_R_SERIES     = 2000.0f;
 static uint8_t  EC_FLIPS        = 32;
@@ -694,7 +698,6 @@ static void lsBegin(uint8_t mask) {
     pinMode(PIN_B_EC_DRV_A, OUTPUT);  digitalWrite(PIN_B_EC_DRV_A, LOW);
     pinMode(PIN_B_EC_DRV_B, OUTPUT);  digitalWrite(PIN_B_EC_DRV_B, LOW);
     pinMode(PIN_B_NTC_POWER, OUTPUT); digitalWrite(PIN_B_NTC_POWER, LOW);
-    pinMode(PIN_B_OSC_EN, OUTPUT);    digitalWrite(PIN_B_OSC_EN, LOW);     // the 24 MHz oscillator option stays off
     analogReadResolution(12);
     analogSetAttenuation(ADC_11db);
     CAL_AIR_MIN = 1800; CAL_AIR_MAX = 4000; CAL_WATER_MIN = 200; CAL_WATER_MAX = 3200; CAL_SPAN_MIN = 400;   // EVT1 limits

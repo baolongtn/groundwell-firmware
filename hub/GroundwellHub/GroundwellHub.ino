@@ -1,5 +1,10 @@
 /*
   GROUNDWELL hub v0.16.0
+  v0.21.0: a status light, dark in normal running, and the board's oscillator really off.
+    - The light shows only when the hub wants something, is busy, or listens for a new sensor (ledPick, ledPattern).
+      It is the XIAO's yellow LED and, on the hub's own board (rev 0.5), a green one on D10 under the clear tip.
+    - D10 was held low to keep the 24 MHz oscillator off. On EVT1 rev 0.4 low turns it ON (Q1 is a P-FET): about
+      6 mA all the time. It now rests high: oscillator off on rev 0.4, light off on rev 0.5.
   v0.20.0: factory reset from the admin site.
     - "reset" in an upload reply: the hub says so in its next upload, then does what holding its button for 10 s does
       (forgets Wi-Fi and settings; identity, node links and calibration stay) and opens its setup hotspot.
@@ -306,9 +311,9 @@ static const size_t FW_PUBKEY_LEN = GW_FW_KEY ? sizeof FW_PUBKEY : 0;
   #define GW_CRASH_TEST 0      // 1 = rollback test build: crashes 20 s after every boot (the GitHub build makes one)
 #endif
 #if GW_CRASH_TEST
-  #define GW_FW_VERSION "0.20.0-crashtest"
+  #define GW_FW_VERSION "0.21.0-crashtest"
 #else
-  #define GW_FW_VERSION "0.20.0"
+  #define GW_FW_VERSION "0.21.0"
 #endif
 static const char *FW_VERSION = GW_FW_VERSION;
 // Optional secrets.h (git-ignored): WIFI_SSID, WIFI_PASS, CLOUD_URL, INGEST_KEY and optionally OTA_PASS.
@@ -2005,17 +2010,79 @@ struct BtnState {                                   // zero it to start
 };
 // ---- end button press ----
 
+// ---------------- status light (v0.21.0) ----------------
+// Dark in normal running. One colour, so the rhythm says what it is.
+// ---- status light (host-tested: tools/led_test.cpp) ----
+enum : uint8_t { LED_DARK, LED_BUSY, LED_WAIT, LED_LISTEN, LED_HELP };
+static const uint32_t LED_HELP_MS = 10UL * 60 * 1000;    // cut off this long before the light asks for help
+// installing: a firmware update, its own or a node's. joining: on its way onto Wi-Fi. asking: the setup hotspot is open
+// and waits for a person. pairing: "Add a sensor" is open. cutOffMs: how long Wi-Fi or the internet has been gone.
+static uint8_t ledPick(bool installing, bool joining, bool asking, bool pairing, uint32_t cutOffMs) {
+  if (installing || joining) return LED_BUSY;
+  if (asking) return LED_WAIT;
+  if (pairing) return LED_LISTEN;
+  return cutOffMs >= LED_HELP_MS ? LED_HELP : LED_DARK;
+}
+// Is the light on, t ms into this state?
+static bool ledPattern(uint8_t show, uint32_t t) {
+  switch (show) {
+    case LED_BUSY:   return t % 400 < 200;                                       // fast: working, wait for it
+    case LED_WAIT:   return t % 2000 < 1000;                                     // slow: your turn (setup hotspot open)
+    case LED_LISTEN: t %= 2000; return t < 120 || (t >= 300 && t < 420);         // double blink: listening for a new sensor
+    case LED_HELP:   return t % 10000 < 1000;                                    // one long blink every 10 s: cut off
+    default:         return false;
+  }
+}
+static const uint32_t LED_DONE_MS = 1000;
+static bool ledDone(uint32_t t) { return t < 720 && t % 240 < 120; }               // three quick blinks: it worked
+// ---- end status light ----
+// Both lights are active-low. D10 rests high: see v0.21.0 above.
+static volatile uint8_t ledShow = LED_DARK;
+static volatile bool ledOwn = false;                 // ledBlink() has the light
+static volatile uint32_t ledDoneAt = 0;
+static void ledWrite(bool on) {
+#ifdef LED_BUILTIN
+  digitalWrite(LED_BUILTIN, on ? LOW : HIGH);
+#endif
+  digitalWrite(PIN_B_LIGHT, on ? LOW : HIGH);
+}
+static void ledWorked() { ledDoneAt = millis() | 1; }
+static void ledTick(void *) {                        // every 40 ms, also while an upload or a download holds the loop
+  static uint8_t cur = LED_DARK;
+  static uint32_t at = 0;
+  static bool is = false;
+  uint32_t now = millis();
+  uint8_t want = otaBusy ? LED_BUSY : ledShow;
+  if (want != cur) { cur = want; at = now; }
+  if (ledOwn) { is = false; return; }
+  uint32_t d = ledDoneAt;
+  if (d && sinceMs(now, d) >= LED_DONE_MS) ledDoneAt = d = 0;
+  bool on = !ledMute && (d ? ledDone(sinceMs(now, d)) : ledPattern(cur, now - at));
+  if (on != is) { is = on; ledWrite(on); }
+}
+static void ledBegin() {
+  gpio_set_level((gpio_num_t)PIN_B_LIGHT, 1);        // high before it is an output: never a low pulse on D10 (GPIO18)
+  pinMode(PIN_B_LIGHT, OUTPUT);
+#ifdef LED_BUILTIN
+  pinMode(LED_BUILTIN, OUTPUT);
+#endif
+  ledWrite(false);
+  static esp_timer_handle_t h = nullptr;
+  esp_timer_create_args_t a = {};
+  a.callback = ledTick;
+  a.name = "gwled";
+  if (esp_timer_create(&a, &h) == ESP_OK) esp_timer_start_periodic(h, 40000);
+}
+
 // Restart and factory reset from the button (v0.15.6). Factory reset puts the hub back the way it left the factory:
 // it forgets the Wi-Fi, an unprovisioned hub's cloud settings and name, the own-sensors choice and every node setting
 // made on the hub page (names, dry/wet points, thresholds). It keeps what the factory put there: the identity on the
 // sticker (gwid), its node link key and linked nodes (a kit's nodes stay paired), the board's calibration (gwlocal)
 // and the update state (gwota). The setup hotspot opens on the next start, as on a new hub.
-static void ledBlink(int n) {
-#ifdef LED_BUILTIN
-  for (int i = 0; i < n; i++) { digitalWrite(LED_BUILTIN, LOW); delay(120); digitalWrite(LED_BUILTIN, HIGH); if (i + 1 < n) delay(120); }
-#else
-  (void)n;
-#endif
+static void ledBlink(int n) {                        // blocks: button feedback and "Blink"
+  ledOwn = true;
+  for (int i = 0; i < n; i++) { ledWrite(true); delay(120); ledWrite(false); if (i + 1 < n) delay(120); }
+  ledOwn = false;
 }
 static void factoryReset() {
   static const char *keys[] = {"ssid", "pass", "url", "key", "otapw", "hubid", "hubsens", "dorst"};
@@ -3636,6 +3703,7 @@ static uint32_t nodeCheck(int i, const char *mac, uint8_t type, float volt, bool
     if (proven) nodes[i].refused = 0;
     if (proven && !give) setSoon = nodeSettingsStep(i, gw, mac);   // v0.16.0
     if (proven && wrote) {                         // linked: update on a later connection, once the node has saved the key
+      ledWorked();                                 // three blinks here, and three on the node
       nodes[i].linkedAt = millis() | 1;
       nodeDisconnect();
       nodeStatus(i, "linked to this hub");
@@ -4334,7 +4402,10 @@ static void localReading() {
     if (airOk && board) airCorrect(tempC, rh);      // the hub warms its own air sensor (v0.15.4)
   }
   float lux = 0;
+  ledMute = true;                                  // the light sits beside the light sensor: dark while it reads (v0.21.0)
+  delay(50);                                       // longer than one tick of the light
   bool luxOk = board ? (vemlOk && vemlLux(lux)) : readLight(lux);
+  ledMute = false;
   float uvi = 0;
   bool uvOk = !board && readUV(uvi);
   float soilC = 0, ohms = -1;
@@ -4439,9 +4510,7 @@ void setup() {
   setLoad();                                       // v0.16.0: settings from the admin site, before Wi-Fi, Bluetooth and the sensors use them
   pinMode(SETUP_BTN_PIN, INPUT_PULLUP);
   pinMode(SETUP_BTN2_PIN, INPUT_PULLUP);
-#ifdef LED_BUILTIN
-  pinMode(LED_BUILTIN, OUTPUT); digitalWrite(LED_BUILTIN, HIGH);   // the XIAO's yellow LED, active-low: off (button feedback)
-#endif
+  ledBegin();                                      // the status light (v0.21.0), and D10 high: oscillator off on rev 0.4
 
 #if USE_EXTERNAL_ANTENNA
   pinMode(3, OUTPUT); digitalWrite(3, LOW);    // enable the RF switch
@@ -4537,6 +4606,7 @@ void loop() {
     evr(M_WIFI, S_ACT_HI, "WIFI_UP", "Wi-Fi up%s: %s, %s, channel %d, %d dBm, access point %s", down, WiFi.SSID().c_str(), WiFi.localIP().toString().c_str(),
              (int)WiFi.channel(), (int)WiFi.RSSI(), WiFi.BSSIDstr().c_str());
     Serial.printf("Dashboard: http://%s/  (http://%s.local/)\n", WiFi.localIP().toString().c_str(), hostNm);
+    if (!everConnected || setupSt == SETUP_TESTING) ledWorked();   // three blinks: it's on the Wi-Fi
     everConnected = true;
     wifiAuthFails = wifiJoinFails = 0;
     wifiFailReason = 0;
@@ -4549,6 +4619,17 @@ void loop() {
   }
   if (!connected && wasConnected) { wifiDownAt = now ? now : 1; evr(M_WIFI, S_WARN_HI, "WIFI_DOWN", "Wi-Fi down"); }
   wasConnected = connected;
+  {                                                // the status light (v0.21.0)
+    static uint32_t cutAt = 0;
+    bool cut = cfg.ssid.length() && everConnected && (!connected || (lastUploadCode < 0 && lastUploadCode != -100 && uploadFailStreak >= 3));
+    if (!cut) cutAt = 0; else if (!cutAt) cutAt = now | 1;
+    bool installing = false;
+    if (jobBusy) for (const Node &n : nodes) if (n.used && n.updating) installing = true;   // a routine check stays dark
+    bool buttonWindow = apCloseAt && (int32_t)(apCloseAt - now) > 0;
+    bool joining = setupSt == SETUP_TESTING || (cfg.ssid.length() && !everConnected && !apOn);
+    bool asking = apOn && setupSt != SETUP_OK && (!connected || buttonWindow);
+    ledShow = ledPick(installing, joining, asking, pairLeftS() > 0, cutAt ? sinceMs(now, cutAt) : 0);
+  }
 
   // Online/offline events per node (not while the scan is paused for a node job or an update)
   static uint32_t lastOnlineCheck = 0;
