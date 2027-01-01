@@ -63,6 +63,14 @@ int main() {
   o = run(1, .5, .5, 1, 5, 40); CK(gsVerdict(gsSum(o.b[0], o.b[1]), gsSum(o.p[0], o.p[1])) == GV_MORE, "verdict: an hour isn't enough");
   { TrialStats s; s.listen(GL_BLE, 0, 0); GtMsg a{7, 1, 5, 500, 2, 3000, 0, 0, 0}; s.heard(GL_BLE, a, -70, 10500); uint32_t k = s.node[0].anchorMs;
     s.heard(GL_BLE, a, -70, 10900); a.seq = 4; s.heard(GL_BLE, a, -70, 11000); CK(k == 10000 && s.node[0].anchorMs == k && s.node[0].anchorSeq == 5, "old copies handed over again change nothing"); }
+  { TrialStats s; uint32_t seq = 0; bool same = true; uint32_t t = 0;                 // settings in turns: set 0 loses every 2nd, the others none
+    for (int k = 0; k < 80; k++) { s.set = k % GS_SETS; s.listen(GL_PRIV, k / GS_SETS & 1, t); uint32_t end = t + 61700;
+      for (; seq * 10000 + 9000 < end; seq++) { if (seq * 10000 + 5000 < t) continue; if (k % GS_SETS == 0 && seq % 2) continue;
+        GtMsg a{7, 1, seq, 5000, (uint8_t)(k % GS_SETS == 1 ? 3 : 0), 3000, 0, 0, 0}; s.tick(seq * 10000 + 5000); s.heard(GL_PRIV, a, -70, seq * 10000 + 5000); }
+      t = end; s.tick(t); }
+    GsNode &d = s.node[0]; GsCell c[GS_SETS]; uint32_t due = 0, got = 0; for (int i = 0; i < GS_SETS; i++) { c[i] = gsSum(d.by[i][0], d.by[i][1]); due += c[i].due; got += c[i].got; same &= i ? loss(c[i]) == 0 : loss(c[i]) > 35 && loss(c[i]) < 65; }
+    GsCell p = gsSum(d.cell[1][0], d.cell[1][1]); printf("     settings: %.0f%% %.0f%% %.0f%% %.0f%% lost, %u each\n", loss(c[0]), loss(c[1]), loss(c[2]), loss(c[3]), c[1].due);
+    CK(same && due == p.due && got == p.got, "each setting gets its own losses, and they add up to the link's"); CK(gsPick(c) == 2, "picks the setting that loses least and needs fewest copies"); }
   { TrialStats s; s.listen(GL_PRIV, 0, 0); GtMsg a{7, 0, 0, 0, 0, 3000, 0, 0, 0}; s.heard(GL_PRIV, a, -70, 500); CK(!s.node[0].used, "a call for the hub isn't counted"); }
   printf(bad ? "%d FAILED\n" : "all passed\n", bad); return bad != 0;
 }
