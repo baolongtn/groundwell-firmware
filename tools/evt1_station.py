@@ -5,7 +5,7 @@ GROUNDWELL EVT1 bring-up station (node firmware 0.14+, EVT1 build). One board at
 Stages, in the order they should run (the whole process is in docs/EVT1.md):
   selftest  first power-up check, in air, nothing on the stake
   moist     moisture electrode, air and water points (runs factory_cal.py's flow)
-  ec        soil conductivity: CAL EC in a 1413 uS/cm standard, then verify at 1413, 84 and 12,880
+  ec        soil conductivity: CAL EC in a 1413 uS/cm standard, read it back, then check the low end at 84 (--ec-full: 12,880 too)
   light     CAL LUX against a reference meter, then verify at a second level and in the dark
   temp      verify air temperature, humidity and soil temperature against references; apply an offset
             only when the error is between the "fine" and the "too far" limit; fail the unit past that
@@ -32,11 +32,12 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import factory_cal as fc   # noqa: E402  (the serial helper and the moisture flow)
 
 # ---- limits (provisional) -------------------------------------------------------------------------------
-EC_STANDARDS = [            # (uS/cm at 25 C, allowed error): CAL EC runs in the first, the others only verify
-    (1413, 0.03),           # the calibration point itself: a bad number here means a bad measurement, not a bad part
-    (84, 0.20),             # soil low end; CO2 pickup and carry-over make this one loose
-    (12880, 0.12),          # high end; the 2 x 1 kOhm series resistors dominate here
-]
+# (uS/cm at 25 C, allowed error)
+EC_CAL = (1413, 0.03)       # the only standard to buy: CAL EC runs in it, then it is read back
+EC_LOW = (84, 0.20)         # soil low end, every board; sets nothing. Mixed from the 1413 (EC_LOW_MIX); CO2 pickup and carry-over make it loose
+EC_HIGH = (12880, 0.12)     # --ec-full only, a sample check; the 2 x 1 kOhm series resistors dominate here
+# 17.5 times thinner by weight: KCl conducts about 4% better per gram when this thin, so it comes to 84, not 81.
+EC_LOW_MIX = "20 g of the 1413 standard plus 330 g of deionized water, mixed the same day"
 EC_ALPHA = 0.02             # standards and soil water change about 2% per C (the node uses the same)
 LUX_VERIFY_TOL = 0.10       # second level: within 10% of the reference meter
 LUX_DARK_MAX = 1.0          # lux, in a closed dark box
@@ -174,10 +175,12 @@ class Station:
 
     def ec(self):
         details = []
-        temp_c = self.ref("ec_temp_c", "Temperature of the standards in C (they should all be at room temperature):")
-        for i, (std, tol) in enumerate(EC_STANDARDS):
-            fc.ask(f"EC: rinse the stake in deionized water, blot it, then stand it in the {std} uS/cm standard up to the "
-                   f"soil line (the seal band), 2 cm from the walls, no bubbles on the pads.", self.args.auto)
+        temp_c = self.ref("ec_temp_c", "Temperature of the standards in C (let both reach room temperature first):")
+        for i, (std, tol) in enumerate([EC_CAL, EC_LOW] + ([EC_HIGH] if self.args.ec_full else [])):
+            rinse = "rinse the stake twice in fresh deionized water" if std == EC_LOW[0] else "rinse the stake in deionized water"
+            fc.ask(f"EC: {rinse}, blot it, then stand it in the {std} uS/cm standard up to the "
+                   f"soil line (the seal band), 2 cm from the walls, no bubbles on the pads."
+                   + (f" ({EC_LOW_MIX}.)" if std == EC_LOW[0] else ""), self.args.auto)
             if i == 0:
                 line = self.node.command(f"CAL EC {std}", r"^CAL EC (PASS|FAIL)", 15)
                 if not line or "PASS" not in line:
@@ -191,6 +194,8 @@ class Station:
             details.append(f"{std}:{err * 100:+.1f}%")
             print(f"   {std:>6} uS/cm  read {r['ec_us']:>6}  expected {ec_expected(std, temp_c):.0f}  error {err * 100:+.1f}%  (limit {tol * 100:.0f}%)  {'ok' if ok else 'OUT'}")
             if not ok:
+                if std == EC_LOW[0]:
+                    print("   The 1413 calibration is saved. Make a fresh mix, rinse twice and run ec again before blaming the board.")
                 return self.log("ec", "FAIL", f"verify_{std}", ";".join(details))
         return self.log("ec", "PASS", "", ";".join(details))
 
@@ -270,6 +275,7 @@ def main():
     ap.add_argument("--moist-log", default="factory_cal_log.csv")
     ap.add_argument("--cadence-s", type=float, default=16)
     ap.add_argument("--ec-temp-c", type=float, help="temperature of the conductivity standards")
+    ap.add_argument("--ec-full", action="store_true", help="after 1413 and 84, also verify at 12,880 uS/cm")
     ap.add_argument("--ref-lux1", type=float)
     ap.add_argument("--ref-lux2", type=float)
     ap.add_argument("--ref-air-c", type=float)
