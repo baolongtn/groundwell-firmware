@@ -1,5 +1,5 @@
 /*
-  GROUNDWELL sensor node v0.18.0  (capacitive soil probe + air temperature/humidity + light + UV, one board;
+  GROUNDWELL sensor node v0.19.0  (capacitive soil probe + air temperature/humidity + light + UV, one board;
                                    on the EVT1 board, soil EC and soil temperature too, no UV)
   Board:  Seeed XIAO nRF52840 (plain or Sense)
           Arduino IDE: Boards Manager URL
@@ -46,6 +46,12 @@
   and the hub took each one for a link window and checked the node every 10 minutes). The fast phase is set
   to the burst length. On the ESP32 test node, the DHT11 is read with a bounded timing loop (see readDHT).
 
+  v0.19.0 (EVT1): the 24 MHz oscillator is really off, and a light that shows when the node waits to be paired.
+    - D10 was held low to keep the oscillator off. Low turns it ON (Q1 is a P-FET): about 6 mA all the time, by the
+      board's design figure, which empties a CR2032 in about a day and a half. D10 now rests high.
+    - Green only, dark in normal running: a double flash every 2 s while it waits for a hub, a flash at each fast reading,
+      and the button's answers (1 at 3 s, 2 at 10 s, 3 for a factory reset; blue and red before). A board with one
+      green light shows the same.
   v0.18.0: factory reset over the air. Its own hub, after the key proof, writes an all-zero link key: the node forgets its
     hub and its settings and restarts as a new node, as after holding SW1 for 10 s. Calibration stays.
   v0.17.2: on USB, a click of SW1 is like the XIAO's reset button for the computer too. The bootloader waits half a
@@ -97,13 +103,13 @@
       EC pads             two gold pads, driven alternately from D7 and D6 through a 10k reference and
                           two 1k resistors, read on A0. Equal time each way, so the pads never plate or drift.
       soil NTC            10k B3380 at the tip, powered from D8 through 10k, read on A1
-      button SW1          D9 to GND (v0.14.2). Click: restart, like the reset button. Hold 3 s (blue blink), let go:
-                          FAST readings for 5 minutes. Hold 10 s (red blink), let go: factory reset, which forgets
-                          the hub link and keeps the calibration (three red blinks, then it restarts). Held over 30 s:
+      button SW1          D9 to GND (v0.14.2). Click: restart, like the reset button. Hold 3 s (one blink), let go:
+                          FAST readings for 5 minutes. Hold 10 s (two blinks), let go: factory reset, which forgets
+                          the hub link and keeps the calibration (three blinks, then it restarts). Held over 30 s:
                           taken as stuck, nothing happens. Polled four times a second, not an interrupt: the core's
                           attachInterrupt() runs the GPIOTE in event mode, which costs about 11 uA all the time;
                           polling costs under 1 uA. The pin's SENSE latch catches a click shorter than the poll.
-      OSC_EN              D10, held low: the 24 MHz oscillator option (solder jumper JP2) is not used yet
+      OSC_EN              D10, held high: LOW powers the 24 MHz oscillator option (solder jumper JP2), not used yet
     Every reading carries soil EC (BTHome 0x56, uS/cm, bulk soil at the soil's own temperature) and soil
     temperature (0x58, 0.35 C steps). The cloud corrects EC to 25 C and for moisture; the node sends what it measures.
     v0.14.2: SW1 does three things by how long it is held (see "button SW1" above); it used to start FAST on a half-second press.
@@ -232,7 +238,7 @@
       I2C sensors  (LIGHT_I2C) SDA -> A4, SCL -> A5
 */
 
-static const char *FW_VERSION = "0.18.0";      // EVT1 builds report "0.15.0-evt1" (see fwText)
+static const char *FW_VERSION = "0.19.0";      // EVT1 builds report "0.15.0-evt1" (see fwText)
 
 // ---------------- board choice (v0.13) ----------------
 #define BOARD_PROTO    1                         // XIAO with a v2.0 capacitive probe and breakout sensors (wiring above)
@@ -427,7 +433,7 @@ static const uint32_t SET_TRIAL_MS = 20UL * 60 * 1000;    // 5 readings and 20 m
 // ---------------- pins ----------------
 #if GW_EVT1
 // EVT1 pin map: D0 EC_SENSE, D1 NTC_SENSE, D2 MOIST_ADC, D3 MOIST_DRV, D4 SDA, D5 SCL,
-//               D6 EC_DRV_B, D7 EC_DRV_A, D8 NTC_PWR, D9 BTN, D10 OSC_EN (held low; JP2 oscillator option).
+//               D6 EC_DRV_B, D7 EC_DRV_A, D8 NTC_PWR, D9 BTN, D10 OSC_EN (held high; low powers the JP2 oscillator).
 static const int PIN_EC_SENSE  = A0;   // D0
 static const int PIN_NTC_SENSE = A1;   // D1
 static const int PIN_MOIST_ADC = A2;   // D2
@@ -438,7 +444,7 @@ static const int PIN_NTC_POWER = D8;
 static const int PIN_BUTTON    = D9;
 static const int PIN_CAP_AOUT  = A2;   // the shared capacitive code reads through readElectrode() on EVT1
 static const int PIN_CAP_POWER = D3;
-static const int PIN_OSC_EN    = D10;  // OSC_EN: held low. Never a DHT pin: the DHT code is compiled out on EVT1
+static const int PIN_OSC_EN    = D10;  // OSC_EN: held high (low powers the oscillator). Never a DHT pin: the DHT code is compiled out on EVT1
 static const int PIN_DHT       = D10;  // placeholder for the DHT object only; dht.begin() is never called on EVT1
 __attribute__((unused)) static const char *I2C_PINS = "D4/D5";
 #define OUTPUT_STRONG OUTPUT_H0H1
@@ -1242,6 +1248,21 @@ static bool buttonLatched() { return false; }
 static void blink(int pin, int n) {                  // LEDs are active-low
   for (int i = 0; i < n; i++) { digitalWrite(pin, LOW); delay(120); digitalWrite(pin, HIGH); if (i + 1 < n) delay(120); }
 }
+#if GW_NRF52
+// A short flash (v0.19.0): the light costs a few mA, so 30 ms rather than a blink where it repeats on a coin cell.
+static void flash(int n) {
+  for (int i = 0; i < n; i++) { digitalWrite(LED_GREEN, LOW); delay(30); digitalWrite(LED_GREEN, HIGH); if (i + 1 < n) delay(150); }
+}
+// Waiting for a hub: no link key, and inside the window after a restart in which a hub may link it. A double flash every
+// 2 s, for 10 minutes at most: 18 s of light in all. Not while the button is held: its own blinks count then.
+static const uint32_t WAIT_FLASH_MS = 2000;
+static void waitingLight(bool held) {
+  static uint32_t last = 0;
+  if (keyOk || millis() >= DFU_WINDOW_MS || held || millis() - last < WAIT_FLASH_MS) return;
+  last = millis();
+  flash(2);
+}
+#endif
 // What the last start ran, in flash, so a start on a new version is known for what it is: an update that worked.
 static void sayStarted() {
   char was[24] = "";
@@ -1274,7 +1295,7 @@ static void buttonRestart(bool wipe) {
 #endif
     storeRemove(SET_FILE);                           // v0.15.0: settings back to their defaults too
     Serial.println("Button held 10 s: factory reset (hub link and settings forgotten, calibration kept). Restarting.");
-    blink(LED_RED, 3);
+    blink(LED_GREEN, 3);
   } else {
     Serial.println("Button: restarting");
   }
@@ -2295,7 +2316,7 @@ void setup() {
   pinMode(PIN_EC_DRV_A, OUTPUT);  digitalWrite(PIN_EC_DRV_A, LOW);   // both low: no current through the pads
   pinMode(PIN_EC_DRV_B, OUTPUT);  digitalWrite(PIN_EC_DRV_B, LOW);
   pinMode(PIN_NTC_POWER, OUTPUT); digitalWrite(PIN_NTC_POWER, LOW);
-  pinMode(PIN_OSC_EN, OUTPUT);    digitalWrite(PIN_OSC_EN, LOW);     // the oscillator option stays off
+  digitalWrite(PIN_OSC_EN, HIGH); pinMode(PIN_OSC_EN, OUTPUT);       // off: Q1 is a P-FET, so low would power it (v0.19.0)
   buttonBegin();                                    // SW1, with its SENSE latch
 #else
   pinMode(PIN_DHT_POWER, OUTPUT_STRONG);             // DHT11 VCC on D3 (v0.13): up to 2.5 mA while measuring
@@ -2460,6 +2481,9 @@ void loop() {
   // one took. The wait is a loop on the clock, so it can't end early, and it answers serial commands.
   uint32_t every = (fastUntil && (int32_t)(fastUntil - millis()) > 0) ? FAST_REPORT_MS : REPORT_MS;
   nextAt += every;
+#if GW_EVT1 && GW_NRF52
+  if (every == FAST_REPORT_MS && fastUntil) flash(1);   // fast readings: a flash after each (v0.19.0), once the light is read
+#endif
   if ((int32_t)(millis() - nextAt) >= 0) nextAt = millis() + every;       // fell behind (a 10 s calibration, say)
   while ((int32_t)(nextAt - millis()) > 0) {
     serviceSerial();
@@ -2470,9 +2494,12 @@ void loop() {
     }
 #if GW_EVT1
     {                                                // SW1 (v0.14.2): click, hold 3 s, hold 10 s (see BtnState)
+#if GW_NRF52
+      waitingLight(btn.held);
+#endif
       BtnEvent e = btn.step(digitalRead(PIN_BUTTON) == LOW, buttonLatched(), millis());
-      if (e == BTN_MARK_HOLD) blink(LED_BLUE, 1);    // 3 s: let go now for fast readings
-      else if (e == BTN_MARK_LONG) blink(LED_RED, 1);// 10 s: let go now for a factory reset
+      if (e == BTN_MARK_HOLD) blink(LED_GREEN, 1);   // 3 s: let go now for fast readings
+      else if (e == BTN_MARK_LONG) blink(LED_GREEN, 2);// 10 s: let go now for a factory reset
       else if (e == BTN_CLICK) buttonRestart(false);
       else if (e == BTN_LONG) buttonRestart(true);
       else if (e == BTN_HOLD) {

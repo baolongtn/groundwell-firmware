@@ -21,6 +21,16 @@ A provisioned hub keeps its identity through settings changes and firmware updat
    - If that page closed first (an iPhone closes the "sign in to network" page when the hotspot goes away), open app.groundwellgrows.com on the home Wi-Fi: it shows "Found GW-0001 on your Wi-Fi. Add it?" This works for an hour after setup, while the hub is unclaimed, and only if the phone reaches the internet over IPv4 like the hub. Otherwise, enter the code printed on the sticker.
 5. **Sensors.** A kit's sensors were paired with its hub at the factory (`provision_hub.py --pair`), so they just need their coin cells: their readings go to the app within a few minutes. To add a sensor later, see "Pairing a sensor" below.
 
+**The hub's light (hub 0.21.0)** is dark in normal running. It shows only when there is something to know. It is the XIAO's yellow LED, and on the hub's own board (rev 0.5) also a green one at the top of the case.
+
+| Light | Means |
+|---|---|
+| Slow blink, 1 s on and 1 s off | Your turn: the setup hotspot is open |
+| Fast blink | Busy, wait: joining the Wi-Fi, or installing an update on the hub or a sensor |
+| Double blink every 2 s | Listening for a new sensor ("Add a sensor" is open) |
+| Three quick blinks | It worked: on the Wi-Fi, or a sensor linked |
+| One long blink every 10 s | No Wi-Fi or internet for 10 minutes |
+
 The hub's button (BOOT on the XIAO, or the case button on the EVT1 board) does three things by how long it is held, and acts when it is let go (hub 0.15.6):
 
 | Press | Light | Does |

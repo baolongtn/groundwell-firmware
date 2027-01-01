@@ -18,7 +18,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Host tests (settings, link key HMAC, node update protocol, hub web update check, event records, signed releases, packets, hub packet handling, sensor, soil and calibration math, case button, EVT1 station logic, hub provisioning, hotspot password, setup page and network list)
+      - name: Host tests (settings, link key HMAC, node update protocol, hub web update check, event records, signed releases, packets, hub packet handling, sensor, soil and calibration math, case button, status light, EVT1 station logic, hub provisioning, hotspot password, setup page and network list)
         run: |
           sudo apt-get install -y -qq libmbedtls-dev > /dev/null   # the hub's signature check, built against mbedtls
           set -e   # every line below must pass (v0.16.0: "g++ ... && ./test" let a test that didn't compile pass the build)
@@ -70,6 +70,12 @@ jobs:
           python3 -c "s=open('../node/GroundwellNode/GroundwellNode.ino').read(); a=s.index('// ---- link door'); b=s.index('// ---- end link door'); open('link_door.inc','w').write(s[a:b])"
           g++ -std=c++17 -Wall -o /tmp/door link_door_test.cpp
           /tmp/door
+          python3 -c "s=open('../hub/GroundwellHub/GroundwellHub.ino').read(); a=s.index('// ---- cloud fetch'); b=s.index('// ---- end cloud fetch'); open('cloud_fetch.inc','w').write(s[a:b])"
+          g++ -std=c++17 -Wall -o /tmp/fetch fetch_test.cpp
+          /tmp/fetch
+          python3 -c "s=open('../hub/GroundwellHub/GroundwellHub.ino').read(); a=s.index('// ---- status light (host'); b=s.index('// ---- end status light'); open('hub_led.inc','w').write(s[a:b])"
+          g++ -std=c++17 -Wall -Wextra -o /tmp/led led_test.cpp
+          /tmp/led
           node setup_page_test.mjs
           python3 setup_picker_test.py
           python3 -c "s=open('../hub/GroundwellHub/local_sensors.h').read(); a=s.index('static float airTOff = 0;'); b=s.index('static void lsBegin('); open('hub_air.inc','w').write(s[a:b])"
