@@ -1,5 +1,10 @@
 /*
   GROUNDWELL hub v0.16.0
+  v0.20.0: factory reset from the admin site.
+    - "reset" in an upload reply: the hub says so in its next upload, then does what holding its button for 10 s does
+      (forgets Wi-Fi and settings; identity, node links and calibration stay) and opens its setup hotspot.
+    - "hand":"x|MAC|..." : at the node's next open burst the hub proves the link, tells the node to forget it
+      (an all-zero key, node 0.18.0+), and drops the node and its saved name and points.
   v0.19.1: three repairs.
     - A Bluetooth connection that ended at the wrong moment left the library believing it was still connected. Every later
       check then failed at once ("no connection", 0 ms) until the hub restarted, so an updated node was never confirmed
@@ -301,9 +306,9 @@ static const size_t FW_PUBKEY_LEN = GW_FW_KEY ? sizeof FW_PUBKEY : 0;
   #define GW_CRASH_TEST 0      // 1 = rollback test build: crashes 20 s after every boot (the GitHub build makes one)
 #endif
 #if GW_CRASH_TEST
-  #define GW_FW_VERSION "0.19.2-crashtest"
+  #define GW_FW_VERSION "0.20.0-crashtest"
 #else
-  #define GW_FW_VERSION "0.19.2"
+  #define GW_FW_VERSION "0.20.0"
 #endif
 static const char *FW_VERSION = GW_FW_VERSION;
 // Optional secrets.h (git-ignored): WIFI_SSID, WIFI_PASS, CLOUD_URL, INGEST_KEY and optionally OTA_PASS.
@@ -994,6 +999,7 @@ static void applyCloudCfg(const String &resp);
 static void scanOn();
 static bool uploadSoon = false;                     // v0.17.0: something the cloud should hear now
 static uint32_t liveUntil = 0;                      // someone is watching this hub on the admin site until then ("live":seconds)
+static uint8_t doReset = 0;                          // v0.20.0: 1 = asked for, 2 = the cloud knows: go
 static uint32_t doId = 0, doRestartAt = 0;          // the last command from the admin site; saved, so a restart runs once
 static bool doTold = true;                          // its result has reached the cloud
 static bool liveNow() { return liveUntil && (int32_t)(liveUntil - millis()) > 0; }
@@ -1439,8 +1445,9 @@ static void handFinish(Hand *h, char res) {        // under no lock: the node jo
   if (handDoneN < 8) handDone[handDoneN++] = {h->id, res};
   h->used = false;
   xSemaphoreGive(lock);
-  evr(M_NODE, res == 'f' ? S_WARN_HI : S_ACT_HI, res == 'g' ? "HAND_GIVEN" : res == 't' ? "HAND_TAKEN" : "HAND_FAILED",
-      res == 'g' ? "Node %s handed to another hub" : res == 't' ? "Node %s taken over from another hub: linked here" : "Node %s hand-over failed", h->mac);
+  evr(M_NODE, res == 'f' ? S_WARN_HI : S_ACT_HI, res == 'g' ? "HAND_GIVEN" : res == 't' ? "HAND_TAKEN" : res == 'x' ? "NODE_FREED" : "HAND_FAILED",
+      res == 'g' ? "Node %s handed to another hub" : res == 't' ? "Node %s taken over from another hub: linked here" : res == 'x' ? "Node %s reset: it forgot this hub" :
+      "Node %s: what the cloud asked for failed", h->mac);
 }
 static bool hexKey(const String &t, uint8_t *k) {
   if (t.length() != 32) return false;
@@ -1483,7 +1490,7 @@ static void applyCloudPair(const String &resp) {
   else if (pairFromCloud) pairSet(0, true, "stopped in the app");
 }
 
-// "hand":"g|MAC|KEYHEX|ID;t|MAC|KEYHEX|ID" in the upload reply.
+// "hand":"g|MAC|KEYHEX|ID;t|MAC|KEYHEX|ID" in the upload reply. x (v0.20.0): the node is to forget its link.
 static void applyCloudHand(const String &resp) {
   int a = resp.indexOf("\"hand\":\"");
   if (a < 0) return;
@@ -1498,7 +1505,7 @@ static void applyCloudHand(const String &resp) {
     String it = all.substring(start, end);
     start = end + 1;
     int p1 = it.indexOf('|'), p2 = it.indexOf('|', p1 + 1), p3 = it.indexOf('|', p2 + 1);
-    if (p1 != 1 || p2 < 0 || p3 < 0 || (it[0] != 'g' && it[0] != 't')) continue;
+    if (p1 != 1 || p2 < 0 || p3 < 0 || (it[0] != 'g' && it[0] != 't' && it[0] != 'x')) continue;
     String mac = it.substring(2, p2), key = it.substring(p2 + 1, p3);
     uint32_t id = strtoul(it.substring(p3 + 1).c_str(), nullptr, 10);
     mac.toUpperCase();
@@ -1513,7 +1520,8 @@ static void applyCloudHand(const String &resp) {
       x = h;
       int ni = findNode(h.mac, false);
       if (ni >= 0) nodes[ni].nextCheckAt = 0;                                     // at its next broadcast
-      evr(M_NODE, S_CMD, "HAND_ASKED", "Cloud: %s node %s %s another hub", h.op == 'g' ? "give" : "take", h.mac, h.op == 'g' ? "to" : "from");
+      evr(M_NODE, S_CMD, "HAND_ASKED", h.op == 'x' ? "Cloud: factory reset of node %s%s%s" : "Cloud: %s node %s %s another hub", h.op == 'x' ? h.mac : h.op == 'g' ? "give" : "take",
+          h.op == 'x' ? "" : h.mac, h.op == 'x' ? "" : h.op == 'g' ? "to" : "from");
       break;
     }
     xSemaphoreGive(lock);
@@ -1796,6 +1804,7 @@ static void healthReport(String &b, uint32_t freeHeap) {   // under the lock (th
 // "live":seconds and "do":"id|command" in the upload reply. A command runs once: its number is saved before it runs, so
 // a restart asked for once can't repeat, and the next upload says it was done ("did").
 static void applyCloudDo(const String &resp) {
+  if (doReset == 1 && !doTold) { doReset = 2; return; }   // it carried "did": the cloud knows, so reset now (loop)
   doTold = true;                                     // this upload was accepted: a "did" in it has arrived
   int a = resp.indexOf("\"live\":");
   if (a >= 0) { long v = resp.substring(a + 7).toInt(); if (v > 0 && v <= 900) liveUntil = (millis() + v * 1000UL) | 1; }
@@ -1809,6 +1818,7 @@ static void applyCloudDo(const String &resp) {
   if (!id) return;
   doTold = false;
   uploadSoon = true;
+  if (cmd == "reset") { doReset = 1; cfgPrefs.putBool("dorst", true); }   // also after a restart in between: it is done only once the cloud knows
   if (id == doId) return;                            // done already: only say so again
   doId = id;
   cfgPrefs.putUInt("doid", id);
@@ -1938,6 +1948,7 @@ static void loadConfig() {
   }
   mineOnlyMode = ident.ok;
   doId = cfgPrefs.getUInt("doid", 0);
+  doReset = cfgPrefs.getBool("dorst", false);       // v0.20.0: restarted between the command and telling the cloud
   doTold = !doId;                                    // say again after a restart that it was done (v0.17.0)
   mineFromText(cfgPrefs.getString("mine", "").c_str());
   if (cfgPrefs.getBytesLength("nodekey") != sizeof nodeKey) {
@@ -2007,7 +2018,7 @@ static void ledBlink(int n) {
 #endif
 }
 static void factoryReset() {
-  static const char *keys[] = {"ssid", "pass", "url", "key", "otapw", "hubid", "hubsens"};
+  static const char *keys[] = {"ssid", "pass", "url", "key", "otapw", "hubid", "hubsens", "dorst"};
   for (const char *k : keys) if (cfgPrefs.isKey(k)) cfgPrefs.remove(k);
   prefs.clear();                                   // namespace "groundwell": the hub page's node settings
   setPrefs.clear();                                // namespace "gwset": settings from the admin site back to their defaults (v0.16.0)
@@ -3405,6 +3416,21 @@ static uint32_t nodeSettingsStep(int i, BLERemoteService *gw, const char *mac) {
   return 30000;
 }
 
+// A node went back to signup (v0.20.0): off this hub's list, with its card, saved name and dry/wet points.
+static const char *FREE_NODE_MIN = "0.18.0";
+static void nodeForget(int i, const char *mac, Hand *h) {
+  mineSet(mac, false);
+  xSemaphoreTake(lock, portMAX_DELAY);
+  for (int k = 0; k < MAX_SENSORS; k++) if (sensors[k].used && sensors[k].node == i) {
+    char key[16];
+    for (char c : {'n', 'd', 'w', 'D', 'W', 't'}) { keyFor(key, c, sensors[k]); if (prefs.isKey(key)) prefs.remove(key); }
+    sensors[k].used = false;
+  }
+  xSemaphoreGive(lock);
+  nodeStatus(i, "reset: not linked");
+  handFinish(h, 'x');
+}
+
 static uint32_t nodeCheck(int i, const char *mac, uint8_t type, float volt, bool small) {
   opStep("Connect during its broadcast");
   static uint8_t atOnce = 0;                       // refused by this hub's own Bluetooth, not missed: three in a row
@@ -3469,9 +3495,15 @@ static uint32_t nodeCheck(int i, const char *mac, uint8_t type, float volt, bool
     // open, and close by. A node that holds a key, this hub's or another's, is never written to: before 0.15.6 every
     // hub in range wrote its key into every node that restarted, and the last one kept it.
     bool wrote = false;
-    Hand *give = handFor(mac, 'g'), *take = handFor(mac, 't');
+    Hand *give = handFor(mac, 'g'), *take = handFor(mac, 't'), *fre = handFor(mac, 'x');
     int8_t sig = nodes[i].rssi;
     bool near = sig >= PAIR_RSSI_MIN;
+    if (fre && !linked) {                          // v0.20.0: it holds no key any more (its button did it)
+      nodeDisconnect();
+      nodeForget(i, mac, fre);
+      opEnd(true, S_ACT_HI, "already reset: it holds no key");
+      return 3600000;
+    }
     if (!linked && window && pairOpen() && near && !give && !(nodes[i].linkedAt && millis() - nodes[i].linkedAt < 15UL * 60 * 1000)) {
       opBecome("Link it to this hub");
       opStep("Write this hub's link key");
@@ -3500,6 +3532,27 @@ static uint32_t nodeCheck(int i, const char *mac, uint8_t type, float volt, bool
       opStep("Prove the link key");
       proven = nodeAuth(gw);
       if (proven) { opDone("its proof checks out: it holds this hub's key"); if (!give) mineSet(mac, true); }
+    }
+    if (proven && fre) {                           // v0.20.0: back to signup, asked for on the admin site
+      opBecome("Factory reset");
+      opStep("Tell it to forget this hub");
+      if (dfuVersionCompare(ver.c_str(), FREE_NODE_MIN) < 0) {   // an older one would take the zeros for a key
+        nodeDisconnect();
+        handFinish(fre, 'f');
+        opFail(S_WARN_HI, "node %s is too old for this", ver.c_str());
+        opEnd(false, S_WARN_HI, "not reset: update the node, or hold its button for 10 s");
+        nodeStatus(i, "can't be reset from here: hold its button for 10 s");
+        return CHECK_EVERY_MS;
+      }
+      uint8_t none[16] = {0};
+      BLERemoteCharacteristic *ck = gw->getCharacteristic(BLEUUID(GW_KEY));
+      bool ok = ck && ck->writeValue(none, sizeof none, true);
+      nodeDisconnect();
+      if (!ok) { opFail(S_WARN_HI, "refused or the connection dropped"); opEnd(false, S_WARN_HI, "reset failed; trying again in 2 min"); nodeStatus(i, "factory reset: no answer, trying again"); return 120000; }
+      opDone("accepted: it restarts as a new node");
+      nodeForget(i, mac, fre);
+      opEnd(true, S_ACT_HI, "reset: it is a new node now (Add a sensor links it again)");
+      return 60000;
     }
     if (proven && give) {                          // v0.15.5: hand it to the other hub (the one-time key from the cloud)
       opBecome("Hand it to another hub");
@@ -4671,6 +4724,12 @@ void loop() {
   if (jobBusy || otaBusy || !uploadDue(now, connected)) heldAt = 0;
   else if (dueSoon && (!heldAt || now - heldAt < 12000)) { if (!heldAt) heldAt = now ? now : 1; }
   else { heldAt = 0; lastUpload = now; uploadSoon = false; uploadBatch(); }   // waits for a node job, then goes at once (v0.17.0)
+  if (doReset == 2 && !jobBusy && !otaBusy) {        // v0.20.0
+    factoryReset();
+    evr(M_HUB, S_ACT_HI, "FACTORY_RESET", "Admin site: factory reset (Wi-Fi and settings cleared; identity, node links and calibration kept)");
+    delay(300);
+    ESP.restart();
+  }
   if (doRestartAt && (int32_t)(now - doRestartAt) >= 0 && !jobBusy && !otaBusy) { delay(100); ESP.restart(); }
   setTrialLoop();                                  // v0.16.0: keep or roll back settings on trial
 

@@ -1,5 +1,5 @@
 /*
-  GROUNDWELL sensor node v0.17.2  (capacitive soil probe + air temperature/humidity + light + UV, one board;
+  GROUNDWELL sensor node v0.18.0  (capacitive soil probe + air temperature/humidity + light + UV, one board;
                                    on the EVT1 board, soil EC and soil temperature too, no UV)
   Board:  Seeed XIAO nRF52840 (plain or Sense)
           Arduino IDE: Boards Manager URL
@@ -46,6 +46,8 @@
   and the hub took each one for a link window and checked the node every 10 minutes). The fast phase is set
   to the burst length. On the ESP32 test node, the DHT11 is read with a bounded timing loop (see readDHT).
 
+  v0.18.0: factory reset over the air. Its own hub, after the key proof, writes an all-zero link key: the node forgets its
+    hub and its settings and restarts as a new node, as after holding SW1 for 10 s. Calibration stays.
   v0.17.2: on USB, a click of SW1 is like the XIAO's reset button for the computer too. The bootloader waits half a
   second with USB off after the reset button, but not after a restart from software, so USB was gone for a few
   milliseconds only: a computer could drop the serial port and never find it again. The node now leaves USB first.
@@ -230,7 +232,7 @@
       I2C sensors  (LIGHT_I2C) SDA -> A4, SCL -> A5
 */
 
-static const char *FW_VERSION = "0.17.2";      // EVT1 builds report "0.15.0-evt1" (see fwText)
+static const char *FW_VERSION = "0.18.0";      // EVT1 builds report "0.15.0-evt1" (see fwText)
 
 // ---------------- board choice (v0.13) ----------------
 #define BOARD_PROTO    1                         // XIAO with a v2.0 capacitive probe and breakout sensors (wiring above)
@@ -491,7 +493,7 @@ __attribute__((unused)) static const char *VER_FILE = "/gwver.bin";   // the ver
 static const uint32_t KEY_MAGIC = 0x4B455931;        // "KEY1"
 struct KeyData { uint32_t magic; uint8_t key[16]; uint32_t check; };
 static uint8_t linkKey[16];
-static volatile bool keyDirty = false, authed = false;
+static volatile bool keyDirty = false, authed = false, keyFree = false;   // keyFree: asked to forget the key (v0.18.0)
 static uint8_t nonce[16];
 #endif
 static volatile bool keyOk = false;                  // stays false on the ESP32 test node: it never links
@@ -2001,7 +2003,12 @@ static void authWriteCb(uint16_t conn, BLECharacteristic *, ble_gatts_evt_write_
 // that had just restarted, so a neighbour's hub could take it over. A node is freed by its factory reset (SW1 held 10 s).
 static void keyWriteCb(uint16_t conn, BLECharacteristic *, ble_gatts_evt_write_t *r) {
   bool ok = plainWrite(r) && r->len == 16 && (authed || (!keyOk && dfuWindowOpen()));
-  if (ok) {
+  bool none = ok;
+  for (int i = 0; none && i < 16; i++) if (r->data[i]) none = false;
+  if (none) {                                        // v0.18.0: no key at all. Only the hub that proved ours may say so
+    ok = authed;
+    if (ok) { keyFree = true; xSemaphoreGive(wakeSem); }
+  } else if (ok) {
     memcpy(linkKey, r->data, 16);
     keyOk = true;
     keyDirty = true;                                 // saved to flash by the main loop, woken right away
@@ -2069,6 +2076,15 @@ static void serviceLink() {
     updateSetChar();
   }
   if (setKeepDirty) { setKeepDirty = false; setKeep(); updateSetChar(); }
+  if (keyFree) {                                     // v0.18.0: back to signup, asked for by its own hub
+    delay(300);                                      // its answer goes out first
+    storeRemove(KEY_FILE);
+    storeRemove(SET_FILE);
+    Serial.println("Factory reset from the hub: hub link and settings forgotten, calibration kept. Restarting.");
+    Serial.flush();
+    delay(100);
+    NVIC_SystemReset();
+  }
   if (!keyDirty) return;
   keyDirty = false;
   bool saved = saveKey();

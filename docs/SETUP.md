@@ -10,7 +10,7 @@
   LTR390 / VEML7700 / GL5539 light, LTR390 UV                                                air + light history, once a minute
 ```
 
-**Versions:** node firmware v0.17.2 (XIAO and the Nano ESP32 test node; EVT1 board: [EVT1.md](EVT1.md)), hub firmware v0.19.2 (updates from anywhere, from the cloud dashboard, section 6; the hub updates its nodes for you, section 6; diagnostics, event records and health checks, section 5; sensors on the hub, section 4b), cloud v0.9 (one new column, added automatically on first use; no migration step). The node reads light from the GL5539 photoresistor by default; set `LIGHT_SENSOR` to `LIGHT_I2C` in the node sketch for I2C sensors (section 1b).
+**Versions:** node firmware v0.18.0 (XIAO and the Nano ESP32 test node; EVT1 board: [EVT1.md](EVT1.md)), hub firmware v0.20.0 (updates from anywhere, from the cloud dashboard, section 6; the hub updates its nodes for you, section 6; diagnostics, event records and health checks, section 5; sensors on the hub, section 4b), cloud v0.9 (one new column, added automatically on first use; no migration step). The node reads light from the GL5539 photoresistor by default; set `LIGHT_SENSOR` to `LIGHT_I2C` in the node sketch for I2C sensors (section 1b).
 
 **The hub's address:** below, `plants.local` stands for a hub without an identity. A hub with one (every hub made on the admin site) answers at its own ID from hub 0.17.0: `http://gw-0001.local`.
 
