@@ -46,6 +46,9 @@
   and the hub took each one for a link window and checked the node every 10 minutes). The fast phase is set
   to the burst length. On the ESP32 test node, the DHT11 is read with a bounded timing loop (see readDHT).
 
+  DVT1 (GW_BOARD = BOARD_DVT1): the same sketch for the DVT1 board (Raytac MDBT50Q-1MV2: the same nRF52840 and pins).
+    Its version ends in "-dvt1", so a hub never puts an EVT1 build on it, or this one on an EVT1 node. No flash chip to put
+    to sleep. The Raytac module comes blank: load the XIAO nRF52840 bootloader once over SWD. Not run on a board yet.
   v0.19.0 (EVT1): the 24 MHz oscillator is really off, and a light that shows when the node waits to be paired.
     - D10 was held low to keep the oscillator off. Low turns it ON (Q1 is a P-FET): about 6 mA all the time, by the
       board's design figure, which empties a CR2032 in about a day and a half. D10 now rests high.
@@ -243,10 +246,17 @@ static const char *FW_VERSION = "0.19.0";      // EVT1 builds report "0.15.0-evt
 // ---------------- board choice (v0.13) ----------------
 #define BOARD_PROTO    1                         // XIAO with a v2.0 capacitive probe and breakout sensors (wiring above)
 #define BOARD_EVT1     2                         // GROUNDWELL EVT1 circuit board (see "EVT1 board" in the header)
+#define BOARD_DVT1     3                         // GROUNDWELL DVT1 circuit board: Raytac MDBT50Q-1MV2 (same nRF52840, same pins), no flash chip
 #ifndef GW_BOARD
 #define GW_BOARD       BOARD_PROTO               // <-- change to BOARD_EVT1 for the EVT1 board (CI: -DGW_BOARD=BOARD_EVT1)
 #endif
-#define GW_EVT1 (GW_BOARD == BOARD_EVT1)
+#define GW_DVT1 (GW_BOARD == BOARD_DVT1)
+#define GW_EVT1 (GW_BOARD == BOARD_EVT1 || GW_DVT1)   // the soil, air, light and button circuits are the same on both
+#if GW_DVT1
+#define GW_BOARD_NAME "dvt1"
+#else
+#define GW_BOARD_NAME "evt1"
+#endif
 
 // ---------------- light sensor choice ----------------
 #define LIGHT_LDR      1                         // GL5539 photoresistor + DHT11, no I2C (the parts in hand)
@@ -272,7 +282,7 @@ static const char *FW_VERSION = "0.19.0";      // EVT1 builds report "0.15.0-evt
 #error "GroundwellNode builds for the Seeed XIAO nRF52840, or as a test node for the Arduino Nano ESP32"
 #endif
 #if GW_EVT1 && !GW_NRF52
-#error "The EVT1 board carries a XIAO nRF52840: build it for that board"
+#error "The EVT1 and DVT1 boards carry an nRF52840: build them for the XIAO nRF52840"
 #endif
 
 #if GW_NRF52
@@ -954,7 +964,7 @@ static bool readAirCycle(float &tempC, float &rh) {
   return ok;
 }
 
-#if GW_NRF52
+#if GW_NRF52 && !GW_DVT1
 // The XIAO nRF52840's 2 MB QSPI flash (P25Q16H) isn't used: calibration and the link key live in the nRF52's
 // own flash. Left alone it idles in standby at about 20 uA, more than the rest of the sleeping board. Send it
 // Deep Power-Down (0xB9) over plain SPI on its pins (P0.21 SCK, P0.25 CS, P0.20 IO0, P0.22 IO2/WP#,
@@ -1594,7 +1604,7 @@ static volatile bool setStageOpen = false, setApplyDirty = false, setKeepDirty =
 
 static const char *boardText() {
 #if GW_EVT1
-  return "evt1";
+  return "evt1";                                      // names the list of settings (tools/settings_catalog.py): DVT1 has the same one
 #elif GW_ESP32
   return "nano";
 #elif LIGHT_SENSOR == LIGHT_I2C
@@ -1977,7 +1987,7 @@ static void updateDiag() {
            (unsigned long)((fast ? FAST_REPORT_MS : REPORT_MS) / 1000), (unsigned long)connects, (unsigned long)authFails,
            (unsigned long)replyErrs);
 #if GW_EVT1
-  { size_t used = strlen(b); snprintf(b + used, sizeof b - used, ";brd=evt1;ecc=%d;cm=%lx", ecCalOk ? 1 : 0, (unsigned long)calMask()); }
+  { size_t used = strlen(b); snprintf(b + used, sizeof b - used, ";brd=" GW_BOARD_NAME ";ecc=%d;cm=%lx", ecCalOk ? 1 : 0, (unsigned long)calMask()); }
 #endif
   gwDiag.write(b);
 }
@@ -2301,13 +2311,13 @@ static void serviceBurst() {
 
 void setup() {
   Serial.begin(115200);
-  snprintf(fwText, sizeof fwText, "%s%s", FW_VERSION, GW_EVT1 ? "-evt1" : "");
+  snprintf(fwText, sizeof fwText, "%s%s", FW_VERSION, GW_EVT1 ? "-" GW_BOARD_NAME : "");
 
   pinMode(LED_RED, OUTPUT);   digitalWrite(LED_RED, HIGH);    // LEDs are active-low: off
   pinMode(LED_GREEN, OUTPUT); digitalWrite(LED_GREEN, HIGH);
   pinMode(LED_BLUE, OUTPUT);  digitalWrite(LED_BLUE, HIGH);
 
-#if GW_NRF52
+#if GW_NRF52 && !GW_DVT1                             // the Raytac module has no flash chip
   flashSleep();                                      // the unused QSPI flash chip: about 20 uA saved (v0.13)
 #endif
   pinMode(PIN_CAP_POWER, OUTPUT_STRONG);             // the probe pulls a few mA (EVT1: the electrode drive, D3)

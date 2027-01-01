@@ -1,5 +1,10 @@
 ## What changed
 
+**Hub 0.22.0: one release for EVT1 and DVT1 nodes**
+- A release now carries the node firmware for both boards. Press Update once: each hub gives each node the build for its board.
+- The hub fetches the DVT1 build only once it has a DVT1 node.
+- Nothing changes on EVT1 nodes: node firmware stays 0.19.0.
+
 **Hub 0.21.0 and node 0.19.0: install both, and change the coin cells of EVT1 nodes afterwards**
 - Fixes a battery drain on EVT1 boards. An unused 24 MHz oscillator was powered all the time, about 6 mA by the board's design figure. It is now off, on nodes and on hubs.
 - Hub: a button restart no longer drops USB, so the serial port keeps working on Windows.
