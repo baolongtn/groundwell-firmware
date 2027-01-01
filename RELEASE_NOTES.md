@@ -1,16 +1,17 @@
 ## What changed
 
-**Hub 0.17.0**
-- Its own name on the network: http://gw-0001.local, and gw-0001 in the router's list. Two hubs no longer share plants.local.
-- Uploads keep their 2 minute pace. One that came due during a node check or update used to be skipped.
-- Live readings: while the hub's page is open on the admin site, readings arrive within seconds.
-- Reports its Wi-Fi signal, memory, uptime and every node it hears, linked or not.
-- Takes Blink, Check nodes and Restart from the admin site.
-- Finds an updating node about 30 seconds sooner.
-- Removed to make room: Arduino IDE uploads over Wi-Fi, and the breadboard sensors wired to a hub (DHT11, photoresistor).
+**Hub 0.18.0**
+- Never connects to another hub's node. It shows it as nearby and keeps no readings from it. Moving a node still works: use Move on the admin site, or hold its button 10 s and add it.
+- Listens hard at the moment its own nodes are due, so they can send less.
+- New page at http://gw-0001.local: Health (what is wrong and what to do), Sensors, Nodes, Log, Details, Settings, and a debug file to download. It replaces the dashboard and /diag.
+- A node of its own is dropped only after two refusals, never after a lost connection.
 
-**Node 0.16.0 (EVT1)**
-- The green light says what happened: 1 blink it started, 3 its hub linked it, 6 it started on new firmware.
+**Node 0.17.0 (EVT1)**
+- Opens up to its hub every 10 minutes, not at every reading.
+- No more 10 minutes of nonstop broadcasting after a restart.
+- 16 copies of each reading, not 24.
 
-**During a node update** the node is dark and quiet for 2 to 3 minutes. Don't press its button. This update installs from the version before, so the 6 blinks at the end are the first sign you will see.
+**Good to know:** a check, a move or an update of a node now starts within 10 minutes. Click its SW1 button to make it at once. Update the hub before the nodes (the hub does this by itself).
+
+**During a node update** the node is dark and quiet for 2 to 3 minutes, then blinks green 6 times.
 

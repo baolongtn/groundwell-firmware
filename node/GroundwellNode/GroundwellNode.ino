@@ -1,5 +1,5 @@
 /*
-  GROUNDWELL sensor node v0.16.0  (capacitive soil probe + air temperature/humidity + light + UV, one board;
+  GROUNDWELL sensor node v0.17.0  (capacitive soil probe + air temperature/humidity + light + UV, one board;
                                    on the EVT1 board, soil EC and soil temperature too, no UV)
   Board:  Seeed XIAO nRF52840 (plain or Sense)
           Arduino IDE: Boards Manager URL
@@ -45,6 +45,16 @@
   default, and only applies a shorter stop time after it, so every "6 s" burst lasted 30 s (5x the radio time,
   and the hub took each one for a link window and checked the node every 10 minutes). The fast phase is set
   to the burst length. On the ESP32 test node, the DHT11 is read with a bounded timing loop (see readDHT).
+
+  v0.17.0: a linked node spends its radio on its own hub only.
+    - After a restart it no longer broadcasts nonstop for 10 minutes. That is for a node no hub has linked yet.
+    - Most bursts take no connection. Listening after each packet for one, and answering phones that ask for a name,
+      was about a fifth of the radio's use. It opens a door for its hub every 10 minutes (DOOR_MS), and keeps it open
+      for 10 minutes after a restart, after its hub was in, while settings are on trial and in FAST mode. So a move, an
+      update or new settings start within 10 minutes, or at once after a click of the button.
+    - A burst is 4 s (16 copies), not 6 s. The hub (0.18.0) listens hard at the moment a reading is due. A door burst
+      is 6 s, so there is time to connect.
+    - Anyone who connects without the link key is put out after 15 s, and nobody stays longer than a minute.
 
   v0.16.0: the light says what happened (EVT1 board). During an update over Bluetooth a node shows nothing for about two
   minutes, and nothing when it is back either, so a good update looked like a dead board (2026-12-31). Now, green:
@@ -215,7 +225,7 @@
       I2C sensors  (LIGHT_I2C) SDA -> A4, SCL -> A5
 */
 
-static const char *FW_VERSION = "0.16.0";      // EVT1 builds report "0.15.0-evt1" (see fwText)
+static const char *FW_VERSION = "0.17.0";      // EVT1 builds report "0.15.0-evt1" (see fwText)
 
 // ---------------- board choice (v0.13) ----------------
 #define BOARD_PROTO    1                         // XIAO with a v2.0 capacitive probe and breakout sensors (wiring above)
@@ -275,7 +285,9 @@ static uint32_t REPORT_MS       = 60000; // new reading every 60 s (soil changes
 static uint32_t FAST_REPORT_MS  = 5000;  // after a FAST command, for FAST_FOR_MS
 static uint32_t FAST_FOR_MS     = 300000;
 static uint16_t ADV_INTERVAL_MS = 250;   // within a burst, repeat the packet every 250 ms ...
-static uint8_t  ADV_BURST_S     = 6;     // ... for 6 s (~24 copies), then the radio sleeps
+static uint8_t  ADV_BURST_S     = 4;     // ... for 4 s (~16 copies), then the radio sleeps (v0.17.0, was 6 s)
+static const uint32_t DOOR_MS    = 10UL * 60 * 1000;   // a linked node takes a connection in one burst this often (v0.17.0) ...
+static const uint8_t  DOOR_S     = 6;                   // ... and that burst lasts at least this long
 static float    AIR_JUMP_C      = 3.0f;  // air readings that jump more than this from the last one ...
 static float    AIR_JUMP_RH     = 15.0f;
 static float    AIR_CONFIRM_C   = 1.5f;  // ... are held until the next reading lands within this of them
@@ -360,7 +372,7 @@ static const GwSet SETS[] = {
   {2,  "fast_s",          GWS_U32, &FAST_REPORT_MS,  1000, 2,       60,       5,                  GWS_INT},
   {3,  "fast_for_s",      GWS_U32, &FAST_FOR_MS,     1000, 30,      3600,     300,                GWS_INT},
   {4,  "adv_ms",          GWS_U16, &ADV_INTERVAL_MS, 1,    100,     1000,     250,                GWS_RADIO | GWS_INT},
-  {5,  "burst_s",         GWS_U8,  &ADV_BURST_S,     1,    3,       30,       6,                  GWS_RADIO | GWS_INT},
+  {5,  "burst_s",         GWS_U8,  &ADV_BURST_S,     1,    3,       30,       4,                  GWS_RADIO | GWS_INT},
   {6,  "tx_dbm",          GWS_I8,  &TX_POWER_DBM,    1,    -8,      8,        4,                  GWS_RADIO | GWS_INT},
   {7,  "window_s",        GWS_F32, &windowSet,       1,    60,      1800,     600,                GWS_BOOT | GWS_INT},
   {8,  "send",            GWS_U8,  &SEND_MASK,       1,    0,       31,       31,                 GWS_INT},
@@ -2020,10 +2032,15 @@ static void setWriteCb(uint16_t conn, BLECharacteristic *, ble_gatts_evt_write_t
 
 static void updateSetChar() { char b[400]; setText(b, sizeof b); gwSet.write(b); }
 
-static void connectCb(uint16_t) { authed = false; connects++; newNonce(); updateInfo(); updateDiag(); }
-static void disconnectCb(uint16_t, uint8_t) { authed = false; newNonce(); }
+static uint16_t connHdl = 0;
+static volatile uint32_t connAt = 0;                 // when the connection open now began (0 = none)
+static volatile uint32_t hubInAt = 0;                // when a hub last proved the link key
+static void connectCb(uint16_t h) { authed = false; connects++; connHdl = h; connAt = millis() | 1; newNonce(); updateInfo(); updateDiag(); }
+static void disconnectCb(uint16_t, uint8_t) { if (authed) hubInAt = millis() | 1; authed = false; connAt = 0; newNonce(); }
 
 static void serviceLink() {
+  // v0.17.0: a connection costs far more than sleep. Without the link key: 15 s, with it: a minute.
+  if (keyOk && connAt && millis() - connAt > (authed ? 60000UL : 15000UL)) { connAt = 0; Bluefruit.disconnect(connHdl); }
   if (setApplyDirty) {                               // a commit from the hub (v0.15.0)
     if (setErr[0]) { setSave(); Serial.printf("Settings v%u from the hub refused: %s\n", setRec.errVer, setErr); }
     else {
@@ -2140,14 +2157,26 @@ static void beginLinkServices() {
   updateSetChar();
 }
 
+// ---- link door (host-tested: tools/link_door_test.cpp) ----
+// Does this burst take a connection? Not linked, or within 10 minutes of a restart or of its hub being in: yes. On
+// trial or FAST: yes. Else once every DOOR_MS (every burst, when readings are further apart than that).
+static bool linkDoor(bool linked, bool window, bool busy, uint32_t sinceHub, uint32_t sinceDoor, uint32_t reportMs) {
+  if (!linked || window || busy || sinceHub < DOOR_MS) return true;
+  return sinceDoor >= DOOR_MS - (reportMs < DOOR_MS ? reportMs / 2 : DOOR_MS);
+}
+// ---- end link door ----
+
 static void advertise(const uint8_t *svc, uint8_t len) {
-  // Every burst accepts a connection (v0.10), so the hub can check and update the node; what a connection
-  // may do is decided by the link key and the window after a reset. In that window the node advertises
-  // continuously, for phones. While connected, the reading still goes out as a non-connectable burst.
-  updateInfo();
-  updateDiag();
-  bool connectable = Bluefruit.connected() == 0;
-  bool continuous = connectable && dfuWindowOpen();
+  // A node no hub has linked: every burst takes a connection, and in the window after a reset it advertises
+  // continuously, for a hub or a phone. A linked node (v0.17.0) opens a door now and then (linkDoor); what a
+  // connection may do is decided by the link key. While connected, the reading goes out as a non-connectable burst.
+  static uint32_t lastDoor = 0;
+  uint32_t now = millis();
+  bool fast = fastUntil && (int32_t)(fastUntil - now) > 0;
+  bool door = linkDoor(keyOk, dfuWindowOpen(), setRec.trial || fast, hubInAt ? now - hubInAt : UINT32_MAX, lastDoor ? now - lastDoor : UINT32_MAX, REPORT_MS);
+  bool connectable = Bluefruit.connected() == 0 && door;
+  bool continuous = connectable && !keyOk && dfuWindowOpen();
+  if (connectable) { lastDoor = now | 1; updateInfo(); updateDiag(); }   // what a connection reads
   Bluefruit.Advertising.stop();
   Bluefruit.Advertising.clearData();
   Bluefruit.ScanResponse.clearData();
@@ -2159,7 +2188,9 @@ static void advertise(const uint8_t *svc, uint8_t len) {
                                             : BLE_GAP_ADV_TYPE_NONCONNECTABLE_NONSCANNABLE_UNDIRECTED);
   Bluefruit.Advertising.setInterval(ADV_INTERVAL_MS * 1000 / 625, ADV_INTERVAL_MS * 1000 / 625);
   Bluefruit.Advertising.restartOnDisconnect(false);
-  Bluefruit.Advertising.start(continuous ? 0 : ADV_BURST_S);    // 0 = until the next reading replaces it
+  uint8_t secs = connectable && ADV_BURST_S < DOOR_S ? DOOR_S : ADV_BURST_S;
+  Bluefruit.Advertising.setFastTimeout(secs);                   // else the slow phase adds to it (v0.13.5)
+  Bluefruit.Advertising.start(continuous ? 0 : secs);           // 0 = until the next reading replaces it
 }
 
 #else  // GW_ESP32: Arduino Nano ESP32 test node

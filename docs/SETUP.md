@@ -10,7 +10,7 @@
   LTR390 / VEML7700 / GL5539 light, LTR390 UV                                                air + light history, once a minute
 ```
 
-**Versions:** node firmware v0.16.0 (XIAO and the Nano ESP32 test node; EVT1 board: [EVT1.md](EVT1.md)), hub firmware v0.17.0 (updates from anywhere, from the cloud dashboard, section 6; the hub updates its nodes for you, section 6; diagnostics, event records and health checks, section 5; sensors on the hub, section 4b), cloud v0.9 (one new column, added automatically on first use; no migration step). The node reads light from the GL5539 photoresistor by default; set `LIGHT_SENSOR` to `LIGHT_I2C` in the node sketch for I2C sensors (section 1b).
+**Versions:** node firmware v0.17.0 (XIAO and the Nano ESP32 test node; EVT1 board: [EVT1.md](EVT1.md)), hub firmware v0.18.0 (updates from anywhere, from the cloud dashboard, section 6; the hub updates its nodes for you, section 6; diagnostics, event records and health checks, section 5; sensors on the hub, section 4b), cloud v0.9 (one new column, added automatically on first use; no migration step). The node reads light from the GL5539 photoresistor by default; set `LIGHT_SENSOR` to `LIGHT_I2C` in the node sketch for I2C sensors (section 1b).
 
 **The hub's address:** below, `plants.local` stands for a hub without an identity. A hub with one (every hub made on the admin site) answers at its own ID from hub 0.17.0: `http://gw-0001.local`.
 
@@ -409,6 +409,8 @@ The hub can be a pot too. Wire a capacitive probe (and, if you like, a DHT11 and
 
 ### Diagnostics: `http://plants.local/diag`
 
+**From hub 0.18.0 the dashboard and this page are one page**, at the hub's own address. Health says what is wrong and what to do, Nodes has each node's link, Log the event records, Details the raw numbers, Settings the hub's tunable values. `/diag` still opens it. The checks described below are the same ones.
+
 Admin view > **Diagnostics** (same password as `/update` once one is set). It refreshes every 2 seconds. From the top: what the hub is doing now, node updates and checks, health, event records, nodes, probes, then the detail cards.
 
 **Node updates and checks (v0.13.6).** While the hub updates or links a node, a live checklist:
@@ -620,6 +622,7 @@ The hub keeps a signed node firmware (`node-fw.bin`) in its spare update slot: f
 - **Linking (pairing):** a node only accepts updates from the hub it's linked to. A node with no key links in the **10 minutes after its power-up or a reset**, to a hub whose pairing is open, next to it. From hub 0.15.6 and node 0.14.2 a linked node keeps its hub through resets; see [HUB_SETUP.md](HUB_SETUP.md#pairing-a-sensor-hub-0156-node-0142). A bench hub that isn't provisioned keeps pairing open, so it links a new node by itself as before.
 - **Battery:** the hub only updates a node whose battery reads 2.7 V or more; otherwise the update waits.
 - **Where to watch:** `http://plants.local/diag` shows the update as a checklist, each step confirmed as it goes (section 5). `http://plants.local/update` has a **Nodes** table (firmware and status for each), and the Admin view of the dashboard shows the same on each card. Serial Monitor on the hub prints every step as an `EVR` line.
+- **When it starts:** from node 0.17.0 a linked node takes a connection every 10 minutes, so a check, a move or an update starts within that time. A click of the node's button makes it at once.
 - **What a node shows:** nothing while it updates, 2 to 3 minutes. Don't press its button. An EVT1 node on 0.16.0 or later blinks green 6 times when it starts on the new firmware.
 - **If an update fails,** the node goes back to its old firmware and the hub tries again later (10 minutes, then longer gaps), with the smaller packet size older bootloaders need. If a node doesn't come back at all, the hub looks for its bootloader and finishes the job. After 4 failures it says "flash it over USB".
 - **Nodes on v0.9.1** only accept connections in their 10-minute window. After the hub is on v0.10, press each one's reset button once; the hub updates it, then links it.
