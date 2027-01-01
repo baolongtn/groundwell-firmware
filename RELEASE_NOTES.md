@@ -1,5 +1,11 @@
 ## What changed
 
+**Hub 0.23.0 and node 0.20.0: "it's me"**
+- Double click a sensor's button. It glows once, and the app opens that plant and can send you a notification. The hub's own button does the same for the hub.
+- In the app, "Which sensor is this?" makes the hub listen closely for 2 minutes, so the answer comes within seconds. Without it, it can take until the sensor's next reading, up to a minute.
+- A single click still restarts, 0.6 s after you let go, once it is clear no second click is coming. Holding 3 s and 10 s works as before.
+- Needs the cloud update that goes with it. Older hubs ignore the double click.
+
 **Hub 0.22.0: one release for EVT1 and DVT1 nodes**
 - A release now carries the node firmware for both boards. Press Update once: each hub gives each node the build for its board.
 - The hub fetches the DVT1 build only once it has a DVT1 node.

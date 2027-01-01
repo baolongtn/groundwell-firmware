@@ -35,7 +35,8 @@ The hub's button (BOOT on the XIAO, or the case button on the EVT1 board) does t
 
 | Press | Light | Does |
 |---|---|---|
-| Click | none | Restarts the hub. |
+| Double click | one long glow | "It's me" (hub 0.23.0): the app shows this hub. |
+| Click | none | Restarts the hub, 0.6 s after you let go (it waits to see if a second click comes). |
 | Hold 3 s, let go | one blink | Opens the setup hotspot for 15 minutes: the way to change Wi-Fi (new router, moved house). Scan the sticker again. |
 | Hold 10 s, let go | two blinks at 10 s, three before it restarts | Factory reset: forgets the Wi-Fi, the hub page's node settings and an unprovisioned hub's cloud settings, then restarts into setup. Keeps the identity on the sticker, the linked sensors and the board's calibration, so the customer just sets it up again from step 2. |
 

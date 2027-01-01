@@ -1,5 +1,13 @@
 /*
   GROUNDWELL hub
+  v0.23.0: "it's me". Double click a node's button (node 0.20.0) or the hub's own, and the app shows which plant or hub
+    it is, and can send a notification.
+    - A node's readings carry BTHome's trigger flag for 2 minutes after a double click. The first one heard is one press
+      (PRESS_GAP_MS): the hub uploads at once with "press":[[MAC, seconds ago]], and listens for 6 minutes.
+    - The hub's own double click: a long glow and "hpress":seconds ago. Presses are sent until an upload is accepted.
+    - The hub listens (not rests) while the upload reply says "live", so the app's "Which sensor is this?" hears a
+      press within a second or two instead of at the node's next reading.
+    - The button: a single click restarts 600 ms after it is let go, once no second click came (BtnState). Holds as before.
   v0.22.0: one release for EVT1 and DVT1 nodes.
     - The spare update slot keeps two node builds, one per board (nfws: EVT1 at 0, DVT1 at NFW_AT_1). Each node gets the
       build whose version ends like its own ("-evt1", "-dvt1"). The DVT1 one is fetched once a DVT1 node has been checked.
@@ -317,9 +325,9 @@ static const size_t FW_PUBKEY_LEN = GW_FW_KEY ? sizeof FW_PUBKEY : 0;
   #define GW_CRASH_TEST 0      // 1 = rollback test build: crashes 20 s after every boot (the GitHub build makes one)
 #endif
 #if GW_CRASH_TEST
-  #define GW_FW_VERSION "0.22.0-crashtest"
+  #define GW_FW_VERSION "0.23.0-crashtest"
 #else
-  #define GW_FW_VERSION "0.22.0"
+  #define GW_FW_VERSION "0.23.0"
 #endif
 static const char *FW_VERSION = GW_FW_VERSION;
 // Optional secrets.h (git-ignored): WIFI_SSID, WIFI_PASS, CLOUD_URL, INGEST_KEY and optionally OTA_PASS.
@@ -448,6 +456,8 @@ struct Node {
   bool other;                    // it refused this hub's key: another hub's node, left alone until it restarts (v0.18.0)
   uint32_t fastAt;               // when it last sent faster than its interval: FAST mode, or just restarted (v0.19.0)
   uint8_t refused;               // proofs refused in a row by a node on this hub's list (v0.18.0)
+  uint32_t pressAt, pressSeenAt; // v0.23.0: a double click ("it's me") began / a packet with the flag was last heard
+  bool pressTold;                // ... and the cloud has it
 };
 
 struct Sensor {
@@ -723,8 +733,10 @@ static bool pairOpen() { return !mineOnlyMode || pairLeftS() > 0; }
 // contact: a hand-over is waiting. Plain C, for tools/hub_packet_test.cpp.
 enum { LISTEN_REST, LISTEN_BASE, LISTEN_HARD };
 static const uint32_t LISTEN_BOOT_MS = 300000, LISTEN_SEARCH_MS = 900000, LOOK_MS = 70000, LOOK_EVERY_MS = 600000, LOOK_GONE_MS = 180000;
+static uint32_t listenUntil = 0;                          // v0.23.0: "live" from the cloud: listen until then
 static uint8_t listenWant(uint32_t now, bool contact) {
   if (anyDue(now, 1500, 4500)) return LISTEN_HARD;
+  if (listenUntil && (int32_t)(listenUntil - now) > 0) return LISTEN_BASE;   // someone is watching (the app's "which sensor is this?")
   if (!mineOnlyMode || now < LISTEN_BOOT_MS || pairLeftS() > 0 || contact) return LISTEN_BASE;
   int heard = 0;
   bool gone = false;
@@ -786,6 +798,15 @@ static void enqueue(uint8_t node, uint8_t ch, uint16_t raw) {
   qCount++;
 }
 
+// ---------------- "it's me" (v0.23.0) ----------------
+// A double click of a node's button sets BTHome's trigger flag in its readings for 2 minutes (node 0.20.0). The first
+// one heard after a gap of PRESS_GAP_MS is one press: the next upload goes out at once with "press":[[MAC, s ago]].
+// A double click of the hub's own button is "hpress". The cloud tells the app, which opens that plant (or the hub).
+static const uint32_t PRESS_GAP_MS = 150000;
+static volatile bool pressPending = false;          // a press the cloud hasn't had yet: upload now
+static uint32_t hubPressAt = 0, pressSnapAt = 0;    // the hub's own double click; the moment the last upload was built
+static bool hubPressTold = true;
+
 // ---------------- BLE ----------------
 // local = a reading from the hub's own sensors (v0.12): same path, but it isn't Bluetooth traffic.
 static void handlePacket(const char *mac, int rssi, uint8_t addrType, bool connectable, const BTHomePacket &p, bool local = false) {
@@ -802,6 +823,16 @@ static void handlePacket(const char *mac, int rssi, uint8_t addrType, bool conne
     n.connectable = connectable;
     n.rescueAt = 0;                                       // it's running its app again
     n.adv++;
+    if (p.trigger && !local && nodeToCloud(n)) {          // v0.23.0: "it's me", a double click of its button
+      if (!n.pressSeenAt || nowMs - n.pressSeenAt > PRESS_GAP_MS) {
+        n.pressAt = nowMs | 1;
+        n.pressTold = false;
+        pressPending = true;
+        n.fastAt = nowMs | 1;                             // listen for a while: its next readings come off the usual beat
+        evr(M_NODE, S_ACT_LO, "NODE_ITS_ME", "Node %s: double click, it's me", mac);
+      }
+      n.pressSeenAt = nowMs | 1;
+    }
     if (local && !n.local) {
       n.local = true;
       strlcpy(n.fw, FW_VERSION, sizeof n.fw);
@@ -1020,7 +1051,7 @@ static bool uploadDue(uint32_t now, bool connected) {
   uint32_t since = now - lastUpload;
   if (since >= UPLOAD_MS) return true;
   if (!connected || since < 8000) return false;
-  if (uploadSoon) return true;
+  if (uploadSoon || pressPending) return true;
   if (!uploadsOk && uploadsFail < 3 && now > 20000 && since >= 20000 && time(nullptr) > 1700000000) return true;
   return liveNow() && (qCount > 0 || since >= 30000);
 }
@@ -1801,6 +1832,15 @@ static void healthReport(String &b, uint32_t freeHeap) {   // under the lock (th
   if (!isnan(chipC)) { b += ",\"chipC\":"; b += String(chipC, 1); }
   b += '}';
   if (doId && !doTold) { b += ",\"did\":"; b += doId; }
+  pressSnapAt = now | 1;                             // v0.23.0: presses not yet told, with how long ago they began
+  if (hubPressAt && !hubPressTold) { b += ",\"hpress\":"; b += (unsigned long)(sinceMs(now, hubPressAt) / 1000); }
+  bool anyPress = false;
+  for (Node &n : nodes) {
+    if (!n.used || n.local || !n.pressAt || n.pressTold) continue;
+    b += anyPress ? ",[\"" : ",\"press\":[[\""; anyPress = true;
+    b += n.mac; b += "\","; b += (unsigned long)(sinceMs(now, n.pressAt) / 1000); b += ']';
+  }
+  if (anyPress) b += ']';
   b += ",\"near\":[";                                // [MAC, dBm, firmware, seconds since heard, linked here, state]
   bool first = true;
   for (Node &n : nodes) {
@@ -1817,8 +1857,18 @@ static void healthReport(String &b, uint32_t freeHeap) {   // under the lock (th
 static void applyCloudDo(const String &resp) {
   if (doReset == 1 && !doTold) { doReset = 2; return; }   // it carried "did": the cloud knows, so reset now (loop)
   doTold = true;                                     // this upload was accepted: a "did" in it has arrived
+  if (pressSnapAt) {                                 // v0.23.0: the presses it carried have arrived
+    bool left = false;
+    xSemaphoreTake(lock, portMAX_DELAY);
+    for (Node &n : nodes) if (n.used && n.pressAt && !n.pressTold) {
+      if ((int32_t)(pressSnapAt - n.pressAt) >= 0) n.pressTold = true; else left = true;
+    }
+    xSemaphoreGive(lock);
+    if (hubPressAt && !hubPressTold) { if ((int32_t)(pressSnapAt - hubPressAt) >= 0) hubPressTold = true; else left = true; }
+    pressPending = left;
+  }
   int a = resp.indexOf("\"live\":");
-  if (a >= 0) { long v = resp.substring(a + 7).toInt(); if (v > 0 && v <= 900) liveUntil = (millis() + v * 1000UL) | 1; }
+  if (a >= 0) { long v = resp.substring(a + 7).toInt(); if (v > 0 && v <= 900) listenUntil = liveUntil = (millis() + v * 1000UL) | 1; }
   a = resp.indexOf("\"do\":\"");
   if (a < 0) return;
   a += 6;
@@ -1970,25 +2020,34 @@ static void loadConfig() {
 }
 
 // ---- button press (host-tested: tools/button_test.cpp; the hub has a word-for-word copy) ----
-// One button, three actions, chosen by how long it is held and carried out when it is let go (v0.14.2, hub 0.15.6):
-//   click, under 3 s    BTN_CLICK   restart
+// One button, four actions, chosen by how long it is held and carried out when it is let go (v0.14.2, hub 0.15.6;
+// the double click from node 0.20.0, hub 0.23.0):
+//   click, under 3 s    BTN_CLICK   restart (after BTN_DOUBLE_MS, once it is clear no second click is coming)
+//   double click        BTN_DOUBLE  "it's me": the app shows which plant or hub this is
 //   held 3 to 10 s      BTN_HOLD    hub: open the setup hotspot; node: fast readings for 5 minutes
 //   held 10 s or more   BTN_LONG    factory reset
 // While it is held, step() returns BTN_MARK_HOLD once at 3 s and BTN_MARK_LONG once at 10 s, so the firmware can
 // blink and the person knows when to let go. Acting on release means passing 3 s on the way to 10 s does nothing.
 // A press held past 30 s is taken as a stuck or shorted button and does nothing when it ends, so a jammed case key
-// never wipes a hub. After any press the button is ignored for BTN_QUIET_MS, so contact bounce on release is never
-// read as a second click. clicked: a press came and went between two calls (the node's pin latch, which catches a
-// click shorter than its 250 ms poll); it counts only while the button is up and no press is being timed.
-enum BtnEvent : uint8_t { BTN_NONE, BTN_MARK_HOLD, BTN_MARK_LONG, BTN_CLICK, BTN_HOLD, BTN_LONG };
+// never wipes a hub. Contact bounce: after a click the button is ignored for BTN_QUIET_MS (short, so a second click
+// still counts); after a hold for BTN_QUIET_LONG_MS. clicked: a press came and went between two calls (the node's pin
+// latch, which catches a click shorter than its poll); it counts only while the button is up and no press is being
+// timed. A click waiting for its partner (pend) wants the caller to poll often: the node polls every 20 ms then.
+// A click followed by a hold is a hold: the waiting click is dropped.
+enum BtnEvent : uint8_t { BTN_NONE, BTN_MARK_HOLD, BTN_MARK_LONG, BTN_CLICK, BTN_HOLD, BTN_LONG, BTN_DOUBLE };
 static const uint32_t BTN_HOLD_MS = 3000, BTN_LONG_MS = 10000, BTN_STUCK_MS = 30000;
-static const uint32_t BTN_MIN_MS = 30, BTN_QUIET_MS = 400;
+static const uint32_t BTN_MIN_MS = 30, BTN_QUIET_MS = 60, BTN_QUIET_LONG_MS = 400, BTN_DOUBLE_MS = 600;
 // A member function, not a free one: the Arduino build writes prototypes for free functions above every type, and
 // "BtnEvent btnStep(...)" then fails to compile ("BtnEvent does not name a type").
 struct BtnState {                                   // zero it to start
-  bool held, ended; uint8_t marks; uint32_t since, endedAt;
+  bool held, ended, longEnd, pend; uint8_t marks; uint32_t since, endedAt, pendAt;
+  BtnEvent shortPress(uint32_t now) {               // a click ended: the first of two, or the second
+    if (pend && now - pendAt <= BTN_DOUBLE_MS) { pend = false; return BTN_DOUBLE; }
+    pend = true; pendAt = now;
+    return BTN_NONE;
+  }
   BtnEvent step(bool down, bool clicked, uint32_t now) {
-    bool quiet = ended && now - endedAt < BTN_QUIET_MS;
+    bool quiet = ended && now - endedAt < (longEnd ? BTN_QUIET_LONG_MS : BTN_QUIET_MS);
     if (down) {
       if (!held) {
         if (quiet) return BTN_NONE;                     // bounce just after the last press
@@ -1996,6 +2055,7 @@ struct BtnState {                                   // zero it to start
         return BTN_NONE;
       }
       uint32_t t = now - since;
+      if (t >= BTN_HOLD_MS) pend = false;               // a click, then a hold: the hold counts, not the click
       if (t >= BTN_STUCK_MS) return BTN_NONE;
       if (t >= BTN_LONG_MS && marks < 2) { marks = 2; return BTN_MARK_LONG; }
       if (t >= BTN_HOLD_MS && marks < 1) { marks = 1; return BTN_MARK_HOLD; }
@@ -2005,12 +2065,14 @@ struct BtnState {                                   // zero it to start
       held = false;
       ended = true; endedAt = now;
       uint32_t t = now - since;
+      longEnd = t >= BTN_HOLD_MS;
       if (t >= BTN_STUCK_MS) return BTN_NONE;
       if (t >= BTN_LONG_MS) return BTN_LONG;
       if (t >= BTN_HOLD_MS) return BTN_HOLD;
-      return t >= BTN_MIN_MS ? BTN_CLICK : BTN_NONE;    // shorter: a glitch on the line, not a press
+      return t >= BTN_MIN_MS ? shortPress(now) : BTN_NONE;   // shorter: a glitch on the line, not a press
     }
-    if (clicked && !quiet) { ended = true; endedAt = now; return BTN_CLICK; }
+    if (clicked && !quiet) { ended = true; endedAt = now; longEnd = false; return shortPress(now); }
+    if (pend && now - pendAt > BTN_DOUBLE_MS) { pend = false; return BTN_CLICK; }   // no second click came
     return BTN_NONE;
   }
 };
@@ -2085,6 +2147,9 @@ static void ledBegin() {
 // made on the hub page (names, dry/wet points, thresholds). It keeps what the factory put there: the identity on the
 // sticker (gwid), its node link key and linked nodes (a kit's nodes stay paired), the board's calibration (gwlocal)
 // and the update state (gwota). The setup hotspot opens on the next start, as on a new hub.
+static void ledGlow() {                              // v0.23.0: "it's me", one long glow (0.7 s), unlike any other pattern
+  ledOwn = true; ledWrite(true); delay(700); ledWrite(false); ledOwn = false;
+}
 static void ledBlink(int n) {                        // blocks: button feedback and "Blink"
   ledOwn = true;
   for (int i = 0; i < n; i++) { ledWrite(true); delay(120); ledWrite(false); if (i + 1 < n) delay(120); }
@@ -4721,6 +4786,11 @@ void loop() {
     case BTN_MARK_HOLD: ledBlink(1); break;          // 3 s: let go now for the hotspot
     case BTN_MARK_LONG: ledBlink(2); break;          // 10 s: let go now for a factory reset
     case BTN_CLICK:     buttonRestart(false); break;
+    case BTN_DOUBLE:                                 // v0.23.0: "it's me": the app shows this hub
+      hubPressAt = millis() | 1; hubPressTold = false; pressPending = true;
+      evr(M_HUB, S_ACT_LO, "HUB_ITS_ME", "Button: double click, it's me");
+      ledGlow();
+      break;
     case BTN_HOLD:      openSetup(SETUP_OPEN_MS, "button"); break;
     case BTN_LONG:      buttonRestart(true); break;
     default: break;
