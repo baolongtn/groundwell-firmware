@@ -1,5 +1,11 @@
 ## What changed
 
+**Hub 0.19.0**
+- Runs cooler: its Bluetooth receiver rests between readings. It listens when a node is due, while you add a sensor, and while a node is missing.
+- Shows the chip's temperature on its page (Details) and on the admin site.
+- Set the hub's own air correction again after this update: it will warm its air sensor less.
+- A node you move or reset is noticed within a couple of minutes. Another hub's node nearby shows within 10 minutes.
+
 **Hub 0.18.0**
 - Never connects to another hub's node. It shows it as nearby and keeps no readings from it. Moving a node still works: use Move on the admin site, or hold its button 10 s and add it.
 - Listens hard at the moment its own nodes are due, so they can send less.

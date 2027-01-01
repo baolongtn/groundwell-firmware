@@ -281,6 +281,46 @@ int main() {
   int due = 0, any = 0;
   for (uint32_t t = 0; t < 60000; t += 100) { any++; if (anyDue(fakeMs + t, 3000, 4000)) due++; }
   CHECK(due >= 28 && due <= 32);                          // 3 s of the 60, while readings arrive on time
+
+  // 10d. When the receiver may rest (v0.19.0). Only MINE is on the list; everything else here is a neighbour's.
+  {
+    mineEdit("AA:BB:CC:DD:EE:7E", false);                 // its other node, from the cases above
+    int m = findNode(MINE, false);
+    auto at = [&](uint32_t sinceMs, bool contact = false) { fakeMs = nodes[m].lastFreshAt + sinceMs; return listenWant(fakeMs, contact); };
+    auto hear = [&](uint8_t pid) { handlePacket(MINE, -60, 1, false, pkt(pid, true, 0)); };
+    fakeMs = 3600000u * 20 + LOOK_MS + 5000;              // 20 h up, just past a look round
+    hear(20); fakeMs += 60000; hear(21);
+    nodes[m].fastAt = 0; nodes[m].nextCheckAt = (fakeMs + 7200000) | 1;
+    CHECK(at(1000) == LISTEN_REST && at(30000) == LISTEN_REST && at(58000) == LISTEN_REST);
+    CHECK(at(58600) == LISTEN_HARD && at(64000) == LISTEN_HARD);
+    CHECK(at(70000) == LISTEN_BASE);                      // it missed its moment: look for it
+    CHECK(at(30000, true) == LISTEN_BASE);                // a move is waiting
+    pairUntil = nodes[m].lastFreshAt + 40000; CHECK(at(30000) == LISTEN_BASE); pairUntil = 0;
+    nodes[m].nextCheckAt = 0; CHECK(at(30000) == LISTEN_BASE); nodes[m].nextCheckAt = (fakeMs + 7200000) | 1;
+    mineOnlyMode = false; CHECK(at(30000) == LISTEN_BASE); mineOnlyMode = true;
+    // a day of readings on time: how much of it the receiver is on
+    nodes[m].nextCheckAt = (fakeMs + 900000000u) | 1;     // no check due in this stretch
+    uint8_t pid = 22; double on = 0, all = 0; uint32_t lost0 = nodes[m].lost;
+    fakeMs = nodes[m].lastFreshAt;
+    uint32_t next = fakeMs + 60000;
+    for (uint32_t k = 0; k < 864000; k++) {
+      fakeMs += 100; all++;
+      uint8_t w = listenWant(fakeMs, false);
+      on += w == LISTEN_HARD ? 0.75 : w == LISTEN_BASE ? 0.25 : 0;
+      if (fakeMs >= next + 300) { hear(pid++); next += 60000; }   // its second copy gets through
+    }
+    CHECK(nodes[m].lost == lost0);
+    printf("receiver on %.1f%% of a day with one node (25%% before)\n", 100 * on / all);
+    CHECK(on / all < 0.06);
+    // FAST mode, met while resting: 12 readings in a minute. Listen, and count nothing as lost.
+    at(60000); hear((uint8_t)(nodes[m].lastPid + 12));
+    CHECK(nodes[m].lost == lost0 && at(5000) == LISTEN_BASE && at(355000) != LISTEN_REST);
+    fakeMs = nodes[m].lastFreshAt + 60000; hear((uint8_t)(nodes[m].lastPid + 1));
+    // gone for an hour: a look round every 3 minutes, not all the time
+    nodes[m].fastAt = 0; on = all = 0;
+    for (uint32_t t = 3600000; t < 7200000; t += 1000) { all++; if (at(t) == LISTEN_BASE) on++; CHECK(at(t) != LISTEN_HARD); }
+    CHECK(on / all > 0.35 && on / all < 0.42);
+  }
   mineOnlyMode = false;
   CHECK(nodeToCloud(nodes[nn]));                          // a hub without its own identity sends every node, as before
 
