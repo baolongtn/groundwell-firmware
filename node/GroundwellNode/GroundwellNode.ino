@@ -49,6 +49,8 @@
   DVT1 (GW_BOARD = BOARD_DVT1): the same sketch for the DVT1 board (Raytac MDBT50Q-1MV2: the same nRF52840 and pins).
     Its version ends in "-dvt1", so a hub never puts an EVT1 build on it, or this one on an EVT1 node. No flash chip to put
     to sleep. The Raytac module comes blank: load the XIAO nRF52840 bootloader once over SWD. Not run on a board yet.
+  v0.21.3: on USB, the computer finds the node again after an update over the air, and after a factory reset from the hub.
+    Both restarted without leaving USB first: the port was there but hung, until the node's next restart.
   v0.21.2: private link repeats at times picked by chance, so two nodes that send together don't meet at every repeat.
     "private" = 2 is a test: 30 readings on each link in turn, to compare them at one spot.
   v0.21.1: the private link sends at once in a noisy spot too: its check for a free channel was 24 dB too strict.
@@ -255,7 +257,7 @@
       I2C sensors  (LIGHT_I2C) SDA -> A4, SCL -> A5
 */
 
-static const char *FW_VERSION = "0.21.2";      // EVT1 builds report "0.15.0-evt1" (see fwText)
+static const char *FW_VERSION = "0.21.3";      // EVT1 builds report "0.15.0-evt1" (see fwText)
 
 // ---------------- board choice (v0.13) ----------------
 #define BOARD_PROTO    1                         // XIAO with a v2.0 capacitive probe and breakout sensors (wiring above)
@@ -2168,6 +2170,7 @@ static void serviceLink() {
     Serial.println("Factory reset from the hub: hub link and settings forgotten, calibration kept. Restarting.");
     Serial.flush();
     delay(100);
+    leaveUsb();
     NVIC_SystemReset();
   }
   if (!keyDirty) return;
@@ -2241,6 +2244,9 @@ static void dfuCtrlCb(uint16_t conn_hdl, BLECharacteristic *chr, ble_gatts_evt_w
   NVIC->ICER[1] = 0xFFFFFFFF; NVIC->ICPR[1] = 0xFFFFFFFF;
 #endif
   if (sd_softdevice_vector_table_base_set(NRF_UICR->NRFFW[0]) != NRF_SUCCESS) return;
+  // Leave USB (v0.21.3): without this the computer didn't notice the update over the air, and kept a port that no
+  // longer answered, also once the new firmware ran. No wait as in leaveUsb(): it stays off until the new firmware starts.
+  if (NRF_USBD->USBPULLUP) { NRF_USBD->USBPULLUP = 0; __DSB(); }
   __set_CONTROL(0);
   bootloader_util_app_start(NRF_UICR->NRFFW[0]);
 }
