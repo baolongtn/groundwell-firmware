@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Runs link_cases.py against a pretend hub and node, 60 times as fast. Linux or Mac: python3 link_cases_test.py [cases]"""
-import os, pty, random, re, subprocess, sys, tempfile, threading, time, tty
+import http.server, os, pty, random, re, subprocess, sys, tempfile, threading, time, tty
 X, HERE = 60.0, os.path.dirname(os.path.abspath(__file__))
-WHAT = sys.argv[1] if len(sys.argv) > 1 else "versions,setup,close,switchoff,click,ping,fast,nodepower,hubblink,hubout,recover,checknow,setting,router,update,updatecut,many,spot,finish"
+WHAT = sys.argv[1] if len(sys.argv) > 1 else "versions,setup,close,busywifi,switchoff,click,ping,fast,nodepower,hubblink,hubout,recover,checknow,setting,router,update,updatecut,many,spot,finish"
 BREAK = os.environ.get("BREAK", "")                    # deaf: the private link loses a third. Cases must FAIL then
 now = lambda: time.time() * X
 D = tempfile.mkdtemp()
@@ -93,8 +93,12 @@ def world():
 
 
 threading.Thread(target=world, daemon=True).start()
+class Page(http.server.BaseHTTPRequestHandler):         # the hub's page, for busywifi
+    def do_GET(self): time.sleep(0.02); self.send_response(200); self.end_headers(); self.wfile.write(b"{}")
+    def log_message(self, *a): pass
+web = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Page); threading.Thread(target=web.serve_forever, daemon=True).start()
 env = dict(os.environ, LINK_SPEED=str(X), PYTHONUNBUFFERED="1")
-p = subprocess.Popen([sys.executable, os.path.join(HERE, "link_cases.py"), "--hub", hubp.link, "--node", nodep.link, "--out", D, "--run", WHAT, "--hours", "2.25"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env, text=True)
+p = subprocess.Popen([sys.executable, os.path.join(HERE, "link_cases.py"), "--hub", hubp.link, "--node", nodep.link, "--out", D, "--run", WHAT, "--hours", "2.25", "--ip", f"127.0.0.1:{web.server_port}"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env, text=True)
 out = ""
 
 
