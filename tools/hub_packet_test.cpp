@@ -34,6 +34,8 @@ struct Preferences {
   uint8_t getUChar(const char *k, uint8_t d) { auto i = u8.find(k); return i == u8.end() ? d : i->second; }
   uint16_t getUShort(const char *k, uint16_t d) { auto i = u16.find(k); return i == u16.end() ? d : i->second; }
 };
+static std::string said;                              // the last line on USB
+static struct { void printf(const char *f, ...) { char b[200]; va_list a; va_start(a, f); vsnprintf(b, sizeof b, f, a); va_end(a); said = b; } } Serial;
 static std::vector<std::string> events;              // "MODULE SEVERITY NAME: message", like the hub's Serial line
 enum { M_HUB, M_WIFI, M_CLOUD, M_BLE, M_NODE, M_UPDATE, M_SENS, M_OPS };
 enum { S_DIAG, S_ACT_LO, S_ACT_HI, S_CMD, S_WARN_LO, S_WARN_HI, S_FATAL };
@@ -279,7 +281,7 @@ int main() {
   CHECK(readingDue(1798000, 1800000, 3000, 4000));        // a 30 minute node
   nodeSet[findNode(MINE, false)].repMs = 60000;
   int due = 0, any = 0;
-  for (uint32_t t = 0; t < 60000; t += 100) { any++; if (anyDue(fakeMs + t, 3000, 4000)) due++; }
+  for (uint32_t t = 0; t < 60000; t += 100) { any++; if (anyDue(fakeMs + t, 3000, 4000, true)) due++; }
   CHECK(due >= 28 && due <= 32);                          // 3 s of the 60, while readings arrive on time
 
   // 10d. When the receiver may rest (v0.19.0). Only MINE is on the list; everything else here is a neighbour's.
@@ -361,6 +363,32 @@ int main() {
       CHECK(at == NET_AGAIN_MS && kicks == 35);             // already restarted once: every 6 hours, reconnecting meanwhile
       CHECK(netStep(t0, true, false, true, K, R, since, kick) == NET_WAIT && since == 0);
     }
+  }
+
+  // 12. Readings heard and lost over a day, and the private link's packets (v0.24.0).
+  {
+    memset(nodes, 0, sizeof nodes); memset(nodeDay, 0, sizeof nodeDay); memset(nodePriv, 0, sizeof nodePriv); hSlot = 0;
+    uint8_t id = 10; uint32_t adv = advTotal, rx, lo;
+    for (int m = 0; m < 26 * 60; m++) {                     // 26 hours, one reading a minute, every 20th missing
+      fakeMs += 60000;
+      id++;
+      if (m % 20 != 7) handlePacket(MINE, -70, 1, false, pkt(id, true, 1), false, true);
+      if (m % 5 == 4) rotateHealthSlot();
+    }
+    int i = findNode(MINE, false);
+    CHECK(i >= 0 && nodePriv[i]);
+    CHECK(advTotal == adv);                                 // not Bluetooth: its counter stands still
+    daySum(i, rx, lo);
+    CHECK(rx + lo >= 23 * 60 && rx + lo <= 25 * 60 + 1 && lo * 20 >= rx + lo - 40 && lo * 20 <= rx + lo + 40);
+    CHECK(nodes[i].lost == 78 && nodes[i].rx == 26 * 60 - 78);
+    fakeMs += 60000; handlePacket(MINE, -70, 1, true, pkt(++id, true, 1));
+    { char w[40]; snprintf(w, sizeof w, "#%u bluetooth -70 dBm", id); CHECK(said.find(w) != std::string::npos); }
+    CHECK(!nodePriv[i] && advTotal == adv + 1);             // back on Bluetooth
+    nodePriv[i] = true;                                     // on the private link Bluetooth doesn't listen hard for it
+    uint32_t due = fakeMs + (nodeSet[i].repMs ? nodeSet[i].repMs : NODE_INTERVAL_MS);
+    CHECK(anyDue(due, 1500, 4500, false) && !anyDue(due, 1500, 4500, true));
+    memset(&nodes[i], 0, sizeof(Node)); nodes[i].used = true; strcpy(nodes[i].mac, MINE); nodes[i].rx = 3; nodes[i].lost = 1;
+    daySum(i, rx, lo); CHECK(rx == 3 && lo == 1);           // the slot started over: the old hours don't count
   }
 
   printf(fails ? "%d FAILURES\n" : "ALL PASS\n", fails);

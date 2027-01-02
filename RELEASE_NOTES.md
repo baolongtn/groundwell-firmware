@@ -1,5 +1,12 @@
 ## What changed
 
+**Hub 0.24.1 and node 0.21.2: the private link, as a trial**
+- Readings can go over the product's own encrypted radio link, and the hub answers each one. It is off until you switch it on (admin site > hub > Settings): the hub first, then each node.
+- Bluetooth stays for pairing, settings and updates, and as the way back: after 3 readings without an answer a node returns to it by itself.
+- The admin site shows how many readings each node lost in the last hour and day, on either link. Needs the cloud update that goes with it.
+- A hub finds a missing node again, also when it only reads every 30 minutes.
+- With the trial off, nodes work exactly as on 0.20.0.
+
 **Hub 0.23.0 and node 0.20.0: "it's me"**
 - Double click a sensor's button. It glows once, and the app opens that plant and can send you a notification. The hub's own button does the same for the hub.
 - In the app, "Which sensor is this?" makes the hub listen closely for 2 minutes, so the answer comes within seconds. Without it, it can take until the sensor's next reading, up to a minute.

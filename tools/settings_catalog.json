@@ -489,6 +489,23 @@
    ]
   },
   {
+   "id": 28,
+   "key": "private",
+   "type": "u8",
+   "var": "PRIVATE_LINK",
+   "scale": 1,
+   "min": 0,
+   "max": 2,
+   "def": 0,
+   "flags": [
+    "radio",
+    "int"
+   ],
+   "boards": [
+    "evt1"
+   ]
+  },
+  {
    "id": 40,
    "key": "cal_air",
    "type": "f32",
@@ -824,6 +841,20 @@
    "max": 15,
    "def": 15,
    "flags": [
+    "int"
+   ]
+  },
+  {
+   "id": 19,
+   "key": "private",
+   "type": "u8",
+   "var": "PRIVATE_HUB",
+   "scale": 1,
+   "min": 0,
+   "max": 1,
+   "def": 0,
+   "flags": [
+    "radio",
     "int"
    ]
   },
