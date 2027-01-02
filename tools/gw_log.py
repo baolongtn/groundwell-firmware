@@ -5,6 +5,7 @@ Writes what a GROUNDWELL hub and node say over USB to a file, with the time on e
 Setup (once):  python -m pip install pyserial
 Run:           python gw_log.py                             (hub on COM30, node on COM23)
                python gw_log.py --hub COM5 --node COM7
+Type to a board: node INFO      node CFG SET private 1      hub CFG      (then Enter)
 Stop:          Ctrl+C
 
 The file is groundwell-serial-<date>-<time>.log in your Downloads folder. Close every other serial monitor first: only
@@ -39,6 +40,9 @@ class Log:
             print(line[:220], flush=True)
 
 
+SAY = {"hub": [], "node": []}                       # lines typed here, waiting for their port
+
+
 def follow(log, who, port, ask, stop):
     """Reads one port until told to stop, and opens it again each time it goes away."""
     was = None
@@ -69,6 +73,10 @@ def follow(log, who, port, ask, stop):
                             log.put(who, t)
                     if len(buf) > 4000:
                         log.put(who, buf.decode("utf-8", "replace")); buf = b""
+                while SAY[who]:
+                    t = SAY[who].pop(0)
+                    log.put("--", f"typed to {who}: {t}")
+                    s.write((t + "\n").encode())
                 if ask and time.time() - asked > 600:   # its own counts, every 10 minutes
                     asked = time.time()
                     s.write((ask + "\n").encode())
@@ -79,6 +87,16 @@ def follow(log, who, port, ask, stop):
         except Exception:
             pass
         stop.wait(0.3)
+
+
+def typed(log):
+    """Lines typed in this window: the first word says which board."""
+    for line in sys.stdin:
+        who, _, text = line.strip().partition(" ")
+        if who.lower() in SAY and text.strip():
+            SAY[who.lower()].append(text.strip())
+        elif line.strip():
+            print("Start with  hub  or  node,  for example:  node INFO")
 
 
 def awake():
@@ -100,6 +118,7 @@ def main():
     ts = [threading.Thread(target=follow, args=(log, w, p, q, stop), daemon=True) for w, p, q in (("hub", a.hub, None), ("node", a.node, "INFO"))]
     for t in ts:
         t.start()
+    threading.Thread(target=typed, args=(log,), daemon=True).start()
     try:
         last = time.time()
         while not a.hours or time.time() - t0 < a.hours * 3600:

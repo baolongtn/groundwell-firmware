@@ -23,14 +23,14 @@ So Bluetooth is not gone yet. It is the way in, and the safety net.
 
 ## Switch it on
 
-Admin site > the hub > Settings. **Hub first**, then each node: "Private link (trial)" = 1. A node changes over within about 10 minutes. To go back: nodes to 0 first, then the hub. Over USB, `CFG` works too.
+Admin site > the hub > Settings. **Hub first**, then each node: "Private link (trial)" = 1. A node changes over within about 10 minutes. To go back: nodes to 0 first, then the hub. Over USB: `CFG SET private 1`, on the hub first, then on the node.
 
 ## See how it does
 
 - Admin site > the hub > Traffic: readings lost in the last hour and day, tries per reading, and whether it went back to Bluetooth.
 - Hub, on USB: `node ... private, lost 2 of 1440` in the line it prints, and `NODE_PRIVATE`, `NODE_ASKED_OVER` events.
 - Node, on USB: `Private link: #12 answered on try 1` for each reading. `INFO` adds `sent`, `answered`, `missed`, `busy`.
-- Both at once, to a file, overnight: `python tools/gw_log.py --hub COM30 --node COM23`.
+- Both at once, to a file, overnight: `python tools/gw_log.py --hub COM30 --node COM23`. Type `node INFO` or `hub CFG SET private 1` in its window to talk to a board.
 
 ## Before it ships to customers
 
