@@ -18,12 +18,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Host tests (settings, link key HMAC, node update protocol, hub web update check, event records, signed releases, packets, hub packet handling, sensor, soil and calibration math, case button, status light, EVT1 station logic, hub provisioning, hotspot password, setup page and network list)
+      - name: Host tests (settings, link key HMAC, node update protocol, hub web update check, event records, signed releases, packets, hub packet handling, the private link and its turns, sensor, soil and calibration math, case button, status light, EVT1 station logic, hub provisioning, hotspot password, setup page and network list)
         run: |
           sudo apt-get install -y -qq libmbedtls-dev > /dev/null   # the hub's signature check, built against mbedtls
           set -e   # every line below must pass (v0.16.0: "g++ ... && ./test" let a test that didn't compile pass the build)
           cmp node/GroundwellNode/gw_hmac.h hub/GroundwellHub/gw_hmac.h || { echo "gw_hmac.h differs between node and hub"; exit 1; }
           cmp node/GroundwellNode/gw_settings.h hub/GroundwellHub/gw_settings.h || { echo "gw_settings.h differs between node and hub"; exit 1; }
+          cmp node/GroundwellNode/gw_link.h hub/GroundwellHub/gw_link.h || { echo "gw_link.h differs between node and hub"; exit 1; }
+          g++ -std=c++17 -O2 -Wall -Wextra -Wno-unused-function -o /tmp/link tools/link_test.cpp -lmbedcrypto
+          /tmp/link
           python3 tools/settings_catalog.py --check
           g++ -std=c++17 -O2 -Wall -Wextra -o /tmp/settings tools/settings_test.cpp
           /tmp/settings
@@ -48,6 +51,9 @@ jobs:
           python3 hub_packet_test_extract.py
           g++ -std=c++17 -Wall -Wno-unused-function -Wno-volatile -o /tmp/hubpkt hub_packet_test.cpp
           /tmp/hubpkt
+          python3 private_sim_extract.py
+          g++ -std=c++17 -O2 -Wall -Wno-unused -Wno-volatile -o /tmp/privsim private_sim.cpp
+          /tmp/privsim
           python3 -c "s=open('../node/GroundwellNode/GroundwellNode.ino').read(); a=s.index('// ---- sensor math'); b=s.index('// ---- end sensor math'); open('node_math.inc','w').write(s[a:b])"
           g++ -std=c++17 -Wall -o /tmp/sensormath sensor_math_test.cpp
           /tmp/sensormath

@@ -246,7 +246,7 @@
       I2C sensors  (LIGHT_I2C) SDA -> A4, SCL -> A5
 */
 
-static const char *FW_VERSION = "0.20.0";      // EVT1 builds report "0.15.0-evt1" (see fwText)
+static const char *FW_VERSION = "0.21.0";      // EVT1 builds report "0.15.0-evt1" (see fwText)
 
 // ---------------- board choice (v0.13) ----------------
 #define BOARD_PROTO    1                         // XIAO with a v2.0 capacitive probe and breakout sensors (wiring above)
@@ -391,6 +391,7 @@ static const float    SOILT_OFF_MAX = 2.0f;                          // and for 
 // (from the admin site), or type CFG commands over USB. Ids are fixed forever: the cloud's catalog uses them
 // (tools/settings_catalog.py reads this table). Defaults are the values above. See gw_settings.h for the rules.
 static uint8_t  SEND_MASK       = 31;    // what each reading carries besides moisture and supply: 1 air, 2 light, 4 UV, 8 soil EC, 16 soil temperature
+static uint8_t  PRIVATE_LINK    = 0;     // v0.21.0: 1 = readings go over the private link (private_link.h), 0 = Bluetooth only
 static float    windowSet       = 600;   // window_s: DFU_WINDOW_MS from the next restart (a running window never grows or shrinks)
 static float    calAirSh = NAN, calWaterSh = NAN, ecKSh = NAN, luxSh = NAN, airTSh = NAN, soilTSh = NAN;   // calibration in use, "-" when none
 enum : uint8_t { ID_CAL_AIR = 40, ID_CAL_WATER = 41, ID_EC_K = 42, ID_LUX_SCALE = 43, ID_AIRT_OFF = 44, ID_SOILT_OFF = 45 };
@@ -428,6 +429,7 @@ static const GwSet SETS[] = {
   {25, "ntc_settle_ms",   GWS_U16, &NTC_SETTLE_MS,   1,    1,       200,      10,                 GWS_INT},
   {26, "light_min_v",     GWS_F32, &LIGHT_MIN_VDD,   1,    2.0f,    3.3f,     2.55f,              0},
   {27, "ntc_beta",        GWS_F32, &NTC_BETA,        1,    3000,    4500,     3380,               GWS_RECAL},
+  {28, "private",         GWS_U8,  &PRIVATE_LINK,    1,    0,       1,        0,                  GWS_RADIO | GWS_INT},
 #endif
   // Calibration (written to the board's own calibration records; "-" clears one). Limits as the CAL commands.
   {ID_CAL_AIR,   "cal_air",       GWS_F32, &calAirSh,   1, 0,     4095,  NAN, GWS_CAL | GWS_INT},
@@ -1585,8 +1587,17 @@ static const char *lightName() {
 #endif
 }
 
+#if GW_EVT1 && GW_NRF52
+#include "private_link.h"                            // v0.21.0
+#else
+static const bool privNow = false;
+#endif
+
 // Bluetooth address as the hub shows it: "AA:BB:CC:DD:EE:FF".
 static void addrText(char *out) {
+#if GW_EVT1 && GW_NRF52
+  if (privNow) { snprintf(out, 18, "%02X:%02X:%02X:%02X:%02X:%02X", privMac[5], privMac[4], privMac[3], privMac[2], privMac[1], privMac[0]); return; }
+#endif
 #if GW_NRF52
   ble_gap_addr_t a = Bluefruit.getAddr();
   snprintf(out, 18, "%02X:%02X:%02X:%02X:%02X:%02X", a.addr[5], a.addr[4], a.addr[3], a.addr[2], a.addr[1], a.addr[0]);
@@ -1609,6 +1620,11 @@ static void printInfo() {
   Serial.printf("air=%s uv=%s ", airSrc, ltrOk ? "ltr390" : "none");
 #else
   Serial.printf("air=%s uv=none ", airSrc);
+#endif
+#if GW_EVT1 && GW_NRF52
+  if (privNow) Serial.printf("radio=private sent=%lu answered=%lu missed=%lu busy=%lu stuck=%lu other=%lu ", (unsigned long)dSent, (unsigned long)privAnswered,
+                             (unsigned long)privMissed, (unsigned long)dBusy, (unsigned long)dStuck, (unsigned long)dOther);
+  else Serial.printf("radio=bluetooth private=%s ", PRIVATE_LINK ? "on" : "off");
 #endif
   Serial.printf("link=%s set=%u%s ", keyOk ? "yes" : "no", setRec.ver, setRec.trial ? "t" : "");
   if (calOk) Serial.printf("cal=yes air=%u water=%u OK\n", cal.air, cal.water);
@@ -1707,6 +1723,7 @@ static void setCalWrite(const GwsList &l) {
 
 static void setRadioApply() {                         // the radio settings that need a call to take effect
 #if GW_NRF52
+  if (privNow) return;                               // the private link reads TX_POWER_DBM for every copy
   Bluefruit.setTxPower(TX_POWER_DBM);
   Bluefruit.Advertising.setFastTimeout(ADV_BURST_S);
 #endif
@@ -2356,6 +2373,9 @@ void setup() {
   pinMode(PIN_NTC_POWER, OUTPUT); digitalWrite(PIN_NTC_POWER, LOW);
   digitalWrite(PIN_OSC_EN, HIGH); pinMode(PIN_OSC_EN, OUTPUT);       // off: Q1 is a P-FET, so low would power it (v0.19.0)
   buttonBegin();                                    // SW1, with its SENSE latch
+#if GW_NRF52
+  modeRead();                                        // v0.21.0: how this start came about
+#endif
 #else
   pinMode(PIN_DHT_POWER, OUTPUT_STRONG);             // DHT11 VCC on D3 (v0.13): up to 2.5 mA while measuring
   dht.begin();
@@ -2391,19 +2411,28 @@ void setup() {
 #if GW_NRF52
   analogReference(AR_VDD4);                          // full scale = VDD -> ratiometric readings
   analogReadResolution(12);
-
+  loadKey();
+#if GW_EVT1
+  privNow = gwmHow == GWM_PRIVATE && privWanted();   // v0.21.0: this start runs the private link, and Bluetooth stays off
+#endif
+  if (privNow) {
+    wakeSem = xSemaphoreCreateBinary();
+#if GW_EVT1
+    privBegin();
+#endif
+  } else {
   Bluefruit.begin();
   Bluefruit.autoConnLed(false);
   Bluefruit.setTxPower(TX_POWER_DBM);
   Bluefruit.Advertising.setFastTimeout(ADV_BURST_S);  // v0.13.5: else the fast phase (30 s) runs before any stop time
   Bluefruit.setName("GW");
   wakeSem = xSemaphoreCreateBinary();
-  loadKey();
   beginLinkServices();
   bledis.setManufacturer("GROUNDWELL");
   bledis.setModel("Sensor node");
   bledis.setSoftwareRev(fwText);                 // firmware revision stays the bootloader's (update apps read it)
   bledis.begin();
+  }
 #else
   analogReadResolution(12);
   analogSetAttenuation(ADC_11db);                    // widest input range, about 0 to 3.1 V
@@ -2415,11 +2444,12 @@ void setup() {
   addrText(mac);
   Serial.printf("GROUNDWELL node fw %s  address %s\n", fwText, mac);
 #if GW_EVT1
-  sayStarted();                                      // green: 1 blink started, 6 on a new firmware (v0.16.0)
+  if (!privNow && gwmHow == GWM_BT) sayStarted();    // green: 1 blink started, 6 on a new firmware (v0.16.0)
 #endif
 #if GW_NRF52
+  if (privNow) Serial.println("Radio: private link");
   Serial.printf("Hub link: %s\n", keyOk ? "linked" : "not linked yet (a hub links it within 10 minutes of a reset)");
-  if (DFU_WINDOW_MS) Serial.printf("Bluetooth updates open for %lu min: nRF Connect > \"GW\" > DFU\n", (unsigned long)(DFU_WINDOW_MS / 60000));
+  if (DFU_WINDOW_MS && !privNow) Serial.printf("Bluetooth updates open for %lu min: nRF Connect > \"GW\" > DFU\n", (unsigned long)(DFU_WINDOW_MS / 60000));
 #else
   Serial.println("Arduino Nano ESP32 test node: broadcast only. The hub reads it but won't link or update it; flash it over USB.");
 #endif
@@ -2439,7 +2469,14 @@ void loop() {
 #if GW_EVT1
   static BtnState btn = {};
 #endif
-  if (nextAt == 0) nextAt = millis();
+  if (nextAt == 0) {
+    nextAt = millis();
+#if GW_EVT1 && GW_NRF52
+    if (privNow && privKeepWait > 1500) nextAt += privKeepWait - 1000;   // keep the place in the schedule: a restart takes about a second
+    while ((int32_t)(nextAt - millis()) > 0) { guardKick(); delay(20); }
+#endif
+  }
+  const uint32_t beatAt = nextAt;                    // v0.21.0: this reading's moment
 
   // v0.13: the DHT11 powers up first; soil, supply, light and UV are read during its 1.2 s warm-up.
   bool dhtNow   = dhtInUse();
@@ -2490,6 +2527,15 @@ void loop() {
   bool ident = identUntil && (int32_t)(identUntil - millis()) > 0;
   if (ident) svc[2] |= 0x04;
   else identUntil = 0;
+#if GW_EVT1 && GW_NRF52
+  guardKick();
+  if (privNow) {
+    // On the beat, it goes out GWL_SEND_AT_MS after its moment, however long the sensors took: the hub knows when to listen.
+    bool beat = !identNow && !(fastUntil && (int32_t)(fastUntil - millis()) > 0) && REPORT_MS >= 20000;
+    while (beat && (int32_t)(beatAt + GWL_SEND_AT_MS - millis()) > 0) delay(5);
+    privStart(svc, len, beat ? beatAt + GWL_SEND_AT_MS : millis(), beat);
+  } else
+#endif
   advertise(svc, len);
   setAfterReading();                                 // v0.15.0: a change on trial goes back if the hub hasn't reached the node
   uint32_t now = millis(), dt = lastSentAt ? now - lastSentAt : 0;
@@ -2530,7 +2576,21 @@ void loop() {
 #endif
   if ((int32_t)(millis() - nextAt) >= 0) nextAt = millis() + every;       // fell behind (a 10 s calibration, say)
   while ((int32_t)(nextAt - millis()) > 0) {
+#if GW_EVT1 && GW_NRF52
+    guardKick();
+    if (px.on) {                                     // v0.21.0: the copies that are due, and what came of them
+      uint8_t got = privService();
+      if (got == LT_ANSWER || got == LT_GO_BACK) Serial.printf("Private link: #%u answered on try %u\n", px.svc[4], px.copy);
+      if (got == 0xFF) Serial.printf("Private link: #%u got no answer in %u tries (%u in a row)\n", px.svc[4], px.copy, privMissRun);
+      if (got == LT_GO_BACK) modeRestart(GWM_DOOR, 0);
+      if (got == 0xFF && privMissRun >= GWM_MISSES) { if (gwmFalls < 15) gwmFalls++; modeRestart(GWM_FALL, 0); }
+    }
+    if (privNow && !px.on && !privWanted()) modeRestart(GWM_BT, 0);      // turned off over USB, or unlinked
+#endif
     serviceSerial();
+#if GW_EVT1 && GW_NRF52
+    if (privNow && (fastKick || leftMs(fastUntil))) modeRestart(GWM_DOOR, 0);   // FAST: over Bluetooth, where the hub looks for it
+#endif
     if (fastKick) {                                  // FAST (v0.13): next reading within 5 s, not up to a minute
       fastKick = false;
       uint32_t soon = millis() + FAST_REPORT_MS;
@@ -2551,18 +2611,32 @@ void loop() {
         identNow = true;
         Serial.println("Button: double click, it's me (2 minutes)");
         glow();
+#if GW_NRF52
+        if (privNow) modeRestart(GWM_DOOR, 0);       // the hub listens for private readings at their moment only
+#endif
         break;
       }
       else if (e == BTN_HOLD) {
         fastUntil = millis() + FAST_FOR_MS;
         Serial.println("Button: FAST readings for 5 minutes");
+#if GW_NRF52
+        if (privNow) modeRestart(GWM_DOOR, 0);
+#endif
         nextAt = millis();                           // read now, then every 5 s
         break;
       }
     }
 #endif
 #if GW_NRF52
-    serviceLink();
+    if (!privNow) serviceLink();
+#if GW_EVT1
+    if (!privNow) {                                  // v0.21.0: time to go private? Not within 2 s of the next reading: it keeps its place
+      bool busy = Bluefruit.connected() || btn.held || btn.pend || ident || keyDirty || setApplyDirty || setKeepDirty || (fastUntil && (int32_t)(fastUntil - millis()) > 0);
+      uint32_t toNext = nextAt - millis(), up = millis();
+      if (toNext > 2000 && toNext < nextAt - beatAt - 8000 &&
+          gwmGoPrivate(privWanted(), keyOk, setRec.trial, busy, gwmHow, gwmFalls, up, hubInAt ? up - hubInAt : UINT32_MAX)) modeRestart(GWM_PRIVATE, toNext);
+    }
+#endif
 #else
     serviceBurst();
 #endif
@@ -2572,6 +2646,9 @@ void loop() {
     uint32_t pollMs = Serial ? 50 : BUTTON_POLL_MS;   // the button is polled, so the CPU wakes four times a second at most
     if (btn.held || btn.pend) pollMs = 20;            // ... but often while a click waits for a second one (v0.20.0)
     uint32_t wait = left > pollMs ? pollMs : left;
+#if GW_NRF52
+    if (px.on && privWaitMs() < wait) wait = privWaitMs();
+#endif
 #elif GW_NRF52
     uint32_t wait = Serial ? (left > 50 ? 50 : left) : left;
 #else

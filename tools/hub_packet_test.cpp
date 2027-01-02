@@ -279,7 +279,7 @@ int main() {
   CHECK(readingDue(1798000, 1800000, 3000, 4000));        // a 30 minute node
   nodeSet[findNode(MINE, false)].repMs = 60000;
   int due = 0, any = 0;
-  for (uint32_t t = 0; t < 60000; t += 100) { any++; if (anyDue(fakeMs + t, 3000, 4000)) due++; }
+  for (uint32_t t = 0; t < 60000; t += 100) { any++; if (anyDue(fakeMs + t, 3000, 4000, true)) due++; }
   CHECK(due >= 28 && due <= 32);                          // 3 s of the 60, while readings arrive on time
 
   // 10d. When the receiver may rest (v0.19.0). Only MINE is on the list; everything else here is a neighbour's.
@@ -361,6 +361,31 @@ int main() {
       CHECK(at == NET_AGAIN_MS && kicks == 35);             // already restarted once: every 6 hours, reconnecting meanwhile
       CHECK(netStep(t0, true, false, true, K, R, since, kick) == NET_WAIT && since == 0);
     }
+  }
+
+  // 12. Readings heard and lost over a day, and the private link's packets (v0.24.0).
+  {
+    memset(nodes, 0, sizeof nodes); memset(nodeDay, 0, sizeof nodeDay); memset(nodePriv, 0, sizeof nodePriv); hSlot = 0;
+    uint8_t id = 10; uint32_t adv = advTotal, rx, lo;
+    for (int m = 0; m < 26 * 60; m++) {                     // 26 hours, one reading a minute, every 20th missing
+      fakeMs += 60000;
+      id++;
+      if (m % 20 != 7) handlePacket(MINE, -70, 1, false, pkt(id, true, 1), false, true);
+      if (m % 5 == 4) rotateHealthSlot();
+    }
+    int i = findNode(MINE, false);
+    CHECK(i >= 0 && nodePriv[i]);
+    CHECK(advTotal == adv);                                 // not Bluetooth: its counter stands still
+    daySum(i, rx, lo);
+    CHECK(rx + lo >= 23 * 60 && rx + lo <= 25 * 60 + 1 && lo * 20 >= rx + lo - 40 && lo * 20 <= rx + lo + 40);
+    CHECK(nodes[i].lost == 78 && nodes[i].rx == 26 * 60 - 78);
+    fakeMs += 60000; handlePacket(MINE, -70, 1, true, pkt(++id, true, 1));
+    CHECK(!nodePriv[i] && advTotal == adv + 1);             // back on Bluetooth
+    nodePriv[i] = true;                                     // on the private link Bluetooth doesn't listen hard for it
+    uint32_t due = fakeMs + (nodeSet[i].repMs ? nodeSet[i].repMs : NODE_INTERVAL_MS);
+    CHECK(anyDue(due, 1500, 4500, false) && !anyDue(due, 1500, 4500, true));
+    memset(&nodes[i], 0, sizeof(Node)); nodes[i].used = true; strcpy(nodes[i].mac, MINE); nodes[i].rx = 3; nodes[i].lost = 1;
+    daySum(i, rx, lo); CHECK(rx == 3 && lo == 1);           // the slot started over: the old hours don't count
   }
 
   printf(fails ? "%d FAILURES\n" : "ALL PASS\n", fails);

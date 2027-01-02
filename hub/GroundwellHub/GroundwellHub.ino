@@ -325,9 +325,9 @@ static const size_t FW_PUBKEY_LEN = GW_FW_KEY ? sizeof FW_PUBKEY : 0;
   #define GW_CRASH_TEST 0      // 1 = rollback test build: crashes 20 s after every boot (the GitHub build makes one)
 #endif
 #if GW_CRASH_TEST
-  #define GW_FW_VERSION "0.23.0-crashtest"
+  #define GW_FW_VERSION "0.24.0-crashtest"
 #else
-  #define GW_FW_VERSION "0.23.0"
+  #define GW_FW_VERSION "0.24.0"
 #endif
 static const char *FW_VERSION = GW_FW_VERSION;
 // Optional secrets.h (git-ignored): WIFI_SSID, WIFI_PASS, CLOUD_URL, INGEST_KEY and optionally OTA_PASS.
@@ -392,6 +392,7 @@ static uint8_t  HUB_WIFI_PS          = WIFI_PS_MAX_MODEM;   // Wi-Fi sleep betwe
 static const int      SETUP_BTN2_PIN   = D9;                 // the case button (SW1) on the EVT1 board; free and pulled up on a bare XIAO
 static uint32_t CHECK_EVERY_MS = 24UL * 3600 * 1000;         // routine check of each node: version, battery, settings
 static float    UPDATE_MIN_V   = 2.7f;                       // a node update waits below this: a coin cell may sag mid-update
+static uint8_t  PRIVATE_HUB    = 0;                          // v0.24.0: 1 = the private link is on (private_hub.h); its nodes need it on too
 static uint8_t  UP_MASK        = 15;                         // v0.16.0: what the upload carries besides moisture: 1 air, 2 light, 4 soil EC, 8 UV
 // ========================================================
 
@@ -696,10 +697,11 @@ static bool readingDue(uint32_t since, uint32_t period, uint32_t early, uint32_t
   uint32_t ph = since % period;
   return ph + early >= period || ph <= late;
 }
-static bool anyDue(uint32_t now, uint32_t early, uint32_t late) {   // one of this hub's nodes (under the lock)
+static bool nodePriv[MAX_NODES];                    // v0.24.0: its last reading came over the private link
+static bool anyDue(uint32_t now, uint32_t early, uint32_t late, bool btOnly) {   // one of this hub's nodes (under the lock)
   for (int i = 0; i < MAX_NODES; i++) {
     const Node &n = nodes[i];
-    if (n.used && !n.local && !n.updating && n.lastFreshAt && nodeToCloud(n) &&
+    if (n.used && !n.local && !n.updating && n.lastFreshAt && nodeToCloud(n) && !(btOnly && nodePriv[i]) &&
         readingDue(now - n.lastFreshAt, nodeSet[i].repMs ? nodeSet[i].repMs : NODE_INTERVAL_MS, early, late)) return true;
   }
   return false;
@@ -732,10 +734,11 @@ static bool pairOpen() { return !mineOnlyMode || pairLeftS() > 0; }
 // What the Bluetooth receiver should do now (v0.19.0; under the lock). Rest, unless there is something to hear.
 // contact: a hand-over is waiting. Plain C, for tools/hub_packet_test.cpp.
 enum { LISTEN_REST, LISTEN_BASE, LISTEN_HARD };
-static const uint32_t LISTEN_BOOT_MS = 300000, LISTEN_SEARCH_MS = 900000, LOOK_MS = 70000, LOOK_EVERY_MS = 600000, LOOK_GONE_MS = 180000;
+static const uint32_t LISTEN_BOOT_MS = 300000, LISTEN_SEARCH_MS = 900000, LOOK_MS = 70000, LOOK_EVERY_MS = 607000, LOOK_GONE_MS = 187000;   // no even minutes: a node with a reading every 30 min would be at the same spot each time, and never be found
+static uint32_t bleHardUntil = 0;                         // v0.24.0: a node was asked over from the private link: it is about to call
 static uint32_t listenUntil = 0;                          // v0.23.0: "live" from the cloud: listen until then
 static uint8_t listenWant(uint32_t now, bool contact) {
-  if (anyDue(now, 1500, 4500)) return LISTEN_HARD;
+  if (anyDue(now, 1500, 4500, true) || (bleHardUntil && (int32_t)(bleHardUntil - now) > 0)) return LISTEN_HARD;
   if (listenUntil && (int32_t)(listenUntil - now) > 0) return LISTEN_BASE;   // someone is watching (the app's "which sensor is this?")
   if (!mineOnlyMode || now < LISTEN_BOOT_MS || pairLeftS() > 0 || contact) return LISTEN_BASE;
   int heard = 0;
@@ -750,7 +753,7 @@ static uint8_t listenWant(uint32_t now, bool contact) {
     if (since > per + 4500) {                            // it missed its moment: look for it, later now and then
       if (since < per + LISTEN_SEARCH_MS) return LISTEN_BASE;
       gone = true;
-    } else if (!n.nextCheckAt || (int32_t)(now - n.nextCheckAt) >= 0) return LISTEN_BASE;   // due for a check: a click of its button should be heard
+    } else if (!nodePriv[i] && (!n.nextCheckAt || (int32_t)(now - n.nextCheckAt) >= 0)) return LISTEN_BASE;   // due for a check: a click of its button should be heard
   }
   if (heard < mineN) gone = true;                         // on the list, not heard since the start
   return now % (gone ? LOOK_GONE_MS : LOOK_EVERY_MS) < LOOK_MS ? LISTEN_BASE : LISTEN_REST;
@@ -768,6 +771,7 @@ static int findNode(const char *mac, bool create) {
   if (!create) return -1;
   for (int i = 0; i < MAX_NODES; i++) if (!nodes[i].used) {
     memset(&nodes[i], 0, sizeof(Node));
+    nodePriv[i] = false;
     nodes[i].used = true;
     strlcpy(nodes[i].mac, mac, sizeof(nodes[i].mac));
     return i;
@@ -809,14 +813,15 @@ static bool hubPressTold = true;
 
 // ---------------- BLE ----------------
 // local = a reading from the hub's own sensors (v0.12): same path, but it isn't Bluetooth traffic.
-static void handlePacket(const char *mac, int rssi, uint8_t addrType, bool connectable, const BTHomePacket &p, bool local = false) {
+static void handlePacket(const char *mac, int rssi, uint8_t addrType, bool connectable, const BTHomePacket &p, bool local = false, bool priv = false) {
   if (p.nCounts == 0 && !p.hasMoist && !(local && p.hasTemp)) return;   // the hub board's air sensor sends no probe (v0.15.0)
-  if (!local) { advHeard++; advTotal++; }
+  if (!local && !priv) { advHeard++; advTotal++; }
   xSemaphoreTake(lock, portMAX_DELAY);
   int ni = findNode(mac, local || nodeMayTakeSlot(mac));
   if (ni >= 0) {
     Node &n = nodes[ni];
     uint32_t nowMs = millis();
+    nodePriv[ni] = priv;
     n.lastSeen = nowMs;
     n.rssi = (int8_t)rssi;
     n.addrType = addrType;
@@ -1014,12 +1019,30 @@ static void pushDay() {
   lastDayPush = millis();
 }
 
+// Readings heard and lost, by the hour for a day (v0.24.0). Counted from each node's own numbering, so it is what the node
+// made against what arrived, over Bluetooth or the private link. A node that is away counts once it is heard again.
+struct NodeDay { uint32_t rx0, lost0; uint16_t rx[24], lost[24]; uint8_t h; };
+static NodeDay nodeDay[MAX_NODES];
+static void dayHour(int i) {                        // an hour is over (under the lock)
+  NodeDay &d = nodeDay[i]; const Node &n = nodes[i];
+  if (n.rx < d.rx0) memset(&d, 0, sizeof d);         // the slot went to another node
+  d.rx[d.h] = (uint16_t)(n.rx - d.rx0); d.lost[d.h] = (uint16_t)(n.lost - d.lost0);
+  d.rx0 = n.rx; d.lost0 = n.lost; d.h = (d.h + 1) % 24;
+}
+static void daySum(int i, uint32_t &rx, uint32_t &lost) {
+  const NodeDay &d = nodeDay[i]; const Node &n = nodes[i];
+  bool same = n.rx >= d.rx0;
+  rx = same ? n.rx - d.rx0 : n.rx; lost = same ? n.lost - d.lost0 : n.lost;
+  for (int k = 0; same && k < 24; k++) { rx += d.rx[k]; lost += d.lost[k]; }
+}
+
 // Health window (v0.12): every 5 minutes start a new slot, dropping the one from an hour ago.
 static void rotateHealthSlot() {
   xSemaphoreTake(lock, portMAX_DELAY);
   hSlot = (hSlot + 1) % H_SLOTS;
   for (int i = 0; i < MAX_NODES; i++) { Node &n = nodes[i]; n.hRx[hSlot] = n.hLost[hSlot] = n.hAdv[hSlot] = n.hStale[hSlot] = 0; n.hRssi[hSlot] = 0; }
   if (hSlots < H_SLOTS) hSlots++;
+  if (hSlot == 0) for (int i = 0; i < MAX_NODES; i++) if (nodes[i].used) dayHour(i);
   hSlotAt = millis();
   xSemaphoreGive(lock);
 }
@@ -1056,6 +1079,7 @@ static bool uploadDue(uint32_t now, bool connected) {
   return liveNow() && (qCount > 0 || since >= 30000);
 }
 static void healthReport(String &body, uint32_t freeHeap);
+static void linkReport(String &body);
 static void applyCloudDo(const String &resp);
 static void cloudFwParse(const String &r);          // v0.14.0: updates from the cloud
 static void fwReport(String &b);
@@ -1088,6 +1112,7 @@ static void uploadBatch() {
   fwReport(body);                                   // v0.14.0: versions and update state for the cloud dashboard
   handReport(body);                                 // v0.15.5: hand-over results
   healthReport(body, ESP.getFreeHeap());            // v0.17.0: how the hub is, and every node it hears
+  linkReport(body);                                 // v0.24.0: readings heard and lost, per node
   setReport(body);                                  // v0.16.0: settings in force, the hub's and the nodes' read since the last report
   if (mineOnlyMode && pairLeftS()) { body += ",\"pair\":"; body += pairLeftS(); }   // v0.15.6: the app shows "your hub is listening"
   body += ",\"sensors\":[";
@@ -1615,6 +1640,7 @@ static const GwSet SETS[] = {
   {16, "update_min_v",     GWS_F32, &UPDATE_MIN_V,         1,       2.4f,   3.2f,   2.7f,    0},
   {17, "pair_rssi",        GWS_I8,  &PAIR_RSSI_MIN,        1,       -90,    -30,    -65,     GWS_INT},
   {18, "upload_mask",      GWS_U8,  &UP_MASK,              1,       0,      15,     15,      GWS_INT},
+  {19, "private",          GWS_U8,  &PRIVATE_HUB,          1,       0,      1,      0,       GWS_RADIO | GWS_INT},
   // The hub's own sensors (local_sensors.h, a hub board or wired probes)
   {30, "own_report_s",     GWS_U32, &REPORT_MS,            1000,    5,      3600,   60,      GWS_INT},
   {31, "own_cap_settle_ms",GWS_U16, &CAP_SETTLE_MS,        1,       20,     1000,   150,     GWS_RECAL | GWS_INT},
@@ -4606,6 +4632,28 @@ static void localStart() {
 }
 
 // ---------------- setup / loop ----------------
+#include "private_hub.h"                           // the private link (v0.24.0)
+
+// Each node's link, for the admin site (v0.24.0): [MAC, 1 private or 0 Bluetooth, heard and lost in the last hour, heard and
+// lost in the last day, tries per reading x10, falls back to Bluetooth].
+static void linkReport(String &b) {                  // under the lock (the upload snapshot)
+  char t[110];
+  bool first = true;
+  b += ",\"link\":[";
+  for (int i = 0; i < MAX_NODES; i++) {
+    const Node &n = nodes[i];
+    if (!n.used || n.local || !nodeToCloud(n)) continue;
+    uint32_t hr = 0, hl = 0, dr = 0, dl = 0;
+    for (int k = 0; k < H_SLOTS; k++) { hr += n.hRx[k]; hl += n.hLost[k]; }
+    daySum(i, dr, dl);
+    const PrivPeer *p = privPeer(n.mac, false);
+    snprintf(t, sizeof t, "%s[\"%s\",%d,%lu,%lu,%lu,%lu,%d,%d]", first ? "" : ",", n.mac, nodePriv[i], (unsigned long)hr, (unsigned long)hl, (unsigned long)dr, (unsigned long)dl,
+             p && nodePriv[i] ? (int)lroundf(p->tries * 10) : 0, p ? p->falls : 0);
+    b += t; first = false;
+  }
+  b += ']';
+}
+
 void setup() {
   Serial.begin(115200);
   delay(300);
@@ -4762,6 +4810,7 @@ void loop() {
     for (int k = 0; k < nw; k++) evr(M_NODE, up[k] ? S_ACT_HI : S_WARN_HI, up[k] ? "NODE_ONLINE" : "NODE_OFFLINE", up[k] ? "Node %s online" : "Node %s offline (nothing heard for %lu s)", went[k], (unsigned long)(STALE_MS / 1000));
   }
   trialMaybeConfirm();
+  privLoop();                                      // v0.24.0
   nodeUpdaterLoop();
   cloudFwLoop();                                   // a release asked for on the cloud dashboard (v0.14.0)
 
@@ -4904,7 +4953,7 @@ void loop() {
     for (const Hand &h : hands) if (h.used && h.op == 't') contact = true;
     xSemaphoreTake(lock, portMAX_DELAY);
     uint8_t want = listenWant(now, contact);
-    dueSoon = anyDue(now, 6000, 4500);
+    dueSoon = anyDue(now, 6000, 6500, false);   // a private reading comes 2.5 s after its moment
     xSemaphoreGive(lock);
     if (want != listenMode && !jobBusy && !otaBusy) {
       listenOnMs += listenedMs(now);
@@ -4950,8 +4999,9 @@ void loop() {
     Serial.printf(shown ? "| BLE %u heard, %u new" : "no nodes heard yet (BLE %u heard, %u new)", (unsigned)advHeard, (unsigned)advFresh);
     xSemaphoreTake(lock, portMAX_DELAY);
     for (int i = 0; i < MAX_NODES; i++) if (nodes[i].used && nodes[i].ivlMs)
-      Serial.printf(" | node %s every %.1f s", nodes[i].mac + 12, nodes[i].ivlMs / 1000.0f);
+      Serial.printf(" | node %s every %.1f s%s, lost %lu of %lu", nodes[i].mac + 12, nodes[i].ivlMs / 1000.0f, nodePriv[i] ? " private" : "", (unsigned long)nodes[i].lost, (unsigned long)(nodes[i].lost + nodes[i].rx));
     xSemaphoreGive(lock);
+    if (PRIVATE_HUB) Serial.printf(" | private link %s, %lu good, %lu not ours", privMode == PRIV_HIGH ? "high" : privMode == PRIV_LOW ? "low" : "off", (unsigned long)privGood, (unsigned long)(privBad + privOther));
     Serial.println();
     advHeard = advFresh = 0;
   }
