@@ -26,8 +26,19 @@ static const uint8_t  GWL_MAX = 1 + GWL_HEAD + GWL_CLEAR + GWL_CTL + GWL_DATA_MA
 static const uint16_t GWL_SEND_AT_MS = 2500;      // a reading goes out this long after its moment, so its length doesn't matter
 static const uint16_t GWL_LAST_MS = 3700;         // the last copy goes out within this
 
-// When copy n goes out, after the first. Three quick repeats for a collision, then spread out.
-static inline uint16_t gwlDelay(uint8_t n) { return n == 0 ? 0 : n == 1 ? 8 : n == 2 ? 20 : n == 3 ? 40 : 40 + (n - 3) * 300; }
+// When copy n goes out, after the first. Three quick repeats, then spread out. Each wait has a part picked by chance
+// (pick: gwlPick, new for every copy), so two nodes that send at the same moment don't meet again at every repeat. Their
+// clocks can keep them in step for an hour. A frame takes 3 ms.
+static inline uint16_t gwlDelay(uint8_t n, uint32_t pick) {
+  return n == 0 ? 0 : n == 1 ? 6 + pick % 10 : n == 2 ? 22 + pick % 16 : n == 3 ? 46 + pick % 30 : 40 + (n - 3) * 300 - 150 + pick % 200;
+}
+static inline uint32_t gwlPick(const uint8_t mac[6], uint32_t seq, uint8_t n) {
+  uint32_t h = 2166136261u;
+  for (int i = 0; i < 6; i++) h = (h ^ mac[i]) * 16777619u;
+  for (int i = 0; i < 4; i++) h = (h ^ (uint8_t)(seq >> (8 * i))) * 16777619u;
+  h = (h ^ n) * 16777619u;
+  h ^= h >> 15; h *= 0x85EBCA6Bu; return h ^ h >> 13;
+}
 
 enum : uint8_t { GWL_ON_BEAT = 1 };                // flags: this reading is on the node's regular schedule
 struct GwlCtl {
@@ -153,9 +164,12 @@ static const uint32_t GWM_AFTER_HUB_MS = 180000, GWM_WINDOW_MS = 600000;
 static const uint8_t  GWM_MISSES = 3;              // readings in a row without an answer: back to Bluetooth
 // How long it stays on Bluetooth after falling back: 30 min, then 2, 6 and 12 h while the private link keeps failing.
 static inline uint32_t gwmFallMs(uint8_t falls) { return (falls <= 1 ? 30UL : falls == 2 ? 120UL : falls == 3 ? 360UL : 720UL) * 60000UL; }
-// On Bluetooth: time to go private? sinceHub: ms since a hub last proved the key (UINT32_MAX: not since the start).
-static inline bool gwmGoPrivate(bool wanted, bool linked, bool trial, bool busy, uint8_t how, uint8_t falls, uint32_t up, uint32_t sinceHub) {
+// "private" = 2 compares the two links at one spot: 30 readings on each in turn, 10 minutes at least, and no falling back.
+static inline uint32_t gwmCompareMs(uint32_t period) { uint32_t t = 30 * period + period / 2; return t < 600000 ? 600000 : t; }
+// On Bluetooth: time to go private? compare: gwmCompareMs, or 0. sinceHub: ms since a hub last proved the key (UINT32_MAX: not since the start).
+static inline bool gwmGoPrivate(bool wanted, bool linked, bool trial, bool busy, uint8_t how, uint8_t falls, uint32_t up, uint32_t sinceHub, uint32_t compare = 0) {
   if (!wanted || !linked || trial || busy) return false;
+  if (compare) return up >= compare;
   if (how == GWM_FALL) return up >= gwmFallMs(falls);
   if (sinceHub != UINT32_MAX) return sinceHub >= GWM_AFTER_HUB_MS;
   return up >= GWM_WINDOW_MS;

@@ -49,6 +49,8 @@
   DVT1 (GW_BOARD = BOARD_DVT1): the same sketch for the DVT1 board (Raytac MDBT50Q-1MV2: the same nRF52840 and pins).
     Its version ends in "-dvt1", so a hub never puts an EVT1 build on it, or this one on an EVT1 node. No flash chip to put
     to sleep. The Raytac module comes blank: load the XIAO nRF52840 bootloader once over SWD. Not run on a board yet.
+  v0.21.2: private link repeats at times picked by chance, so two nodes that send together don't meet at every repeat.
+    "private" = 2 is a test: 30 readings on each link in turn, to compare them at one spot.
   v0.21.1: the private link sends at once in a noisy spot too: its check for a free channel was 24 dB too strict.
   v0.21.0 (EVT1, DVT1): the private link, switched off. Setting 28 "private" = 1 sends readings over IEEE 802.15.4 instead
     of Bluetooth: encrypted, answered by the hub, repeated up to 16 times until the answer comes (private_link.h, gw_link.h).
@@ -253,7 +255,7 @@
       I2C sensors  (LIGHT_I2C) SDA -> A4, SCL -> A5
 */
 
-static const char *FW_VERSION = "0.21.1";      // EVT1 builds report "0.15.0-evt1" (see fwText)
+static const char *FW_VERSION = "0.21.2";      // EVT1 builds report "0.15.0-evt1" (see fwText)
 
 // ---------------- board choice (v0.13) ----------------
 #define BOARD_PROTO    1                         // XIAO with a v2.0 capacitive probe and breakout sensors (wiring above)
@@ -398,7 +400,7 @@ static const float    SOILT_OFF_MAX = 2.0f;                          // and for 
 // (from the admin site), or type CFG commands over USB. Ids are fixed forever: the cloud's catalog uses them
 // (tools/settings_catalog.py reads this table). Defaults are the values above. See gw_settings.h for the rules.
 static uint8_t  SEND_MASK       = 31;    // what each reading carries besides moisture and supply: 1 air, 2 light, 4 UV, 8 soil EC, 16 soil temperature
-static uint8_t  PRIVATE_LINK    = 0;     // v0.21.0: 1 = readings go over the private link (private_link.h), 0 = Bluetooth only
+static uint8_t  PRIVATE_LINK    = 0;     // v0.21.0: 1 = readings go over the private link (private_link.h), 0 = Bluetooth only, 2 = a test: both in turn
 static float    windowSet       = 600;   // window_s: DFU_WINDOW_MS from the next restart (a running window never grows or shrinks)
 static float    calAirSh = NAN, calWaterSh = NAN, ecKSh = NAN, luxSh = NAN, airTSh = NAN, soilTSh = NAN;   // calibration in use, "-" when none
 enum : uint8_t { ID_CAL_AIR = 40, ID_CAL_WATER = 41, ID_EC_K = 42, ID_LUX_SCALE = 43, ID_AIRT_OFF = 44, ID_SOILT_OFF = 45 };
@@ -436,7 +438,7 @@ static const GwSet SETS[] = {
   {25, "ntc_settle_ms",   GWS_U16, &NTC_SETTLE_MS,   1,    1,       200,      10,                 GWS_INT},
   {26, "light_min_v",     GWS_F32, &LIGHT_MIN_VDD,   1,    2.0f,    3.3f,     2.55f,              0},
   {27, "ntc_beta",        GWS_F32, &NTC_BETA,        1,    3000,    4500,     3380,               GWS_RECAL},
-  {28, "private",         GWS_U8,  &PRIVATE_LINK,    1,    0,       1,        0,                  GWS_RADIO | GWS_INT},
+  {28, "private",         GWS_U8,  &PRIVATE_LINK,    1,    0,       2,        0,                  GWS_RADIO | GWS_INT},
 #endif
   // Calibration (written to the board's own calibration records; "-" clears one). Limits as the CAL commands.
   {ID_CAL_AIR,   "cal_air",       GWS_F32, &calAirSh,   1, 0,     4095,  NAN, GWS_CAL | GWS_INT},
@@ -2605,9 +2607,10 @@ void loop() {
       if (got == LT_ANSWER || got == LT_GO_BACK) Serial.printf("Private link: #%u answered on try %u\n", px.svc[4], px.copy);
       if (got == 0xFF) Serial.printf("Private link: #%u got no answer in %u tries (%u in a row)\n", px.svc[4], px.copy, privMissRun);
       if (got == LT_GO_BACK) modeRestart(GWM_DOOR, 0);
-      if (got == 0xFF && privMissRun >= GWM_MISSES) { if (gwmFalls < 15) gwmFalls++; modeRestart(GWM_FALL, 0); }
+      if (got == 0xFF && privMissRun >= GWM_MISSES && !privCompare()) { if (gwmFalls < 15) gwmFalls++; modeRestart(GWM_FALL, 0); }
     }
     if (privNow && !px.on && !privWanted()) modeRestart(GWM_BT, 0);      // turned off over USB, or unlinked
+    if (privNow && !px.on && privCompare() && millis() > privCompare()) modeRestart(GWM_DOOR, 0);   // comparing: Bluetooth's turn
 #endif
     serviceSerial();
 #if GW_EVT1 && GW_NRF52
@@ -2656,7 +2659,7 @@ void loop() {
       bool busy = Bluefruit.connected() || btn.held || btn.pend || ident || keyDirty || setApplyDirty || setKeepDirty || (fastUntil && (int32_t)(fastUntil - millis()) > 0);
       uint32_t toNext = nextAt - millis(), up = millis();
       if (toNext > 2000 && toNext < nextAt - beatAt - 8000 &&
-          gwmGoPrivate(privWanted(), keyOk, setRec.trial, busy, gwmHow, gwmFalls, up, hubInAt ? up - hubInAt : UINT32_MAX)) modeRestart(GWM_PRIVATE, toNext);
+          gwmGoPrivate(privWanted(), keyOk, setRec.trial, busy, gwmHow, gwmFalls, up, hubInAt ? up - hubInAt : UINT32_MAX, privCompare())) modeRestart(GWM_PRIVATE, toNext);
     }
 #endif
 #else

@@ -34,6 +34,8 @@ struct Preferences {
   uint8_t getUChar(const char *k, uint8_t d) { auto i = u8.find(k); return i == u8.end() ? d : i->second; }
   uint16_t getUShort(const char *k, uint16_t d) { auto i = u16.find(k); return i == u16.end() ? d : i->second; }
 };
+static std::string said;                              // the last line on USB
+static struct { void printf(const char *f, ...) { char b[200]; va_list a; va_start(a, f); vsnprintf(b, sizeof b, f, a); va_end(a); said = b; } } Serial;
 static std::vector<std::string> events;              // "MODULE SEVERITY NAME: message", like the hub's Serial line
 enum { M_HUB, M_WIFI, M_CLOUD, M_BLE, M_NODE, M_UPDATE, M_SENS, M_OPS };
 enum { S_DIAG, S_ACT_LO, S_ACT_HI, S_CMD, S_WARN_LO, S_WARN_HI, S_FATAL };
@@ -380,6 +382,7 @@ int main() {
     CHECK(rx + lo >= 23 * 60 && rx + lo <= 25 * 60 + 1 && lo * 20 >= rx + lo - 40 && lo * 20 <= rx + lo + 40);
     CHECK(nodes[i].lost == 78 && nodes[i].rx == 26 * 60 - 78);
     fakeMs += 60000; handlePacket(MINE, -70, 1, true, pkt(++id, true, 1));
+    { char w[40]; snprintf(w, sizeof w, "#%u bluetooth -70 dBm", id); CHECK(said.find(w) != std::string::npos); }
     CHECK(!nodePriv[i] && advTotal == adv + 1);             // back on Bluetooth
     nodePriv[i] = true;                                     // on the private link Bluetooth doesn't listen hard for it
     uint32_t due = fakeMs + (nodeSet[i].repMs ? nodeSet[i].repMs : NODE_INTERVAL_MS);

@@ -3,6 +3,8 @@
 //   python3 private_sim_extract.py && g++ -std=c++17 -O2 -Wall -Wno-unused -o /tmp/privsim private_sim.cpp && /tmp/privsim
 #include "private_stand.inc"
 #include <random>
+#include <tuple>
+#include <algorithm>
 static uint32_t NODE_INTERVAL_MS = 60000; static const uint32_t CLIMATE_MS = 60000;
 #include "../hub/GroundwellHub/bthome.h"
 SemaphoreHandle_t lock; Preferences prefs;
@@ -65,7 +67,7 @@ struct Sim {
           if (x.priv) { x.on = true; x.copy = 0; x.t0 = beat + GWL_SEND_AT_MS; }
           else { x.btEnd = t + 1000 + 4000; x.btNext = t + 1000; x.door = true; }
         }
-        if (x.priv && x.on && t >= x.t0 + gwlDelay(x.copy)) {
+        if (x.priv && x.on && t >= x.t0 + gwlDelay(x.copy, (uint32_t)rg())) {
           x.sent++; bool heard = hubUp && chance(q * (pm == PRIV_HIGH ? .9 : pm == PRIV_LOW ? .35 : 0)), ans = false, door = false;
           if (heard) {
             PrivPeer *p = peer(x.mac); int i = findNode(x.mac, false);
@@ -98,7 +100,36 @@ struct Sim {
   }
 };
 
+// Nodes that send in the same instant, to the 0.1 ms. Two frames that overlap are both lost (the worst case: really the
+// stronger one often gets through). Their clocks differ by a few millionths, so they stay in step for a long time.
+struct Crowd { uint32_t made = 0, lost = 0, falls = 0; double tries = 0; };
+static Crowd crowd(int n, double spreadMs, double ppm, double q, bool pick, double hours) {
+  struct M { double next, t; uint8_t mac[6]; uint32_t seq = 0; int copy = -1, run = 0; double ppm; } m[32]; Crowd r;
+  for (int i = 0; i < n; i++) { m[i].next = 1000 + spreadMs * i; m[i].ppm = ppm * i; for (auto &b : m[i].mac) b = (uint8_t)rg(); }
+  auto delay = [&](M &x) { int c = x.copy; return pick ? (double)gwlDelay(c, gwlPick(x.mac, x.seq, c)) : c == 0 ? 0. : c == 1 ? 8. : c == 2 ? 20. : c == 3 ? 40. : 40. + (c - 3) * 300; };
+  const double AIR = 3.2;
+  for (double beat = 0; beat < hours * 60; beat++) {
+    for (int i = 0; i < n; i++) { m[i].copy = 0; m[i].seq++; m[i].t = m[i].next; m[i].next += 60000 * (1 + m[i].ppm / 1e6); r.made++; }
+    for (;;) {                                        // the next frame on the air, and whoever talks over it
+      int k = -1; for (int i = 0; i < n; i++) if (m[i].copy >= 0 && (k < 0 || m[i].t < m[k].t)) k = i;
+      if (k < 0) break;
+      int hit[32], h = 0; double end = m[k].t + AIR; hit[h++] = k;
+      for (bool more = true; more;) { more = false; for (int i = 0; i < n; i++) { bool in = false; for (int j = 0; j < h; j++) in |= hit[j] == i; if (!in && m[i].copy >= 0 && m[i].t < end) { end = std::max(end, m[i].t + AIR); hit[h++] = i; more = true; } } }
+      for (int j = 0; j < h; j++) { M &x = m[hit[j]]; double t0 = x.t - delay(x); r.tries++;
+        if (h == 1 && chance(q)) { x.copy = -1; x.run = 0; continue; }
+        if (++x.copy >= GWL_COPIES) { x.copy = -1; r.lost++; if (++x.run >= GWM_MISSES) { r.falls++; x.run = 0; } continue; }
+        x.t = t0 + delay(x); }
+    }
+  }
+  return r;
+}
+
 int main() {
+  for (auto [n, spread, ppm, q, w] : {std::tuple{2, 0., 1., .9, "2 nodes in the same instant, clocks 1 ppm apart"}, {8, 0., 2., .9, "8 nodes in the same instant"}, {8, 2., 2., .9, "8 nodes, 2 ms apart"}, {8, 0., 2., .35, "8 nodes in the same instant, poor signal"}, {16, 0., 1., .9, "two homes with 8 each, all in the same instant"}}) {
+    Crowd a = crowd(n, spread, ppm, q, false, 24), b = crowd(n, spread, ppm, q, true, 24);
+    printf("%-50s fixed repeats: %5.2f%% lost, %u falls.  By chance: %5.2f%% lost, %u falls, %.2f tries\n", w, 100. * a.lost / a.made, a.falls, 100. * b.lost / b.made, b.falls, b.tries / b.made);
+    CHECK(100. * b.lost / b.made < (q < .5 ? 2 : .1) && b.falls == 0);
+  }
   { Sim s; s.run(72); s.say("one node, good signal, 3 days"); CHECK(s.lost() < .5 && s.n[0].priv && s.n[0].fallsAll == 0 && s.n[0].doors >= 2); CHECK(100.0 * s.highMs / s.tot < 2 && 100.0 * s.offMs / s.tot > 85);
     int i = findNode(s.n[0].mac, false); uint32_t rx, lo; daySum(i, rx, lo); printf("     the hub says: %u heard, %u lost in a day; %u lost in all, %u missing in truth\n", rx, lo, nodes[i].lost, s.made() - s.got); CHECK(rx > 1300 && nodes[i].lost + 3 >= s.made() - s.got && nodes[i].lost <= s.made() - s.got); }
   { Sim s; s.N_ = 8; s.run(48); s.say("eight nodes, good signal, 2 days"); CHECK(s.lost() < 1); for (int i = 0; i < 8; i++) CHECK(s.n[i].priv); CHECK(100.0 * s.highMs / s.tot < 8); }
@@ -114,7 +145,7 @@ int main() {
   { Sim s; s.N_ = 3; s.hubOffFrom = 20 * 3600000ull; s.hubOffTo = 20 * 3600000ull + 20000; s.run(40); s.say("the hub restarts (20 s)"); CHECK(s.lost() < 1.5); for (int i = 0; i < 3; i++) CHECK(s.n[i].priv); }
   { Sim s; s.N_ = 3; s.hubOffFrom = 20 * 3600000ull; s.hubOffTo = 22 * 3600000ull; s.run(40); double away = 100.0 * 120 * 3 / s.made(); s.say("the hub is off for 2 hours"); CHECK(s.lost() < away + 2); for (int i = 0; i < 3; i++) CHECK(s.n[i].priv); }
   { Sim s; s.n[0].want = false; s.run(24); s.say("switched off: Bluetooth, as before"); CHECK(s.lost() < .5 && !s.n[0].priv && s.n[0].sent == 0 && s.highMs == 0); }
-  strcpy(nodeSet[0].rb, "v=1;c=128:1"); CHECK(!privMeant(0)); strcpy(nodeSet[0].rb, "v=1;c=28:10"); CHECK(!privMeant(0)); strcpy(nodeSet[0].rb, "v=1;c=5:4,28:1;x=0"); CHECK(privMeant(0)); strcpy(nodeSet[0].rb, "v=1;c=28:0"); CHECK(!privMeant(0));
+  strcpy(nodeSet[0].rb, "v=1;c=128:1"); CHECK(!privMeant(0)); strcpy(nodeSet[0].rb, "v=1;c=28:10"); CHECK(!privMeant(0)); strcpy(nodeSet[0].rb, "v=1;c=5:4,28:1;x=0"); CHECK(privMeant(0)); strcpy(nodeSet[0].rb, "v=1;c=28:2"); CHECK(privMeant(0)); strcpy(nodeSet[0].rb, "v=1;c=28:0"); CHECK(!privMeant(0));
   if (fails) printf("%d FAILURES\n", fails); else puts("private sim: ALL PASS");
   return fails ? 1 : 0;
 }

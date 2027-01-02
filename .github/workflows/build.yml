@@ -54,6 +54,9 @@ jobs:
           python3 private_sim_extract.py
           g++ -std=c++17 -O2 -Wall -Wno-unused -Wno-volatile -o /tmp/privsim private_sim.cpp
           /tmp/privsim
+          python3 -m pip install --quiet --break-system-packages pyserial
+          timeout 300 python3 link_cases_test.py versions,setup,close,switchoff,click,hubout > /tmp/cases.txt 2>&1 || { tail -40 /tmp/cases.txt; exit 1; }
+          tail -1 /tmp/cases.txt
           python3 -c "s=open('../node/GroundwellNode/GroundwellNode.ino').read(); a=s.index('// ---- sensor math'); b=s.index('// ---- end sensor math'); open('node_math.inc','w').write(s[a:b])"
           g++ -std=c++17 -Wall -o /tmp/sensormath sensor_math_test.cpp
           /tmp/sensormath

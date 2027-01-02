@@ -111,6 +111,7 @@ static void privFrame(PrivRaw &r) {
   BTHomePacket bp;
   if (n < 3 || d[0] != 0xD2 || d[1] != 0xFC || !parseBTHome(d + 2, n - 2, bp)) { privBad++; return; }
   handlePacket(mac, r.rssi, 1, false, bp, false, true);
+  if (bp.hasPid) Serial.printf("Reading %s #%u private try %u %d dBm %d mV\n", mac + 12, bp.pid, c.copy + 1, r.rssi, bp.hasVolt ? (int)(bp.volt * 1000) : 0);
   if (p->pend) {                                     // our answer said: open Bluetooth. It restarts now; listen for it
     p->doorAt = r.ms | 1;
     bleHardUntil = (millis() + 25000) | 1;
@@ -136,9 +137,9 @@ static void privDoors(uint32_t now) {
 }
 
 // ---- private turns (host-tested: tools/private_sim.cpp) ----
-// Is this node set to use the private link? From its settings as last read back ("...;c=1:60,28:1").
+// Is this node set to use the private link? From its settings as last read back ("...;c=1:60,28:1" (2: it compares the links)).
 static bool privMeant(int i) {
-  for (const char *t = nodeSet[i].rb; (t = strstr(t, "28:1")); t++) if (t != nodeSet[i].rb && (t[-1] == '=' || t[-1] == ',') && (!t[4] || t[4] == ',' || t[4] == ';')) return true;
+  for (const char *t = nodeSet[i].rb; (t = strstr(t, "28:")); t++) if (t != nodeSet[i].rb && (t[-1] == '=' || t[-1] == ',') && (t[3] == '1' || t[3] == '2') && (!t[4] || t[4] == ',' || t[4] == ';')) return true;
   return false;
 }
 static uint8_t privWant(uint32_t now) {

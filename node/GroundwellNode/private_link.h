@@ -155,6 +155,7 @@ static void privAes(const uint8_t key[16], const uint8_t in[16], uint8_t out[16]
   memcpy(out, d.out, 16);
 }
 
+static uint32_t privCompare() { return PRIVATE_LINK == 2 ? gwmCompareMs(REPORT_MS) : 0; }
 static bool privWanted() { return PRIVATE_LINK && keyOk && !setRec.trial; }
 
 static void privBegin() {
@@ -181,7 +182,7 @@ static void privStart(const uint8_t *svc, uint8_t len, uint32_t t0, bool beat) {
 }
 static uint32_t privWaitMs() {                       // until the next copy
   if (!px.on) return UINT32_MAX;
-  int32_t d = (int32_t)(px.t0 + gwlDelay(px.copy) - millis());
+  int32_t d = (int32_t)(px.t0 + gwlDelay(px.copy, gwlPick(privMac, privSeq, px.copy)) - millis());
   return d > 0 ? d : 0;
 }
 // Sends the copies that are due. What came of the reading: 0 nothing yet, LT_ANSWER, LT_GO_BACK, or 0xFF for no answer at all.

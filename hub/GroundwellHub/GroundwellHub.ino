@@ -1,5 +1,6 @@
 /*
   GROUNDWELL hub
+  v0.24.1: says each reading of its nodes on USB: "Reading EC:9F #45 private try 1 -72 dBm 3010 mV" (tools/link_cases.py).
   v0.24.0: the private link, switched off, and readings lost per node.
     - Setting 19 "private" = 1: the hub hears its nodes (0.21.0, with their own "private" at 1) over IEEE 802.15.4 as well
       as Bluetooth, and answers each reading (private_hub.h, gw_link.h, docs/PRIVATE_LINK.md). At 0 nothing changes.
@@ -333,9 +334,9 @@ static const size_t FW_PUBKEY_LEN = GW_FW_KEY ? sizeof FW_PUBKEY : 0;
   #define GW_CRASH_TEST 0      // 1 = rollback test build: crashes 20 s after every boot (the GitHub build makes one)
 #endif
 #if GW_CRASH_TEST
-  #define GW_FW_VERSION "0.24.0-crashtest"
+  #define GW_FW_VERSION "0.24.1-crashtest"
 #else
-  #define GW_FW_VERSION "0.24.0"
+  #define GW_FW_VERSION "0.24.1"
 #endif
 static const char *FW_VERSION = GW_FW_VERSION;
 // Optional secrets.h (git-ignored): WIFI_SSID, WIFI_PASS, CLOUD_URL, INGEST_KEY and optionally OTA_PASS.
@@ -824,6 +825,7 @@ static bool hubPressTold = true;
 static void handlePacket(const char *mac, int rssi, uint8_t addrType, bool connectable, const BTHomePacket &p, bool local = false, bool priv = false) {
   if (p.nCounts == 0 && !p.hasMoist && !(local && p.hasTemp)) return;   // the hub board's air sensor sends no probe (v0.15.0)
   if (!local && !priv) { advHeard++; advTotal++; }
+  bool say = false;                                       // one line on USB for each Bluetooth reading of its own nodes (v0.24.1); privFrame says the others
   xSemaphoreTake(lock, portMAX_DELAY);
   int ni = findNode(mac, local || nodeMayTakeSlot(mac));
   if (ni >= 0) {
@@ -913,6 +915,7 @@ static void handlePacket(const char *mac, int rssi, uint8_t addrType, bool conne
         if (n.dtN < DT_LEN) n.dtN++;
       }
       n.lastFreshAt = nowMs;
+      say = !local && !priv && p.hasPid && nodeToCloud(n);
       bool toCloud = nodeToCloud(n);                    // v0.15.0: a provisioned hub sends only its own nodes
       if (p.hasVolt) n.volt = p.volt;
       if (p.hasBatt) n.batt = p.batt;
@@ -989,6 +992,7 @@ static void handlePacket(const char *mac, int rssi, uint8_t addrType, bool conne
     }
   }
   xSemaphoreGive(lock);
+  if (say) Serial.printf("Reading %s #%u bluetooth %d dBm %d mV\n", mac + 12, p.pid, rssi, p.hasVolt ? (int)(p.volt * 1000) : 0);
 }
 
 class ScanCallbacks : public BLEAdvertisedDeviceCallbacks {

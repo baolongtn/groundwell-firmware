@@ -38,8 +38,9 @@ int main() {
   uint8_t s2[6]; rnd(s2, 6); gwlSeal(p, aes, key, pan, mac, s2, 1, c, svc, 11); CHECK(gwlOpen(p, aes, key, peer, d, dat, dn) && dn == 11);   // it restarted
   gwlSeal(p, aes, key, pan, mac, ses, 5, c, svc, 29); CHECK(!gwlOpen(p, aes, key, peer, d, dat, dn));    // the old session is still remembered
   uint8_t junk[140]; for (int i = 0; i < 20000; i++) { rnd(junk, 140); GwlPeer pe = {}; CHECK(!gwlOpen(junk, aes, key, pe, d, dat, dn)); }
-  for (int i = 1; i < GWL_COPIES; i++) CHECK(gwlDelay(i) > gwlDelay(i - 1));
-  CHECK(gwlDelay(GWL_COPIES - 1) <= GWL_LAST_MS);
+  for (uint32_t s = 0; s < 20000; s++) { uint16_t was = 0;                                 // repeats: in order, a frame and its answer apart, in time
+    for (int i = 1; i < GWL_COPIES; i++) { uint16_t d = gwlDelay(i, gwlPick(mac, s, i)); CHECK(d >= was + 5 && d <= GWL_LAST_MS); was = d; } }
+  CHECK(gwmGoPrivate(true, true, false, false, GWM_FALL, 9, 610000, UINT32_MAX, gwmCompareMs(20000)) && !gwmGoPrivate(true, true, false, false, GWM_DOOR, 0, 609000, 609000, gwmCompareMs(20000)) && gwmCompareMs(60000) == 1830000);
 
   for (uint32_t per : {60000u, 300000u, 1800000u}) for (uint32_t a : {1000u, 0xFFFFF000u}) {   // windows, also round the clock's wrap
     CHECK(!gwlDue(a + 500, a, per, 250, 4200)); CHECK(!gwlDue(a + per / 2, a, per, 250, 4200));

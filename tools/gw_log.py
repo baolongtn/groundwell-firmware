@@ -3,7 +3,7 @@
 Writes what a GROUNDWELL hub and node say over USB to a file, with the time on every line. Leave it running overnight.
 
 Setup (once):  python -m pip install pyserial
-Run:           python gw_log.py                             (hub on COM30, node on COM23)
+Run:           python gw_log.py                             (hub on COM23, node on COM30)
                python gw_log.py --hub COM5 --node COM7
 Type to a board: node INFO      node CFG SET private 1      hub CFG      (then Enter)
 Stop:          Ctrl+C
@@ -67,9 +67,8 @@ def follow(log, who, port, ask, stop):
     while not stop.is_set():
         try:
             s = serial.Serial()
-            s.port, s.baudrate, s.timeout = port, 115200, 0.5
-            # The hub's USB restarts the chip on some DTR and RTS changes: leave both alone. The node only talks with DTR on.
-            s.dtr, s.rts = who == "node", False
+            s.port, s.baudrate, s.timeout = port, 115200, 0.1
+            s.dtr, s.rts = True, False                 # the node only talks with DTR on; RTS would restart the hub
             s.open()
         except (serial.SerialException, OSError, ValueError) as e:
             if was is not False:
@@ -81,7 +80,7 @@ def follow(log, who, port, ask, stop):
         was, buf, asked = True, b"", time.time() - 590 if ask else 0
         try:
             while not stop.is_set():
-                got = s.read(512)
+                got = s.read(max(1, min(512, s.in_waiting)))
                 if got:
                     buf += got
                     *lines, buf = buf.split(b"\n")
@@ -126,7 +125,7 @@ def awake():
 
 def main():
     a = argparse.ArgumentParser(description="Logs a hub and a node over USB.")
-    a.add_argument("--hub", default="COM30"); a.add_argument("--node", default="COM23")
+    a.add_argument("--hub", default="COM23"); a.add_argument("--node", default="COM30")
     a.add_argument("--out", default=os.path.join(os.path.expanduser("~"), "Downloads")); a.add_argument("--hours", type=float, default=0)
     a = a.parse_args()
     path = os.path.join(a.out if os.path.isdir(a.out) else ".", dt.datetime.now().strftime("groundwell-serial-%Y-%m-%d-%H%M.log"))
