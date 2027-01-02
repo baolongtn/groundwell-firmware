@@ -1119,6 +1119,20 @@ static bool storeWrite(const char *path, const void *buf, size_t n) { return pre
 static void storeRemove(const char *path) { if (prefs.isKey(prefKey(path))) prefs.remove(prefKey(path)); }
 #endif
 
+#if GW_NRF52 || GW_EVT1
+// Leave USB long enough for the computer to notice (v0.17.2): then it finds the port again after the restart, as it
+// does after the reset button, where the bootloader waits 500 ms with USB off. On a coin cell there is no wait.
+static const uint32_t USB_GONE_MS = 600;
+static void leaveUsb() {
+#if GW_NRF52
+  if (!NRF_USBD->USBPULLUP) return;                  // not on USB
+  NRF_USBD->USBPULLUP = 0;                           // the computer sees the board unplugged
+  __DSB();
+  delay(USB_GONE_MS);
+#endif
+}
+#endif
+
 #if GW_EVT1
 // ---------------- EVT1 soil readings ----------------
 // Moisture electrode: a 2 MHz square wave from D3 through R1 (10k) into the electrode, with a 1N4148 / 1 nF / 1M
@@ -1327,17 +1341,6 @@ static void sayStarted() {
 // Click: restart, the same as the reset button (the 10-minute link and update window opens again).
 // Held 10 s: factory reset. The node forgets its hub (the link key) and restarts, so the next hub to reach it in the
 // 10 minutes links it. Its factory calibration stays: a node must ship, and stay, calibrated without a plant.
-// Leave USB long enough for the computer to notice (v0.17.2): then it finds the port again after the restart, as it
-// does after the reset button, where the bootloader waits 500 ms with USB off. On a coin cell there is no wait.
-static const uint32_t USB_GONE_MS = 600;
-static void leaveUsb() {
-#if GW_NRF52
-  if (!NRF_USBD->USBPULLUP) return;                  // not on USB
-  NRF_USBD->USBPULLUP = 0;                           // the computer sees the board unplugged
-  __DSB();
-  delay(USB_GONE_MS);
-#endif
-}
 static void buttonRestart(bool wipe) {
   if (wipe) {
 #if GW_NRF52
