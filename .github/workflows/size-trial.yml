@@ -27,5 +27,5 @@ jobs:
           arduino-cli compile --warnings default --fqbn Seeeduino:nrf52:xiaonRF52840 --build-property "compiler.cpp.extra_flags=-DGW_BOARD=BOARD_EVT1" --output-dir build/node node/GroundwellNode > build/node.log 2>&1 || true
           grep -E "error|warning: |GroundwellNode.*(error|warning)|Sketch uses|Global" build/node.log | head -30 | note node
           arduino-cli compile --warnings default --fqbn esp32:esp32:XIAO_ESP32C6:PartitionScheme=huge_app --output-dir build/hub hub/GroundwellHub > build/hub.log 2>&1 || true
-          grep -E "error|Sketch uses|Global|GroundwellHub.*warning" build/hub.log | head -30 | note hub
+          { grep -E "error:|Sketch uses|Global|private_hub.*warning|gw_link.*warning|tls_text|undefined|multiple" build/hub.log | head -30; ls -l build/hub/GroundwellHub.ino.bin; } | note hub
           M=$(find build/hub -name '*.map' | head -1); [ -n "$M" ] && python3 tools/map_size.py "$M" | note sizes
