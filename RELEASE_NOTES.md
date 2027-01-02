@@ -1,6 +1,6 @@
 ## What changed
 
-**Hub 0.24.0 and node 0.21.0: the private link, as a trial**
+**Hub 0.24.0 and node 0.21.1: the private link, as a trial**
 - Readings can go over the product's own encrypted radio link, and the hub answers each one. It is off until you switch it on (admin site > hub > Settings): the hub first, then each node.
 - Bluetooth stays for pairing, settings and updates, and as the way back: after 3 readings without an answer a node returns to it by itself.
 - The admin site shows how many readings each node lost in the last hour and day, on either link. Needs the cloud update that goes with it.

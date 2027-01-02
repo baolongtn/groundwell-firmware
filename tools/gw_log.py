@@ -12,7 +12,7 @@ The file is groundwell-serial-<date>-<time>.log in your Downloads folder. Close 
 one program can hold a port. A board that restarts drops its port for a moment; this waits and carries on.
 Once a minute it notes what it counted: private readings answered and not, moves between the two radios, and crashes.
 """
-import argparse, datetime as dt, os, re, sys, threading, time
+import argparse, datetime as dt, os, queue, re, sys, threading, time
 
 try:
     import serial
@@ -24,9 +24,27 @@ COUNT = {"answered": re.compile(r"Private link: #\d+ answered"), "no answer": re
          "crash": re.compile(r"Guru Meditation|abort\(\)|Backtrace|assert failed"), "hub start": re.compile(r"rst:0x")}
 
 
+class Screen:
+    """Prints from a thread of its own. Clicking in a Windows console stops printing until Esc; the file must go on."""
+    def __init__(self):
+        self.q = queue.Queue(2000)
+        threading.Thread(target=self.run, daemon=True).start()
+
+    def run(self):
+        while True:
+            print(self.q.get()[:220], flush=True)
+
+    def put(self, line):
+        try:
+            self.q.put_nowait(line)
+        except queue.Full:
+            pass                                        # it is in the file
+
+
 class Log:
     def __init__(self, path):
         self.f, self.lock, self.n = open(path, "a", encoding="utf-8", newline="\n"), threading.Lock(), {k: 0 for k in COUNT}
+        self.screen = Screen()
 
     def put(self, who, text, show=True):
         line = f"{dt.datetime.now().strftime('%m-%d %H:%M:%S.%f')[:-3]} {who:4} {text}"
@@ -37,7 +55,7 @@ class Log:
                 if who != "--" and r.search(text):
                     self.n[k] += 1
         if show:
-            print(line[:220], flush=True)
+            self.screen.put(line)
 
 
 SAY = {"hub": [], "node": []}                       # lines typed here, waiting for their port
@@ -132,6 +150,7 @@ def main():
     for t in ts:
         t.join(2)
     log.put("--", "stopped. " + ", ".join(f"{k} {v}" for k, v in log.n.items()))
+    time.sleep(0.3)
     print("The log:", path)
 
 

@@ -49,6 +49,7 @@
   DVT1 (GW_BOARD = BOARD_DVT1): the same sketch for the DVT1 board (Raytac MDBT50Q-1MV2: the same nRF52840 and pins).
     Its version ends in "-dvt1", so a hub never puts an EVT1 build on it, or this one on an EVT1 node. No flash chip to put
     to sleep. The Raytac module comes blank: load the XIAO nRF52840 bootloader once over SWD. Not run on a board yet.
+  v0.21.1: the private link sends at once in a noisy spot too: its check for a free channel was 24 dB too strict.
   v0.21.0 (EVT1, DVT1): the private link, switched off. Setting 28 "private" = 1 sends readings over IEEE 802.15.4 instead
     of Bluetooth: encrypted, answered by the hub, repeated up to 16 times until the answer comes (private_link.h, gw_link.h).
     - Every start opens Bluetooth first, for pairing, checks, settings and updates. It goes private 3 minutes after the hub
@@ -252,7 +253,7 @@
       I2C sensors  (LIGHT_I2C) SDA -> A4, SCL -> A5
 */
 
-static const char *FW_VERSION = "0.21.0";      // EVT1 builds report "0.15.0-evt1" (see fwText)
+static const char *FW_VERSION = "0.21.1";      // EVT1 builds report "0.15.0-evt1" (see fwText)
 
 // ---------------- board choice (v0.13) ----------------
 #define BOARD_PROTO    1                         // XIAO with a v2.0 capacitive probe and breakout sensors (wiring above)

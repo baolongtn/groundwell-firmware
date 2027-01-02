@@ -102,9 +102,11 @@ static void privMode() {
   NRF_RADIO->PCNF1 = 127UL << RADIO_PCNF1_MAXLEN_Pos;
   NRF_RADIO->CRCCNF = 2 | (RADIO_CRCCNF_SKIPADDR_Ieee802154 << RADIO_CRCCNF_SKIPADDR_Pos);
   NRF_RADIO->CRCPOLY = 0x11021; NRF_RADIO->CRCINIT = 0;
-  // Is the channel free? Signal strength only: busy above -60 dBm (-92 + 4 x 8). Not the correlator with a
+  // Is the channel free? Signal strength only: busy above -60 dBm (-92 + 32). The scale is
+  // 1 dB a step: the datasheet's "times 4" is wrong (nRF52840 erratum 236). 8 here meant -84 dBm, and a noisy spot
+  // held back the first three copies of every reading. Not the correlator with a
   // count above 0: it takes noise for another radio. In the link trial it held back most copies, once 33 of 33.
-  NRF_RADIO->CCACTRL = RADIO_CCACTRL_CCAMODE_EdMode | (8UL << RADIO_CCACTRL_CCAEDTHRES_Pos);
+  NRF_RADIO->CCACTRL = RADIO_CCACTRL_CCAMODE_EdMode | (32UL << RADIO_CCACTRL_CCAEDTHRES_Pos);
   NRF_RADIO->FREQUENCY = 5 + 5 * (GWL_CHANNEL - 11);
 }
 static uint32_t dSent = 0, dBusy = 0, dStuck = 0, dOther = 0;   // what came of each try, for INFO
