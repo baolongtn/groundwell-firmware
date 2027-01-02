@@ -49,6 +49,12 @@
   DVT1 (GW_BOARD = BOARD_DVT1): the same sketch for the DVT1 board (Raytac MDBT50Q-1MV2: the same nRF52840 and pins).
     Its version ends in "-dvt1", so a hub never puts an EVT1 build on it, or this one on an EVT1 node. No flash chip to put
     to sleep. The Raytac module comes blank: load the XIAO nRF52840 bootloader once over SWD. Not run on a board yet.
+  v0.21.0 (EVT1, DVT1): the private link, switched off. Setting 28 "private" = 1 sends readings over IEEE 802.15.4 instead
+    of Bluetooth: encrypted, answered by the hub, repeated up to 16 times until the answer comes (private_link.h, gw_link.h).
+    - Every start opens Bluetooth first, for pairing, checks, settings and updates. It goes private 3 minutes after the hub
+      was in, or 10 minutes after a start, and back when the hub asks, after 3 readings without an answer, or at any use of
+      the button. After falling back it stays on Bluetooth 30 minutes, then 2, 6 and 12 hours.
+    - With "private" at 0 nothing changes. INFO says which radio is in use and what came of each try.
   v0.20.0: double click SW1 to say "it's me". A long green glow, then for 2 minutes every reading carries BTHome's
     "trigger" flag (device-info bit 2), starting with one sent at once, outside the schedule. Hub 0.23.0 tells the app,
     which opens that plant and can send a notification. A single click still restarts, a moment later (BtnState waits

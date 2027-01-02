@@ -1,5 +1,13 @@
 /*
   GROUNDWELL hub
+  v0.24.0: the private link, switched off, and readings lost per node.
+    - Setting 19 "private" = 1: the hub hears its nodes (0.21.0, with their own "private" at 1) over IEEE 802.15.4 as well
+      as Bluetooth, and answers each reading (private_hub.h, gw_link.h, docs/PRIVATE_LINK.md). At 0 nothing changes.
+    - The upload carries "link": per node, which link, readings heard and lost in the last hour and day, tries per reading,
+      and falls back to Bluetooth. Counted with the private link off too.
+    - Looking round for a missing node no longer comes at even minutes. A node with a reading every 30 minutes could fall
+      between the looks each time and never be found after the hub restarted.
+    - Short words of its own for TLS errors (tls_text.cpp), which frees 16 KB for the above.
   v0.23.0: "it's me". Double click a node's button (node 0.20.0) or the hub's own, and the app shows which plant or hub
     it is, and can send a notification.
     - A node's readings carry BTHome's trigger flag for 2 minutes after a double click. The first one heard is one press
