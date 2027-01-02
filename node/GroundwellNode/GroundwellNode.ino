@@ -49,6 +49,7 @@
   DVT1 (GW_BOARD = BOARD_DVT1): the same sketch for the DVT1 board (Raytac MDBT50Q-1MV2: the same nRF52840 and pins).
     Its version ends in "-dvt1", so a hub never puts an EVT1 build on it, or this one on an EVT1 node. No flash chip to put
     to sleep. The Raytac module comes blank: load the XIAO nRF52840 bootloader once over SWD. Not run on a board yet.
+  v0.21.6: the same code as 0.21.5, to test an update over the air from it on USB.
   v0.21.5: a node on USB no longer freezes after an update over the air. 0.21.3 took it off USB but left the USB hardware
     on. The bootloader starts the new firmware without a reset, and its USB driver then waited for ever for hardware that
     was already on: no radio and no USB until the reset button. An update FROM 0.21.3 or 0.21.4 on USB still freezes.
@@ -263,7 +264,7 @@
       I2C sensors  (LIGHT_I2C) SDA -> A4, SCL -> A5
 */
 
-static const char *FW_VERSION = "0.21.5";      // EVT1 builds report "0.15.0-evt1" (see fwText)
+static const char *FW_VERSION = "0.21.6";      // EVT1 builds report "0.15.0-evt1" (see fwText)
 
 // ---------------- board choice (v0.13) ----------------
 #define BOARD_PROTO    1                         // XIAO with a v2.0 capacitive probe and breakout sensors (wiring above)

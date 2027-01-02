@@ -1,6 +1,7 @@
 ## What changed
 
-**Hub 0.24.1 and node 0.21.5: the private link, as a trial**
+**Hub 0.24.1 and node 0.21.6: the private link, as a trial**
+- Node 0.21.6: the same code as 0.21.5, to test an update over the air from it on USB.
 - Node 0.21.5: a node on USB no longer freezes after an update over the air. An update from 0.21.3 or 0.21.4 still does: press its reset button once.
 - Node 0.21.4: a reading in the dark takes 1 s instead of 5. At night, private readings went out late and bunched together.
 - Node 0.21.3: on USB, the computer finds the node again after an update over the air. Before, its port was there but hung until the node restarted.
