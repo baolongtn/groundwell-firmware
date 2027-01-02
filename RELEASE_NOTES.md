@@ -1,6 +1,7 @@
 ## What changed
 
-**Hub 0.24.1 and node 0.21.3: the private link, as a trial**
+**Hub 0.24.1 and node 0.21.4: the private link, as a trial**
+- Node 0.21.4: a reading in the dark takes 1 s instead of 5. At night, private readings went out late and bunched together.
 - Node 0.21.3: on USB, the computer finds the node again after an update over the air. Before, its port was there but hung until the node restarted.
 - Readings can go over the product's own encrypted radio link, and the hub answers each one. It is off until you switch it on (admin site > hub > Settings): the hub first, then each node.
 - Bluetooth stays for pairing, settings and updates, and as the way back: after 3 readings without an answer a node returns to it by itself.

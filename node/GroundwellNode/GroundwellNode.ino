@@ -49,6 +49,9 @@
   DVT1 (GW_BOARD = BOARD_DVT1): the same sketch for the DVT1 board (Raytac MDBT50Q-1MV2: the same nRF52840 and pins).
     Its version ends in "-dvt1", so a hub never puts an EVT1 build on it, or this one on an EVT1 node. No flash chip to put
     to sleep. The Raytac module comes blank: load the XIAO nRF52840 bootloader once over SWD. Not run on a board yet.
+  v0.21.4: in the dark a reading takes about 1 s, not 5. The light sensor's library tried 7 ranges one after another and
+    waited at each. A private reading has to be ready 2.5 s after its moment: at night they all went out late, the 16
+    copies in one burst instead of spread out, and the first one after each change of radio was nearly lost.
   v0.21.3: on USB, the computer finds the node again after an update over the air, and after a factory reset from the hub.
     Both restarted without leaving USB first: the port was there but hung, until the node's next restart.
   v0.21.2: private link repeats at times picked by chance, so two nodes that send together don't meet at every repeat.
@@ -257,7 +260,7 @@
       I2C sensors  (LIGHT_I2C) SDA -> A4, SCL -> A5
 */
 
-static const char *FW_VERSION = "0.21.3";      // EVT1 builds report "0.15.0-evt1" (see fwText)
+static const char *FW_VERSION = "0.21.4";      // EVT1 builds report "0.15.0-evt1" (see fwText)
 
 // ---------------- board choice (v0.13) ----------------
 #define BOARD_PROTO    1                         // XIAO with a v2.0 capacitive probe and breakout sensors (wiring above)
@@ -1051,23 +1054,49 @@ __attribute__((unused)) static float ldrLux(uint16_t adc) {
 // Falls back to the LTR390's ambient light sensor. Returns false if neither is fitted.
 // Vishay corrected the resolution in both datasheets (VEML7700 and VEML6030 rev 1.8, 2024): 0.0042 lux per count at
 // gain 2 and 800 ms, not the 0.0036 that the Adafruit library still uses, so the library's lux reads about 14% low.
-// The library only picks the gain and integration time (its auto range); the lux is worked out here from the raw
-// count, linear, as the datasheet gives it (v0.14.1). The app note's 4th-order "correction" is left out: applied to
-// lux it runs past the part's own 140,000 lux full scale from about 20,000 lux (and adds 7% at 1,000, 48% at
+// The lux is worked out here from the raw count, linear, as the datasheet gives it (v0.14.1). The app note's 4th-order
+// "correction" is left out: applied to lux it runs past the part's own 140,000 lux full scale from about 20,000 lux (and adds 7% at 1,000, 48% at
 // 10,000), so it can't be meant that way. Check bright-light linearity against a lux meter on EVT1 instead.
 static const float VEML_RES = 0.0042f;               // lux per count at gain 2, 800 ms (Vishay doc 84366 rev 1.8 / 84286)
 static float vemlLux(uint16_t als, float gain, int itMs) {
   if (gain <= 0 || itMs <= 0) return -1.0f;
   return als * VEML_RES * (800.0f / itMs) * (2.0f / gain);   // gain 1/8, 25 ms: 2.1504 lux per count, 140,925 full scale
 }
+// Its range (v0.21.4): one look at gain 1/8 and 100 ms, then straight to the range that suits it: 0.2 s in a lit room,
+// 1 s in the dark. The library's auto range steps through them all and waits at each: 5 s in the dark, too long for the
+// private link (GWL_SEND_AT_MS). Not its 800 ms: 0.0084 lux per count at 400 ms is plenty. Same aims as the library:
+// over 100 counts where it can, and under 10,000, above which the part is less linear.
+struct VemlRange {
+  uint8_t gain, it; uint16_t ms; float x;
+  static VemlRange look() { return {VEML7700_GAIN_1_8, VEML7700_IT_100MS, 100, 0.125f}; }
+  static VemlRange pick(uint16_t c) {                // c: the count of the first look
+    if (c > 20000)    return {VEML7700_GAIN_1_8, VEML7700_IT_25MS, 25, 0.125f};
+    if (c > 10000)    return {VEML7700_GAIN_1_8, VEML7700_IT_50MS, 50, 0.125f};
+    if (c > 100)      return look();
+    if (c * 2 > 100)  return {VEML7700_GAIN_1_4, VEML7700_IT_100MS, 100, 0.25f};
+    if (c * 8 > 100)  return {VEML7700_GAIN_1, VEML7700_IT_100MS, 100, 1.0f};
+    if (c * 16 > 100) return {VEML7700_GAIN_2, VEML7700_IT_100MS, 100, 2.0f};
+    if (c * 32 > 100) return {VEML7700_GAIN_2, VEML7700_IT_200MS, 200, 2.0f};
+    return {VEML7700_GAIN_2, VEML7700_IT_400MS, 400, 2.0f};
+  }
+  uint16_t count() const {
+    veml.enable(false);                              // set while it is shut down: no old measurement to wait for
+    veml.setGain(gain);
+    veml.setIntegrationTime(it, false);
+    veml.enable(true);
+    delay(2 * ms);                                   // twice its time, as the library does
+    uint16_t c = veml.readALS(false);
+    veml.enable(false);
+    return c;
+  }
+};
 static bool readLight(float &lux) {
   float v;
   if (vemlOk) {
-    veml.enable(true);
-    delay(5);
-    veml.readLux(VEML_LUX_AUTO);                       // auto range: leaves the gain and time it settled on
-    v = vemlLux(veml.readALS(false), veml.getGainValue(), veml.getIntegrationTimeValue());
-    veml.enable(false);
+    uint16_t c = VemlRange::look().count();
+    VemlRange r = VemlRange::pick(c);
+    if (r.gain != VEML7700_GAIN_1_8 || r.it != VEML7700_IT_100MS) c = r.count();
+    v = vemlLux(c, r.x, r.ms);
   } else if (!ltrOk || !ltr390Lux(v)) return false;
   if (!finite32(v) || v < 0 || v > 140000) return false;
   lux = v;
