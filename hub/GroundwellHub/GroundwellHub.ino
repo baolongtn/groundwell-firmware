@@ -3992,6 +3992,7 @@ static void nodeUpdaterLoop() {
   jobNode = pick;
   jobRescue = rescue;
   scan->stop();
+  delay(20);                                          // a Bluetooth event in progress finishes first (v0.24.0): clearing under it crashed the link trial
   scan->clearResults();
   if (xTaskCreate(nodeJobTask, "gwnode", 8192, nullptr, 1, nullptr) != pdPASS) { jobBusy = false; scanOn(); }
 }

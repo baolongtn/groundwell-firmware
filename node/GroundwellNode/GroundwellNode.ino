@@ -2479,7 +2479,22 @@ void loop() {
     nextAt = millis();
 #if GW_EVT1 && GW_NRF52
     if (privNow && privKeepWait > 1500) nextAt += privKeepWait - 1000;   // keep the place in the schedule: a restart takes about a second
-    while ((int32_t)(nextAt - millis()) > 0) { guardKick(); delay(20); }
+    while (privNow && (int32_t)(nextAt - millis()) > 0) {   // up to a whole interval: the button and USB work meanwhile
+      guardKick();
+      serviceSerial();
+      if (fastKick || leftMs(fastUntil)) modeRestart(GWM_DOOR, 0);
+      if (!privWanted()) modeRestart(GWM_BT, 0);
+      waitingLight(btn.held);
+      BtnEvent e = btn.step(digitalRead(PIN_BUTTON) == LOW, buttonLatched(), millis());
+      if (e == BTN_MARK_HOLD) blink(LED_GREEN, 1);
+      else if (e == BTN_MARK_LONG) blink(LED_GREEN, 2);
+      else if (e == BTN_CLICK) buttonRestart(false);
+      else if (e == BTN_LONG) buttonRestart(true);
+      else if (e == BTN_DOUBLE) { identUntil = (millis() + IDENT_MS) | 1; glow(); modeRestart(GWM_DOOR, 0); }
+      else if (e == BTN_HOLD) { fastUntil = millis() + FAST_FOR_MS; modeRestart(GWM_DOOR, 0); }
+      uint32_t left = nextAt - millis(), nap = btn.held || btn.pend ? 20 : Serial ? 50 : BUTTON_POLL_MS;
+      if ((int32_t)left > 0) delay(left < nap ? left : nap);
+    }
 #endif
   }
   const uint32_t beatAt = nextAt;                    // v0.21.0: this reading's moment
