@@ -1,7 +1,7 @@
 /*
   groundwell link trial, hub side. A TEST BUILD, not hub firmware: it reads no plants and sends nothing to the cloud.
 
-  It listens to the trial node (node firmware 0.20.0.2, node/GroundwellNode/link_trial.h) over Bluetooth and over a private IEEE 802.15.4 link, in turns of 3 minutes,
+  It listens to the trial node (node firmware 0.20.0.3, node/GroundwellNode/link_trial.h) over Bluetooth and over a private IEEE 802.15.4 link, in turns of 3 minutes,
   and counts the readings each one loses. Every other pair of turns it also loads its own Wi-Fi (320 kbit/s), because Wi-Fi,
   Bluetooth and 802.15.4 share one radio in the ESP32-C6. Bluetooth listens 75% of the time, which is what hub 0.18.0 and
   later do when a reading is due; Wi-Fi power saving and the 80 MHz clock are the hub's own.

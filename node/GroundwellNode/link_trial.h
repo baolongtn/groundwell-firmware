@@ -110,20 +110,23 @@ static void privMode() {
   NRF_RADIO->PCNF1 = 127UL << RADIO_PCNF1_MAXLEN_Pos;
   NRF_RADIO->CRCCNF = 2 | (RADIO_CRCCNF_SKIPADDR_Ieee802154 << RADIO_CRCCNF_SKIPADDR_Pos);
   NRF_RADIO->CRCPOLY = 0x11021; NRF_RADIO->CRCINIT = 0;
-  NRF_RADIO->CCACTRL = RADIO_CCACTRL_CCAMODE_CarrierMode | (0x14UL << RADIO_CCACTRL_CCACORRTHRES_Pos) | (0x02UL << RADIO_CCACTRL_CCACORRCNT_Pos);
+  // Is the channel free? Signal strength only: busy above -60 dBm (-92 + 4 x 8). 0.20.0.2 and before used the correlator with a
+  // count of 2, which takes noise for another radio: it held back most copies, once 33 of 33 (seen 2027-01-01).
+  NRF_RADIO->CCACTRL = RADIO_CCACTRL_CCAMODE_EdMode | (8UL << RADIO_CCACTRL_CCAEDTHRES_Pos);
   NRF_RADIO->FREQUENCY = 5 + 5 * (GT_CHANNEL - 11);
 }
 // Sends txBuf and waits for the hub's answer. Its "frame pending" bit is the hub saying: the trial is over, go back.
 static uint16_t dSent = 0, dBusy = 0, dStuck = 0, dAnswer = 0, dOther = 0, dBadSum = 0;   // what came of each try, for the serial line
-static uint8_t privSend(uint8_t sn) {
+// look: check first whether the channel is free, and don't send if it isn't. Later copies go out either way, as Bluetooth's do.
+static uint8_t privSend(uint8_t sn, bool look) {
   uint8_t ok = 0;
   __asm volatile("" ::: "memory"); __DMB();        // txBuf is in memory before the radio reads it
   taskENTER_CRITICAL();                            // 3 ms at most: the answer comes 0.2 ms after our last bit
   NRF_RADIO->PACKETPTR = (uint32_t)txBuf;
-  NRF_RADIO->SHORTS = RADIO_SHORTS_RXREADY_CCASTART_Msk | RADIO_SHORTS_CCAIDLE_TXEN_Msk | RADIO_SHORTS_CCABUSY_DISABLE_Msk |
+  NRF_RADIO->SHORTS = (look ? RADIO_SHORTS_RXREADY_CCASTART_Msk | RADIO_SHORTS_CCAIDLE_TXEN_Msk | RADIO_SHORTS_CCABUSY_DISABLE_Msk : 0) |
                       RADIO_SHORTS_TXREADY_START_Msk | RADIO_SHORTS_PHYEND_DISABLE_Msk;
   NRF_RADIO->EVENTS_DISABLED = 0; NRF_RADIO->EVENTS_PHYEND = 0; NRF_RADIO->EVENTS_CCABUSY = 0;
-  NRF_RADIO->TASKS_RXEN = 1;                       // listen first: another 802.15.4 device may be sending
+  if (look) NRF_RADIO->TASKS_RXEN = 1; else NRF_RADIO->TASKS_TXEN = 1;
   uint32_t n = 0; while (!NRF_RADIO->EVENTS_DISABLED && ++n < 30000) {}          // 3 ms or more (micros() stands still in here)
   if (NRF_RADIO->EVENTS_CCABUSY) dBusy++; else if (!NRF_RADIO->EVENTS_PHYEND) dStuck++;
   if (NRF_RADIO->EVENTS_PHYEND) {
@@ -176,7 +179,7 @@ static uint8_t ltCall(uint32_t forMs) {
     ltSleepUntil(t0 + n * 2000 + random(0, 50));
     hfOn(); privMode();
     uint8_t sn = ++sn154; gt154Frame(sn, m.node, msg, txBuf);
-    for (int c = 0; c < 3 && !ans; c++) { ans = privSend(sn); if (!ans) delay(8); }
+    for (int c = 0; c < 3 && !ans; c++) { ans = privSend(sn, c == 0); if (!ans) delay(8); }
     NRF_RADIO->POWER = 0; hfOff();
   }
   return ans;
@@ -184,15 +187,16 @@ static uint8_t ltCall(uint32_t forMs) {
 
 // The trial itself. Only a restart gets out of it.
 static void ltRun() {
-  uint16_t nodeId = ltNodeId(), bootId = (ltRandom() & 0xFFFF) | 1, privAsked = 0, privAcked = 0, privSent = 0;
+  uint16_t nodeId = ltNodeId(), bootId = (ltRandom() & 0xFFFF) | 1, privAsked = 0, privAcked = 0;
   uint32_t a = NRF_FICR->DEVICEADDR[0], b = NRF_FICR->DEVICEADDR[1], seqNo = 0, began = millis(), lastAns = began, cycle = began + 50;
   uint8_t bleAddr[6], msg[GT_LEN]; bool settled = false;
   for (int i = 0; i < 4; i++) bleAddr[i] = a >> (8 * i);
   bleAddr[4] = (b & 255) ^ 0x54; bleAddr[5] = (b >> 8 & 255) | 0xC0;      // not the node's own address: normal hubs must not mix them up
+  dSent = dBusy = dStuck = dAnswer = dOther = dBadSum = 0;
   Serial.printf("Link trial: node %04X, start %04X. Counters only, no plant readings.\n", nodeId, bootId);
   for (;;) {
     ltSleepUntil(cycle);
-    GtMsg m = {nodeId, bootId, seqNo, 0, 0, (uint16_t)(readVDD() * 1000), privAsked, privAcked, privSent};
+    GtMsg m = {nodeId, bootId, seqNo, 0, 0, (uint16_t)(readVDD() * 1000), privAsked, privAcked, dSent};
     hfOn(); bleMode();
     for (uint8_t c = 0; c < GT_COPIES; c++) {
       ltSleepUntil(cycle + c * GT_BLE_GAP_MS + random(0, 11));         // Bluetooth adds 0 to 10 ms too, so two nodes don't stay in step
@@ -207,9 +211,9 @@ static void ltRun() {
     for (; c < GT_COPIES && !ans; c++) {
       ltSleepUntil(cycle + GT_PRIV_AT_MS + gtPrivDelay(c) + random(0, 5));
       hfOn();
-      m.at = millis() - cycle; m.copy = c; m.privAsked = privAsked; m.privAcked = privAcked; m.privSent = ++privSent;
+      m.at = millis() - cycle; m.copy = c; m.privAsked = privAsked; m.privAcked = privAcked; m.privSent = dSent;      // copies that really went out
       gtPack(m, msg); gt154Frame(sn, nodeId, msg, txBuf);
-      ans = privSend(sn);
+      ans = privSend(sn, c < 3);
       hfOff();
     }
     NRF_RADIO->POWER = 0;
@@ -221,7 +225,7 @@ static void ltRun() {
       ltRestart();
     }
     if (!settled && now - began > 3600000UL) { settled = true; ltSet(LT_IN << 6); }      // an hour without trouble: starts count from 0 again
-    if (usbIn()) Serial.printf("reading %lu: private %s after %u, %u mV\n", (unsigned long)seqNo, ans ? "answered" : "not answered", c, m.mv);
+    if (usbIn()) Serial.printf("reading %lu: private %s after %u, %u mV. So far: sent %u, channel busy %u, stuck %u, answers %u, damaged %u\n", (unsigned long)seqNo, ans ? "answered" : "not answered", c, m.mv, dSent, dBusy, dStuck, dAnswer, dBadSum);
     seqNo++; cycle += GT_CYCLE_MS;
   }
 }

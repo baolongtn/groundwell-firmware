@@ -247,7 +247,7 @@
 */
 
 #ifdef GW_LINK_TRIAL
-static const char *FW_VERSION = "0.20.0.2";    // link trial (link_trial.h): newer than 0.20.0, older than any release after it
+static const char *FW_VERSION = "0.20.0.3";    // link trial (link_trial.h): newer than 0.20.0, older than any release after it
 #else
 static const char *FW_VERSION = "0.20.0";      // EVT1 builds report "0.15.0-evt1" (see fwText)
 #endif
